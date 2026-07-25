@@ -23,6 +23,14 @@
  * explicit assertion of the mock's actual (non-rejecting) behavior — the
  * SAME asymmetry-documentation pattern parity-coverage.test.js uses for F9.
  *
+ * Finding 2 is now operator-adjudicated: registered as KNOWN_DEBT
+ * ('budget-cap-non-enforcement', parity-register.js) rather than enforced on
+ * the board — resource limits are server-side enforcement; duplicating spine
+ * budget accounting here would be brittle dual-maintenance. This file's
+ * assertions are UNCHANGED by that ruling (still real-rejects/mock-accepts,
+ * unbuilt as a shared assertion) — the register entry documents the ruling,
+ * it does not add board-side cap enforcement.
+ *
  * Run:  node --test src/lib/parity-boundary.test.js
  */
 import { test, after } from 'node:test';

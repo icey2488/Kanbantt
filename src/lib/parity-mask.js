@@ -15,6 +15,40 @@
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VERSION_TOKEN_RE = /^\d+:[0-9a-f]{16}$/;
+const SYNC_TOKEN_B64URL_RE = /^[A-Za-z0-9_-]+$/;
+const SPINE_SYNC_TOKEN_RE = /^st_[0-9a-f]{32}$/;
+// sync_token is the same volatility class as version (F13): an opaque,
+// instance-local delta-sync cursor that legitimately differs across two
+// independently-running targets — but, discovered while wiring this entry,
+// the TWO SIDES DO NOT SHARE A WIRE FORMAT: the board mints base64url of
+// `{ v: 1, seq, iat }` (card-store.js issueToken/decodeToken); the real spine
+// mints `st_<uuid4-hex>` (spine_server/cards.py mint_sync_token). Same
+// provenance-split shape as SERVER_MINTED_TIMESTAMP_KEYS below: two exact,
+// independently-checked shapes, either of which is accepted per side, never a
+// blanket opaque-string accept — anything outside both named shapes is a
+// FORMAT VIOLATION, not a silent pass-through.
+function isBoardSyncToken(v) {
+  if (typeof v !== 'string' || v.length === 0 || !SYNC_TOKEN_B64URL_RE.test(v)) return false;
+  let json;
+  try {
+    json = atob(v.replace(/-/g, '+').replace(/_/g, '/'));
+  } catch {
+    return false;
+  }
+  let obj;
+  try {
+    obj = JSON.parse(json);
+  } catch {
+    return false;
+  }
+  return obj !== null && typeof obj === 'object'
+    && obj.v === 1
+    && typeof obj.seq === 'number' && Number.isFinite(obj.seq)
+    && typeof obj.iat === 'number' && Number.isFinite(obj.iat);
+}
+function isSyncToken(v) {
+  return typeof v === 'string' && (SPINE_SYNC_TOKEN_RE.test(v) || isBoardSyncToken(v));
+}
 // Generic ISO-8601 (date + time + optional fraction + Z-or-offset) — FORMAT
 // validity only. Whether two differently-formatted-but-both-valid timestamps
 // are tolerated as equivalent is NOT this mask's call: that is the parity
@@ -35,6 +69,7 @@ export const MASK_INVENTORY = Object.freeze([
   Object.freeze({ key: 'deleted_at', format: 'iso8601_or_null', test: (v) => ISO8601_RE.test(v) }),
   Object.freeze({ key: 'due', format: 'iso8601_or_null', test: (v) => ISO8601_RE.test(v) }),
   Object.freeze({ key: 'resolved_at', format: 'iso8601_or_null', test: (v) => ISO8601_RE.test(v) }),
+  Object.freeze({ key: 'sync_token', format: 'sync_token', test: (v) => isSyncToken(v) }),
 ]);
 
 const BY_KEY = new Map(MASK_INVENTORY.map((e) => [e.key, e]));

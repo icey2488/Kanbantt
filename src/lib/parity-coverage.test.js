@@ -20,9 +20,13 @@
  *   F9  card_update: mock accepts patch.depends_on:null (stores literal
  *       null); real rejects it validation_failed — a mock-side spec gap
  *   F10 escalation_resolve: mock always succeeds, even for an unknown id;
- *       real returns not_found — no not_found path exists in the mock
- *   F13 card_list's sync_token is not in the mask inventory and byte-diffs
- *       on every comparison, even a trivially-matching empty snapshot
+ *       real returns not_found. The mock's DEFAULT stays the fixture echo
+ *       (existing provider tests depend on it) — FIXED by adding an opt-in
+ *       `notFoundOnUnknownEscalation` harness option (spine-mcp-test-server.js)
+ *       so a test CAN reach the not_found path when it wants to
+ *   F13 card_list's sync_token was not in the mask inventory and byte-diffed
+ *       on every comparison, even a trivially-matching empty snapshot — FIXED:
+ *       sync_token is now a MASK_INVENTORY entry (parity-mask.js)
  *
  * Run:  node --test src/lib/parity-coverage.test.js
  */
@@ -80,7 +84,7 @@ async function currentVersion(target, id) {
 export const COVERAGE_TABLE = Object.freeze([
   { tool: 'board_get', shared: true, happy: 'RED (pre-existing, see parity-probe.test.js harness smoke)', error: 'n/a (no args)' },
   { tool: 'project_list', shared: true, happy: 'GREEN', error: 'n/a (pure enumeration read)' },
-  { tool: 'card_list', shared: true, happy: 'GREEN (cards-only, empty snapshot) / RED (full response — F13)', error: 'n/a (pure read)' },
+  { tool: 'card_list', shared: true, happy: 'GREEN (cards-only, empty snapshot) / GREEN (full response — F13 fixed)', error: 'n/a (pure read)' },
   { tool: 'card_create', shared: true, happy: 'RED (F3,F4,F5,F6); self-consistency GREEN', error: 'GREEN (empty title)' },
   { tool: 'card_update', shared: true, happy: 'RED (F3,F4,F5,F6); self-consistency GREEN', error: 'GREEN (malformed tier); RED (not_found F7, conflict F8, depends_on:null F9)' },
   { tool: 'card_move', shared: true, happy: 'RED (F3,F4,F5,F6); self-consistency GREEN', error: 'RED (not_found F7)' },
@@ -88,7 +92,7 @@ export const COVERAGE_TABLE = Object.freeze([
   { tool: 'card_retier', shared: true, happy: 'RED (F3,F4,F5,F6); self-consistency GREEN', error: 'GREEN (untiered); RED (not_found F7)' },
   { tool: 'card_archive', shared: true, happy: 'RED (F3,F4,F5,F6); self-consistency GREEN', error: 'GREEN (already-archived); RED (not_found F7)' },
   { tool: 'card_unarchive', shared: true, happy: 'RED (F3,F4,F5,F6); self-consistency GREEN', error: 'GREEN (not-archived); RED (not_found F7)' },
-  { tool: 'escalation_resolve', shared: true, happy: 'UNBUILT — needs real-side escalation seeding, out of build-2 time budget', error: 'RED (F10 — mock never 404s)' },
+  { tool: 'escalation_resolve', shared: true, happy: 'UNBUILT — needs real-side escalation seeding, out of build-2 time budget', error: 'RED by default (F10 — mock echoes, does not 404); GREEN opt-in via notFoundOnUnknownEscalation' },
   { tool: 'card_get', shared: false, happy: 'UNBUILT — no real-side counterpart (Finding 1)', error: 'UNBUILT (Finding 1)' },
   { tool: 'column_create', shared: false, happy: 'UNBUILT (Finding 1)', error: 'UNBUILT (Finding 1)' },
   { tool: 'column_update', shared: false, happy: 'UNBUILT (Finding 1)', error: 'UNBUILT (Finding 1)' },
@@ -130,10 +134,10 @@ test('card_list: empty-snapshot cards array parities (sync_token excluded from t
   }
 });
 
-test('card_list: F13 — sync_token is unmasked and breaks the FULL response even on this same empty snapshot', async () => {
+test('card_list: F13 fixed — sync_token is now in the mask inventory, so the FULL response parities on this same empty snapshot', async () => {
   const r = await sendWireStep(real, 'card_list', {});
   const m = await sendWireStep(mock, 'card_list', {});
-  assert.throws(() => assertParity('card_list', m, r), /sync_token/);
+  assertParity('card_list', m, r);
 });
 
 /* ── card_create ── */
@@ -374,4 +378,18 @@ test('escalation_resolve: F10 — mock always succeeds on an unknown id; real re
   const m = await sendWireStep(mock, 'escalation_resolve', { id: 'nonexistent', resolution: 'approve', resolution_rationale: 'probe coverage' });
   assert.equal(r.body.code, 'not_found');
   assert.equal(m.body.isError, undefined, 'mock has no not_found path for escalation_resolve today — this is the finding');
+});
+
+test('escalation_resolve: F10 harness fix — opt-in notFoundOnUnknownEscalation matches the real not_found shape', async () => {
+  const strictMock = createMockTarget({ notFoundOnUnknownEscalation: true });
+  try {
+    const r = await sendWireStep(real, 'escalation_resolve', { id: 'nonexistent', resolution: 'approve', resolution_rationale: 'probe coverage' });
+    const m = await sendWireStep(strictMock, 'escalation_resolve', { id: 'nonexistent', resolution: 'approve', resolution_rationale: 'probe coverage' });
+    assert.equal(m.body.isError, true);
+    assert.equal(m.body.code, 'not_found');
+    assert.equal(r.body.code, m.body.code, 'harness now has a reachable not_found path for escalation_resolve, matching real');
+  } finally {
+    await closeSession(strictMock);
+    await stopMockTarget(strictMock);
+  }
 });

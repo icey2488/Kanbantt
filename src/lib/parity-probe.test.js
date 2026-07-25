@@ -97,8 +97,8 @@ test('T3b: a volatile key present on one side, absent on the other, reds', () =>
 /* ── T4: MASK-INVENTORY PIN — exact count + exact format names. Loosening the
  * mask is a visible edit to THIS test, never a quiet one-line change. ── */
 
-test('T4: mask inventory is pinned to exactly 8 entries with these formats', () => {
-  assert.equal(MASK_INVENTORY.length, 8);
+test('T4: mask inventory is pinned to exactly 9 entries with these formats', () => {
+  assert.equal(MASK_INVENTORY.length, 9);
   const shape = MASK_INVENTORY.map((e) => `${e.key}:${e.format}`).sort();
   assert.deepEqual(shape, [
     'archived_at:iso8601_or_null',
@@ -107,6 +107,7 @@ test('T4: mask inventory is pinned to exactly 8 entries with these formats', () 
     'due:iso8601_or_null',
     'id:uuid',
     'resolved_at:iso8601_or_null',
+    'sync_token:sync_token',
     'updated_at:iso8601_or_null',
     'version:version_token',
   ].sort());
@@ -116,10 +117,11 @@ test('T4: mask inventory is pinned to exactly 8 entries with these formats', () 
  * entry. Adding or reclassifying an entry is a visible, deliberate edit to
  * THIS test, never a quiet one-line change. ── */
 
-test('T4b: the parity register is pinned to exactly 2 entries with these dispositions', () => {
-  assert.equal(PARITY_REGISTER.length, 2);
+test('T4b: the parity register is pinned to exactly 3 entries with these dispositions', () => {
+  assert.equal(PARITY_REGISTER.length, 3);
   const shape = PARITY_REGISTER.map((e) => `${e.id}:${e.disposition}`).sort();
   assert.deepEqual(shape, [
+    'budget-cap-non-enforcement:KNOWN_DEBT',
     'content-type-json-vs-sse:KNOWN_DEBT',
     'timestamp-ms-z-vs-us-offset:RATIFIED_EQUIVALENT',
   ].sort());
@@ -285,6 +287,42 @@ test('identityBlock reports a sha + dirty flag for both repos', () => {
   assert.match(block.spine.sha, /^[0-9a-f]{40}$/);
   assert.equal(typeof block.board.dirty, 'boolean');
   assert.equal(typeof block.spine.dirty, 'boolean');
+});
+
+/* ── T11: WRITE-BOUNDARY BUDGET-CAP ENVELOPE TOLERANCE — the register's entry
+ * 3 (Finding 2, operator-ratified KNOWN_DEBT). A whole-envelope divergence
+ * (mock accepts, real rejects with a budget-cap validation_failed) is its own
+ * consultation surface (parity-differ.js), never a mask/timestamp/content-type
+ * one, because the two bodies are structurally unrelated shapes. Proven the
+ * same way as T6b/T9a: the tolerance is the register's doing, not inherent
+ * differ correctness, and removing the entry reds the SAME pair. ── */
+
+test('T11a: mock accepts an over-budget write while real rejects it — does not red (register KNOWN_DEBT)', () => {
+  const a = step(200, 'application/json', { card: { id: VALID_ID } }); // mock: no cap enforced
+  const b = step(200, 'application/json', {
+    isError: true, code: 'validation_failed', message: 'card.description exceeds 16384 chars', meta: {},
+  });
+  assert.equal(diffStepResults('card_create', a, b).ok, true);
+});
+
+test('T11a-proof: with the budget-cap entry removed, the SAME pair REDs', () => {
+  const a = step(200, 'application/json', { card: { id: VALID_ID } });
+  const b = step(200, 'application/json', {
+    isError: true, code: 'validation_failed', message: 'card.description exceeds 16384 chars', meta: {},
+  });
+  const { ok, violations } = diffStepResults('card_create', a, b, {
+    register: withoutEntry('budget-cap-non-enforcement'),
+  });
+  assert.equal(ok, false);
+  assert.ok(violations.some((v) => v.kind === 'payload'));
+});
+
+test('T11b: an isError divergence NOT naming a budget cap still reds, entry present', () => {
+  const a = step(200, 'application/json', { card: { id: VALID_ID } });
+  const b = step(200, 'application/json', { isError: true, code: 'not_found', message: 'no card', meta: {} });
+  const { ok, violations } = diffStepResults('card_create', a, b);
+  assert.equal(ok, false);
+  assert.ok(violations.some((v) => v.kind === 'payload'));
 });
 
 /* ── STALENESS: any register entry matching zero observed divergences across
