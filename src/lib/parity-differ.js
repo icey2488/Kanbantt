@@ -41,6 +41,24 @@ export function diffStepResults(stepName, a, b, { register = PARITY_REGISTER } =
   }
   // ctA.params / ctB.params are ignored per D2 — charset et al. must never red (T6a).
 
+  // Domain-error ENVELOPE divergence (register-consulted): one side succeeded
+  // and the other errored on the SAME step — e.g. a write-boundary budget cap
+  // the register documents as tolerated KNOWN_DEBT (parity-register.js's
+  // 'budget-cap-non-enforcement'). This is its own consultation point (never
+  // a mask/timestamp/content-type surface) because the two bodies are
+  // structurally unrelated shapes, not a shared-key value mismatch. Only an
+  // ACTUAL register match skips the payload byte-diff below; an unmatched
+  // isError divergence falls through to it completely untouched, exactly as
+  // before this surface existed.
+  let envelopeTolerated = false;
+  if (Boolean(a.body && a.body.isError) !== Boolean(b.body && b.body.isError)) {
+    const match = findRegisterMatch(register, a.body, b.body);
+    if (match) {
+      recordDivergenceObserved(match.id);
+      envelopeTolerated = true;
+    }
+  }
+
   const maskViolationsA = [];
   const maskViolationsB = [];
   const maskedA = applyMask(a.body, maskViolationsA);
@@ -61,10 +79,12 @@ export function diffStepResults(stepName, a, b, { register = PARITY_REGISTER } =
     }
   }
 
-  const sa = stableStringify(maskedA);
-  const sb = stableStringify(maskedB);
-  if (sa !== sb) {
-    violations.push({ kind: 'payload', stepName, a: sa, b: sb });
+  if (!envelopeTolerated) {
+    const sa = stableStringify(maskedA);
+    const sb = stableStringify(maskedB);
+    if (sa !== sb) {
+      violations.push({ kind: 'payload', stepName, a: sa, b: sb });
+    }
   }
 
   return { ok: violations.length === 0, violations };

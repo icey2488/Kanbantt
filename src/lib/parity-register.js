@@ -76,6 +76,25 @@ function isJsonSseTransportPair(a, b) {
   return pair.size === expected.size && [...pair].every((x) => expected.has(x));
 }
 
+// ── ENTRY 3 support: write-boundary budget-cap non-enforcement (Finding 2) ──
+//
+// Not a per-key value mismatch like the two entries above: the tolerated pair
+// is a WHOLE-RESULT-ENVELOPE divergence on the SAME over-budget write — the
+// harness/board's ok envelope (no cap enforced) paired with the real spine's
+// validation_failed rejection naming one of the five budget-cap constants
+// (parity-budget.js). Recognized ONLY as that exact pair; a validation_failed
+// for any OTHER reason, or two harness successes, falls through as "entry does
+// not apply" and still reds like any unrecognized divergence.
+const BUDGET_CAP_LIMIT_RE = /\b(16384|24|2048|4|32768)\b/;
+
+function isUnenforcedBudgetCapPair(a, b) {
+  const [mockSide, realSide] = (a && a.isError === undefined) ? [a, b] : [b, a];
+  if (mockSide == null || typeof mockSide !== 'object' || mockSide.isError !== undefined) return false;
+  if (realSide == null || typeof realSide !== 'object') return false;
+  if (realSide.isError !== true || realSide.code !== 'validation_failed') return false;
+  return BUDGET_CAP_LIMIT_RE.test(String(realSide.message || ''));
+}
+
 export const PARITY_REGISTER = Object.freeze([
   Object.freeze({
     id: 'timestamp-ms-z-vs-us-offset',
@@ -105,6 +124,24 @@ export const PARITY_REGISTER = Object.freeze([
       + 'ruling that the difference is fine; it is owned debt (see finding_card_id).',
     finding_card_id: 'e39995e1-4691-49c9-a91b-4475d6ec3bc7',
     check: isJsonSseTransportPair,
+  }),
+  Object.freeze({
+    id: 'budget-cap-non-enforcement',
+    surface: 'card-write:budget-cap-enforcement',
+    mock_expected: 'ok (no cap enforced)',
+    real_expected: 'validation_failed',
+    disposition: 'KNOWN_DEBT',
+    rationale:
+      'Operator-ratified (Finding 2, parity-boundary.test.js): the real spine enforces '
+      + 'all 5 write-boundary budget caps (description 16384 chars; metadata 24 keys, '
+      + '2048 chars/value, depth 4, 32768 bytes total — parity-budget.js); the harness '
+      + 'and card-store enforce none of them. Ruling: resource limits are server-side '
+      + 'enforcement, so duplicating spine budget accounting on the board is brittle '
+      + 'dual-maintenance — the board accepts a possible 400 rather than mirroring caps. '
+      + 'Consequence: an over-budget payload passes in local dev and is rejected only by '
+      + 'the live spine. Registered so the gap is loud, not silent.',
+    finding_card_id: '870b54db-62d4-4b8e-b162-0070b19d5598',
+    check: isUnenforcedBudgetCapPair,
   }),
 ]);
 
