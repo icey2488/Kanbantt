@@ -107,3 +107,52 @@ test('M5: live manifest union — pins the CURRENT real(11)-vs-mock(20) gap (Fin
     await stopMockTarget(mock);
   }
 });
+
+/* ── LIVE, REAL-DEPLOYMENT-EQUIVALENT PIN (Finding 1 — resolved as a
+ * probe-config fix, not a board defect). The harness's ALL_TOOLS is a
+ * configurable SUPERSET (`omitTools`, see M4): the harness advertises 20
+ * tools where the deployed real spine advertises 11. M5 above pins that raw
+ * gap as a fact; reading it as a parity VIOLATION is the actual bug, because
+ * the 9 extra harness tools are OPTIONAL CAPABILITIES the real spine hasn't
+ * deployed yet, not tools the harness has that the real spine will never
+ * have. So the manifest-union check here compares the harness's
+ * REAL-DEPLOYMENT-EQUIVALENT surface — `omitTools` pinned to exactly the 9
+ * optional-capability tools below — against the real spine's advertised 11.
+ * A genuinely real-only tool (present in realTools, absent from the harness
+ * entirely) still reds via `onlyB`, exactly as M2's pure-logic case already
+ * proves generically; this pin does not, and structurally cannot, silence
+ * that class of violation. ── */
+
+// The 9 tools OPTIONAL_CAPABILITY_TOOLS omits from the comparison — each is an
+// undeployed capability, not a real-only gap:
+//   artifact_list             — build/CI artifact listing; no real-side route yet
+//   card_get                  — single-card fetch; real spine only exposes card_list
+//   column_create/update/delete — column CRUD; the real spine's board schema is fixed today
+//   escalation_list            — escalation enumeration; only escalation_resolve is deployed
+//   tag_create/update/delete   — tag CRUD; tags are read-only on the real spine today
+const OPTIONAL_CAPABILITY_TOOLS = [
+  'artifact_list', 'card_get', 'column_create', 'column_delete',
+  'column_update', 'escalation_list', 'tag_create', 'tag_delete', 'tag_update',
+].sort();
+
+test('M6: live manifest union — harness real-deployment-equivalent surface (11) matches real spine (11); Finding 1 resolved as probe-config', async () => {
+  const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH || 'C:\\Users\\Raide\\code\\claunker-hermes';
+  const real = await spawnRealSpine({ hermesRepoPath });
+  const equivalentMock = createMockTarget({ omitTools: OPTIONAL_CAPABILITY_TOOLS });
+  try {
+    const realTools = await listTools(real);
+    const equivalentMockTools = await listTools(equivalentMock);
+    const d = diffToolManifest(equivalentMockTools, realTools, { floor: REAL_TOOL_COUNT_FLOOR, floorTarget: 'b' });
+
+    assert.equal(equivalentMockTools.length, 11, 'omitting the 9 optional-capability tools leaves exactly the real-deployment-equivalent 11');
+    assert.equal(d.floorOk, true, 'real spine tool count must clear the hardcoded floor');
+    assert.deepEqual(d.onlyB, [], 'no tool is real-only — a genuinely real-only tool would still red here');
+    assert.deepEqual(d.onlyA, [], 'no optional-capability tool reads as a parity violation once the comparison set excludes them');
+    assert.equal(d.ok, true, 'Finding 1 resolved: the real-deployment-equivalent surfaces match');
+  } finally {
+    await closeSession(real);
+    await closeSession(equivalentMock);
+    await real.stop();
+    await stopMockTarget(equivalentMock);
+  }
+});
