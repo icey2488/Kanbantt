@@ -178,6 +178,13 @@ function patchTierToInt(value) {
  *        (set >1 to exercise the provider's schema_unsupported refusal).
  * @param {Object<string,{code,message,meta}>} [opts.errorOn]  force a tool to
  *        always return the given domain error (e.g. rate_limited with retry_after).
+ * @param {boolean} [opts.notFoundOnUnknownEscalation]  F10 — when true,
+ *        escalation_resolve returns not_found for an id absent from the
+ *        escalation fixture, matching the real spine. Default false PRESERVES
+ *        the mock's historical fixture-echo response for an unknown id
+ *        (existing provider tests assert on that echo); this is a narrow,
+ *        opt-in seam for a test to exercise the 404 path specifically, not a
+ *        removal of the echo default.
  * @param {Array<object>} [opts.escalations]  MINIMAL escalation fixture (the mock
  *        previously had NO escalation model — escalation_list was a bare [] stub).
  *        Entries follow the spine's linkage the archive gate + projection badge share:
@@ -199,7 +206,7 @@ function patchTierToInt(value) {
  *        either way (project is server-side semantics, exactly as the real lens).
  * @returns {{ url, fetchFn, store, server, escalations, createdProjects, close }}
  */
-export function createMcpTestServer({ seed, name = 'Claunker', omitTools = [], payloadStyle = 'structured', schemaVersion = 1, errorOn = {}, escalations = [], projects = null } = {}) {
+export function createMcpTestServer({ seed, name = 'Claunker', omitTools = [], payloadStyle = 'structured', schemaVersion = 1, errorOn = {}, escalations = [], projects = null, notFoundOnUnknownEscalation = false } = {}) {
   const store = createStore({ storage: memStorage(), actor: { type: 'agent', id: 'spine' } });
   store.load();
   if (typeof seed === 'function') seed(store);
@@ -522,6 +529,9 @@ export function createMcpTestServer({ seed, name = 'Claunker', omitTools = [], p
             esc.resolution = a.resolution;
             esc.resolution_rationale = a.resolution_rationale;
             return ok({ escalation: { ...esc, status: 'resolved' } });
+          }
+          if (notFoundOnUnknownEscalation) {
+            return domainError('not_found', `escalation ${a.id} does not exist`, { id: a.id });
           }
           return ok({ escalation: { id: a.id, status: 'resolved', resolution: a.resolution, resolution_rationale: a.resolution_rationale } });
         }
