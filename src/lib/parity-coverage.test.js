@@ -21,8 +21,9 @@
  *       null); real rejects it validation_failed — a mock-side spec gap
  *   F10 escalation_resolve: mock always succeeds, even for an unknown id;
  *       real returns not_found — no not_found path exists in the mock
- *   F13 card_list's sync_token is not in the mask inventory and byte-diffs
- *       on every comparison, even a trivially-matching empty snapshot
+ *   F13 card_list's sync_token was not in the mask inventory and byte-diffed
+ *       on every comparison, even a trivially-matching empty snapshot — FIXED:
+ *       sync_token is now a MASK_INVENTORY entry (parity-mask.js)
  *
  * Run:  node --test src/lib/parity-coverage.test.js
  */
@@ -80,7 +81,7 @@ async function currentVersion(target, id) {
 export const COVERAGE_TABLE = Object.freeze([
   { tool: 'board_get', shared: true, happy: 'RED (pre-existing, see parity-probe.test.js harness smoke)', error: 'n/a (no args)' },
   { tool: 'project_list', shared: true, happy: 'GREEN', error: 'n/a (pure enumeration read)' },
-  { tool: 'card_list', shared: true, happy: 'GREEN (cards-only, empty snapshot) / RED (full response — F13)', error: 'n/a (pure read)' },
+  { tool: 'card_list', shared: true, happy: 'GREEN (cards-only, empty snapshot) / GREEN (full response — F13 fixed)', error: 'n/a (pure read)' },
   { tool: 'card_create', shared: true, happy: 'RED (F3,F4,F5,F6); self-consistency GREEN', error: 'GREEN (empty title)' },
   { tool: 'card_update', shared: true, happy: 'RED (F3,F4,F5,F6); self-consistency GREEN', error: 'GREEN (malformed tier); RED (not_found F7, conflict F8, depends_on:null F9)' },
   { tool: 'card_move', shared: true, happy: 'RED (F3,F4,F5,F6); self-consistency GREEN', error: 'RED (not_found F7)' },
@@ -130,10 +131,10 @@ test('card_list: empty-snapshot cards array parities (sync_token excluded from t
   }
 });
 
-test('card_list: F13 — sync_token is unmasked and breaks the FULL response even on this same empty snapshot', async () => {
+test('card_list: F13 fixed — sync_token is now in the mask inventory, so the FULL response parities on this same empty snapshot', async () => {
   const r = await sendWireStep(real, 'card_list', {});
   const m = await sendWireStep(mock, 'card_list', {});
-  assert.throws(() => assertParity('card_list', m, r), /sync_token/);
+  assertParity('card_list', m, r);
 });
 
 /* ── card_create ── */

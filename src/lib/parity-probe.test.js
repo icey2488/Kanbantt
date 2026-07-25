@@ -97,8 +97,8 @@ test('T3b: a volatile key present on one side, absent on the other, reds', () =>
 /* ── T4: MASK-INVENTORY PIN — exact count + exact format names. Loosening the
  * mask is a visible edit to THIS test, never a quiet one-line change. ── */
 
-test('T4: mask inventory is pinned to exactly 8 entries with these formats', () => {
-  assert.equal(MASK_INVENTORY.length, 8);
+test('T4: mask inventory is pinned to exactly 9 entries with these formats', () => {
+  assert.equal(MASK_INVENTORY.length, 9);
   const shape = MASK_INVENTORY.map((e) => `${e.key}:${e.format}`).sort();
   assert.deepEqual(shape, [
     'archived_at:iso8601_or_null',
@@ -107,6 +107,7 @@ test('T4: mask inventory is pinned to exactly 8 entries with these formats', () 
     'due:iso8601_or_null',
     'id:uuid',
     'resolved_at:iso8601_or_null',
+    'sync_token:sync_token',
     'updated_at:iso8601_or_null',
     'version:version_token',
   ].sort());
