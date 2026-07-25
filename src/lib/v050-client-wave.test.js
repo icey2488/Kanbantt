@@ -130,6 +130,42 @@ test('cardUpdate depends_on absent: field unchanged', async () => {
   await harness.close();
 });
 
+// F9 (parity probe, PR #11): depends_on is type-strict per spec v0.5.0 — clears
+// via [] only, null → validation_failed. The board itself never sends null (it
+// always diffs to [] on clear, see App.jsx), and the real spine 400s on it, but
+// pre-fix the provider forwarded patch.depends_on:null unguarded and both the
+// local harness and card-store silently accepted it — a payload that only fails
+// in production. This asserts the guard: a structurally-invalid null is caught
+// client-side and NEVER reaches the wire (fetchFn), independent of what any
+// server/harness would have done with it.
+test('cardUpdate depends_on:null is rejected client-side before the wire (F9 guard)', async () => {
+  const harness = createMcpTestServer();
+  const wireCalls = [];
+  const spyFetch = async (url, init) => {
+    wireCalls.push(init && init.body ? JSON.parse(init.body) : null);
+    return harness.fetchFn(url, init);
+  };
+  const provider = createMCPProvider({ baseUrl: harness.url, fetchFn: spyFetch });
+  await provider.connect();
+
+  harness.store.create({ id: 'c1', title: 'Alpha', column_id: 'todo', priority: 'med', depends_on: ['c2'] });
+  const v1 = harness.store.get('c1').version;
+  const callsBeforeAttempt = wireCalls.length;
+
+  await assert.rejects(
+    () => provider.cardUpdate('c1', { depends_on: null, expected_version: v1 }),
+    (e) => e.code === 'validation_failed',
+    'depends_on:null must throw a client-side validation_failed, not forward to the wire',
+  );
+  assert.equal(wireCalls.length, callsBeforeAttempt, 'no new wire call was made for the rejected patch');
+
+  const fresh = harness.store.get('c1');
+  assert.deepEqual(fresh.depends_on, ['c2'], 'store untouched — the invalid patch never reached it');
+
+  await provider.disconnect();
+  await harness.close();
+});
+
 /* ================================================================== */
 /* Patch builder key-presence audit                                     */
 /* ================================================================== */

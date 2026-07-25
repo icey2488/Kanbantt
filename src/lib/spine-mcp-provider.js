@@ -610,8 +610,22 @@ export function createMCPProvider({
       if (impact !== undefined) patch.impact = impact;
       // due: nullable ISO 8601; null = clear (key-presence semantics).
       if (due !== undefined) patch.due = due;
-      // depends_on: [] = clear (type-strict per spec; null → validation_failed).
-      if (depends_on !== undefined) patch.depends_on = depends_on;
+      // depends_on: [] = clear (type-strict per spec v0.5.0 §Card; null →
+      // validation_failed). The board itself never sends null (it always diffs
+      // to [] on clear), so a null here is a caller bug, not a real signal — reject
+      // it BEFORE the wire (mirroring the guarded-set present-null pattern used for
+      // tier/archived_at/deleted_at) rather than silently omitting the key, which
+      // would let a caller believe a clear succeeded when nothing happened.
+      if (depends_on !== undefined) {
+        if (depends_on === null) {
+          throw new MCPProviderError(
+            'validation_failed',
+            'depends_on: null is invalid — send [] to clear dependencies',
+            { field: 'depends_on' },
+          );
+        }
+        patch.depends_on = depends_on;
+      }
       return toInternalCard((await call('card_update', { id, patch, expected_version })).card);
     },
     async cardMove(id, toState, { order, expected_version } = {}) {
