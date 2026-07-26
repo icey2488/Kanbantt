@@ -32,7 +32,7 @@ The board speaks a documented MCP contract: [docs/kanbantt-mcp-spec.md](docs/kan
 
 Implementing a server? Start with [docs/BYO-SPINE.md](docs/BYO-SPINE.md): the short list of requirements that make a spec-conformant server actually work from a browser client (CORS, session headers, version tokens), plus how the board reports failures while you debug.
 
-The in-repo mock spine harness (`src/lib/spine-mcp-test-server.js`) is contracted to exact parity with the board's own `LocalProvider`, not to mirror any specific real spine — see [docs/PROVIDER-PARITY-CONTRACT.md](docs/PROVIDER-PARITY-CONTRACT.md).
+The in-repo mock spine harness (`src/lib/spine-mcp-test-server.js`) is contracted to exact parity with the board's own `LocalProvider`, not to mirror any specific real spine — see [docs/HARNESS-FIDELITY-CONTRACT.md](docs/HARNESS-FIDELITY-CONTRACT.md).
 
 ## Token handling
 
