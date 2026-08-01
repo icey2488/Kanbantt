@@ -1,3 +1,7 @@
+/*
+ * FROZEN — LOCAL/BYO-SPINE VARIANT (2026-07-31, SPEC-DIVERGENCES Register #13, claunker-ops 23afda1). No production role: the production spine is the Python/SQLite server. This module family (spine-server, spine-drive-persistence, and the spine-* modules they consume) is frozen at its spec version; its tests certify self-consistency at freeze time only. BYO revival hard-gates on contract re-verification against the live production server. Persistence-port work is tracked on board card 1c0c316a.
+ */
+
 /**
  * Claunker MCP spine SERVER — the method surface (Phase 2, Step 3 capstone).
  *
