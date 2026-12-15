@@ -7,7 +7,7 @@
  *
  * It is the SELECTION SEAM, not a board rewrite. The board consumes the active
  * provider's data unchanged: the controller polls board_get + card_list and
- * pushes the result through the injected `applyModel` ({ columns, cards, flags })
+ * pushes the result through the injected `applyModel` ({ columns, tags, cards, flags })
  * — the same role drive-sync's `applyBlob` plays.
  *
  * Connection flow:
@@ -30,6 +30,7 @@
  */
 
 import { createMCPProvider } from './spine-mcp-provider.js';
+import { toBoardTags } from './spine-tag-catalog.js';
 
 export const LOCAL_INDICATOR = 'Local';
 export const MCP_UNAVAILABLE_INDICATOR = 'Local (MCP unavailable)';
@@ -107,7 +108,7 @@ function withTimeout(promise, ms, schedule, cancel) {
  * @param {object}   opts
  * @param {object}   opts.config        kanbantt_config: { data_source, mcp:{url,auth_token}, poll_interval_ms }
  * @param {()=>object} opts.makeProvider factory → an UNCONNECTED MCPProvider (controller owns connect()/timeout)
- * @param {(model)=>void} [opts.applyModel] the board refresh path (gets { columns, cards, flags })
+ * @param {(model)=>void} [opts.applyModel] the board refresh path (gets { columns, tags, cards, flags })
  * @param {(fn,ms)=>any}  [opts.schedule] / [opts.cancel]   timer injection
  * @param {number}   [opts.pollIntervalMs] / [opts.pingTimeoutMs]
  * @param {boolean|()=>boolean} [opts.includeArchived]  whether the poll's card_list
@@ -401,6 +402,11 @@ export function createMcpConnection({
   function buildModel(board, cards, includedArchived) {
     return {
       columns: toBoardColumns(board && board.columns),
+      // The board's tag catalog (board_get → board.tags), mapped to the local
+      // catalog shape { id, name, color }; tier:N left out, a missing/malformed
+      // field → []. Re-fetched every tick, so a tag that first appears on a card
+      // gains its chip on the next poll (see spine-tag-catalog.js).
+      tags: toBoardTags(board && board.tags),
       cards: (cards || []).filter((c) => c && c.column_id != null),
       flags: state.featureFlags,
       // Which fetch mode produced this model (spec v0.4.0): only a model built from
@@ -415,7 +421,7 @@ export function createMcpConnection({
     // and the captured `active` keeps the in-flight calls from crashing on it.
     const active = provider;
     // Full snapshot each tick (sync_token incremental sync is a later
-    // optimization): board_get for columns, card_list for the live cards. The
+    // optimization): board_get for columns + tags, card_list for the live cards. The
     // server's `column_id` is authoritative — never recomputed here.
     pollInFlight = true; // marks the poll path for degradeOnFatal's strike accounting (FIX C)
     try {

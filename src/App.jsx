@@ -261,8 +261,8 @@ const safeDelete = async (key) => {
 // boundary so no visual component has to change.
 const cardToTask = (card) => ({ ...card, status: card.column_id });
 
-// Stable empty-tags reference for the live-spine board (spine Tasks carry no
-// board tags); a fresh [] each render would needlessly bust the filter memo.
+// Stable empty-tags fallback for a live-spine model that carries no `tags`
+// catalog; a fresh [] each render would needlessly bust the filter memo.
 const NO_TAGS = [];
 // Shown when a board edit is attempted against the read-only live-spine mirror.
 const READONLY_MSG = 'Live spine view is read-only';
@@ -3774,10 +3774,14 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
           <div>
             <label style={fieldLabel}>Tags</label>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+              {/* TagChip is a <span>, which the read-only fieldset does NOT inert, so
+                  drop its click there (the read-only MCP mirror now has a real tag
+                  catalog; a toggle could never be saved). readOnly is MCP-only, so
+                  local mode is unchanged. */}
               {tags.map((tag) => (
                 <TagChip key={tag.id} tag={tag} size="md"
                   active={(draft.tags || []).includes(tag.id)}
-                  onClick={() => toggleTag(tag.id)} />
+                  onClick={readOnly ? undefined : () => toggleTag(tag.id)} />
               ))}
               {newTagInput ? (
                 <input autoFocus type="text" value={newTagName}
@@ -5588,8 +5592,9 @@ export default function App() {
   // Live-spine board source. While an MCP provider is active, the board renders
   // the polled spine model in place of the local store — a READ-ONLY mirror
   // (writes are gated below; the next poll is the source of truth). Spine Tasks
-  // carry no board tags or dates, so map them to the view's task shape with
-  // neutral display defaults (null due = no chip; never fabricate a date).
+  // may lack dates, so map them to the view's task shape with neutral display
+  // defaults (null due = no chip; never fabricate a date). Their tag ids resolve
+  // against the board_get tag catalog (activeTags below).
   const mcpActive = !!(spineState && spineState.provider === 'mcp' && spineModel);
   // True while the controller is in RECONNECTING state (mid-session drop with backoff
   // retry active). In this state: provider stays 'mcp' (mcpActive remains true, board
@@ -5668,7 +5673,10 @@ export default function App() {
       }));
   }, [spineModel]);
   const activeColumns = mcpActive ? spineModel.columns : columns;
-  const activeTags = mcpActive ? NO_TAGS : tags;
+  // MCP mode: the polled board_get tag catalog (mcp-connection buildModel →
+  // spine-tag-catalog toBoardTags: { id, name: id, color }, tier:N left out).
+  // A card tag missing from it is dropped from display, as for local mode.
+  const activeTags = mcpActive ? (spineModel.tags || NO_TAGS) : tags;
   const baseTasks = mcpActive ? spineTasks : tasks;
 
   // Theme + sync toggle are device-local; load them on mount (and purge the
