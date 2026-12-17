@@ -1,0 +1,94 @@
+# Dashboard tab
+
+The Dashboard tab answers four questions in under a minute: what needs me,
+what is being built, how it fits together, and what changed since my last
+visit. Board, Calendar, Timeline and Matrix are unchanged; the dashboard is a
+fifth tab, loaded only when opened.
+
+## Data rules
+
+- **Opt-in.** The tab shows nothing until you import a snapshot or open the
+  labeled demo. The only live feed it can read in the browser is the board you
+  already connected, and only after you tick "Add asks from the live board".
+- **Read-only.** Nothing in the tab writes to any source. "Respond at" links
+  open the source where you answer.
+- **Capability-gated.** The live-board option appears only when a board is
+  connected over MCP, and reads nothing while it is reconnecting.
+- **Private data stays out of URLs, logs and public assets.** Deep links hold
+  only the tab, enum filters and IDs. Search text is kept in memory. The
+  last-visit marker stores only a time, per data source (demo or import). An imported
+  snapshot is kept in memory unless you tick "Remember on this device".
+- **Freshness is always visible.** The Sources panel lists every feed with its
+  mode (live or synthetic), status, age, what it covers and any error. Stale
+  and failed feeds mark the metrics that rely on them, and missing data shows
+  as "unknown".
+
+## Tabs
+
+- **Overview.** "Waiting on me" first: each open request assigned to you, with
+  the question, options, recommendation (or "No recommendation documented"),
+  requester, wait time, deadline, what it affects and unblocks, and links to
+  respond at the source. Ranked by urgency, impact and age; the score breakdown
+  is shown. Duplicates across feeds are merged and resolved requests drop off
+  on refresh. Blockers owned by others and requests with no owner are listed
+  separately, followed by changes since your last visit, work active in the
+  last 7 days, and stale work.
+- **Components.** One row per stable component ID: purpose, owner, lifecycle
+  (designed, built, merged, deployed, verified, from evidence only), next
+  milestone, dependencies, blockers, time in stage, last activity, design and
+  implementation review rounds, open findings by severity and test status.
+  Each opens a detail panel with the dated evidence trail.
+- **Architecture.** An interactive map: pan, zoom from system to subsystem to
+  component, fit and reset, search, collapsible groups, upstream and
+  downstream tracing. Edges are directed and labeled; runtime, data flow and
+  work dependencies are drawn differently; planned parts are dashed. "Show on
+  map" from a decision highlights the nodes it affects. Mouse, touch and
+  keyboard all work (arrows pan, + and − zoom, 0 fits), and a list view is
+  offered for screen readers and small screens.
+- **Governance.** Canonical documents with repo, path, revision and approval
+  status, the components they affect, every required copy with pinned and
+  current versions, last verification and diffs. Copies are flagged missing,
+  drifted, superseded, pending amendment or unverified. Ratification is never
+  inferred and copies are never synced from here.
+- **Repositories.** Default branch, latest change, open PRs with checks and
+  reviews, and outstanding branches with base, ahead/behind, age, last
+  activity, linked work, PR and worktree status. Branches are classed as
+  local only, remote only, unmerged or merged leftover.
+
+Filters (search, stage, group, attention) are shared across tabs and kept in
+the URL fragment with the selected component and map view.
+
+## Getting data in
+
+1. Build a snapshot on your own machine:
+   `node scripts/dashboard/build-snapshot.mjs --config <private>/builder.json --out <private>/snapshot.json`
+   (see `docs/DASHBOARD-ADAPTERS.md`).
+2. In the Dashboard tab, choose **Import snapshot** and pick the file.
+3. To update, build again and choose **Import newer**. Requests resolved since
+   the last import drop off, and the change list shows what moved.
+
+Format: `docs/DASHBOARD-SNAPSHOT-SPEC.md`.
+
+## Demo and preview
+
+**Load demo data** opens an invented system ("Orchard"), labeled synthetic on
+every tab. **Refresh** in the demo advances it one revision so you can watch a
+decision resolve, a review round land and a stale feed recover.
+
+`npm run build:dashboard-preview` builds a standalone page with only the demo,
+`dist-dashboard-preview/dashboard-preview.single.html`, for review without
+running the app.
+
+## Code map
+
+| Path | What |
+|---|---|
+| `src/lib/dash-schema.js` | snapshot validation and versioning |
+| `src/lib/dash-derive.js` | ranking, dedupe, rounds, lifecycle, governance flags, branch classes |
+| `src/lib/dash-graph.js` | map layout, tracing, zoom |
+| `src/lib/dash-links.js` | deep links |
+| `src/lib/dash-adapters.js` | feed adapters |
+| `src/lib/dash-demo.js` | synthetic demo |
+| `src/lib/dash.test.js` | tests, including board-view regressions |
+| `src/dashboard/` | the views |
+| `scripts/dashboard/build-snapshot.mjs` | local, read-only snapshot builder |

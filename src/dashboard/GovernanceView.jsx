@@ -1,0 +1,118 @@
+import { useMemo } from 'react';
+import { useTheme, F, useNarrow } from '../theme.js';
+import { governanceRows, pointerRows, feedState } from '../lib/dash-derive.js';
+import { Section, Pill, Card, Empty, Muted } from './ui.jsx';
+import { fmtDate, ago } from './format.js';
+
+const FLAG_TONE = {
+  drifted: 'bad', missing: 'bad', 'pin behind': 'warn', stale: 'warn', unverified: 'warn', superseded: 'neutral',
+  'pending amendment': 'plan', 'approval unknown': 'warn', 'header unparseable': 'bad',
+};
+const APPROVAL_TONE = { ratified: 'ok', proposed: 'plan', draft: 'neutral', pending_amendment: 'plan', superseded: 'neutral', unknown: 'warn' };
+
+// Read-only. Shows what the policy and the drift check recorded; it never
+// proposes a sync, never edits a pin, and never treats a document as ratified
+// without a recorded approval.
+export default function GovernanceView({ snap, now, matches, onOpenComponent }) {
+  const C = useTheme();
+  const narrow = useNarrow(900);
+  const docs = useMemo(() => governanceRows(snap, now).filter((d) => !d.affects.length || d.affects.some(matches)), [snap, now, matches]);
+  const pointers = useMemo(() => pointerRows(snap, now), [snap, now]);
+  const feed = feedState(snap, 'governance', now);
+  const rep = snap.governance.drift_report;
+  const nameOf = (id) => snap.components.find((c) => c.id === id)?.name || id;
+
+  return (
+    <div>
+      <Card style={{ marginBottom: 16, display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center' }}>
+        <span style={{ fontFamily: F.body, fontSize: 13, color: C.text }}>
+          Drift check: {rep ? <><b>{rep.condition || (rep.exit === 0 ? 'CLEAN' : `exit ${rep.exit}`)}</b> {rep.at ? <Muted>· ran {ago(rep.at, now)} ago</Muted> : null}</> : <Muted>no report in this snapshot</Muted>}
+        </span>
+        <Pill tone={feed.state === 'ok' ? 'ok' : 'warn'}>governance feed {feed.state}</Pill>
+        <Muted>Copies are never synced from here. Approval shows only what was recorded.</Muted>
+      </Card>
+
+      <Section id="gov-docs" title="Governing documents" count={docs.length}>
+        {docs.length === 0 ? <Empty>No governing documents in this snapshot.</Empty> : docs.map((d) => (
+          <Card key={d.id} style={{ marginBottom: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontFamily: F.body, fontSize: 15, color: C.text }}>{d.title || d.id}</div>
+                <div style={{ fontFamily: F.mono, fontSize: 11, color: C.textMuted, marginTop: 2, wordBreak: 'break-all' }}>
+                  {d.canonical ? `${d.canonical.repo}:${d.canonical.path} @ ${d.canonical.revision || 'revision unknown'}` : 'canonical location unknown'}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+                <Pill tone={APPROVAL_TONE[d.approval.status] || 'warn'} title={d.approval.evidence || 'No approval evidence recorded'}>
+                  {d.approval.status.replace('_', ' ')}{d.approval.at ? ` ${fmtDate(d.approval.at)}` : ''}
+                </Pill>
+                {d.flags.map((f) => <Pill key={f} tone={FLAG_TONE[f] || 'warn'}>{f}</Pill>)}
+              </div>
+            </div>
+            {d.approval.evidence && <div style={{ marginTop: 6 }}><Muted>Approval evidence: {d.approval.evidence}</Muted></div>}
+            {d.amendment && <div style={{ marginTop: 4 }}><Muted>Amendment: {d.amendment.id || 'unnamed'} ({d.amendment.status}){d.amendment.branch ? ` on ${d.amendment.branch}` : ''}</Muted></div>}
+            {d.affects.length > 0 && (
+              <div style={{ marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <Muted>Affects</Muted>
+                {d.affects.map((a) => (
+                  <button key={a} type="button" onClick={() => onOpenComponent(a)} style={{ background: 'none', border: `1px solid ${C.border}`, borderRadius: 999, color: C.ice, cursor: 'pointer', padding: '1px 8px', fontFamily: F.body, fontSize: 12 }}>{nameOf(a)}</button>
+                ))}
+              </div>
+            )}
+            {d.copies.length > 0 && (
+              <div style={{ marginTop: 10, overflowX: 'auto' }}>
+                <table style={{ borderCollapse: 'collapse', width: '100%', minWidth: narrow ? 560 : 0 }}>
+                  <thead><tr>{['Copy', 'Required', 'Pinned', 'Current', 'Last verified', 'Status'].map((h) => (
+                    <th key={h} style={{ textAlign: 'left', fontFamily: F.mono, fontSize: 10, color: C.textDim, fontWeight: 500, padding: '4px 6px', borderBottom: `1px solid ${C.border}` }}>{h}</th>
+                  ))}</tr></thead>
+                  <tbody>
+                    {d.copies.map((c) => (
+                      <tr key={`${c.repo}${c.path}`}>
+                        <td style={tdS(C)}><code style={{ fontFamily: F.mono, fontSize: 11 }}>{c.repo}:{c.path}</code></td>
+                        <td style={tdS(C)}>{c.required === false ? 'optional' : 'required'}</td>
+                        <td style={tdS(C)}><code style={{ fontFamily: F.mono, fontSize: 11 }}>{c.pinned_revision || '—'}</code></td>
+                        <td style={tdS(C)}><code style={{ fontFamily: F.mono, fontSize: 11 }}>{c.present === false ? 'absent' : (c.current_revision || '—')}</code></td>
+                        <td style={tdS(C)}>{c.last_verified ? `${ago(c.last_verified, now)} ago` : <Muted>never</Muted>}</td>
+                        <td style={tdS(C)}>{c.flags.length ? c.flags.map((f) => <Pill key={f} tone={FLAG_TONE[f] || 'warn'}>{f}</Pill>) : <Pill tone="ok">in step</Pill>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {d.copies.filter((c) => c.diff).map((c) => (
+                  <details key={`diff${c.repo}${c.path}`} style={{ marginTop: 6 }}>
+                    <summary style={{ fontFamily: F.body, fontSize: 12, color: C.textMuted, cursor: 'pointer' }}>Diff for {c.repo}:{c.path}</summary>
+                    <pre style={{ margin: '6px 0 0', padding: 10, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 6, fontFamily: F.mono, fontSize: 11, color: C.text, overflowX: 'auto' }}>
+                      {c.diff.split('\n').map((ln, i) => <div key={i} style={{ color: ln.startsWith('+') ? C.mint : ln.startsWith('-') ? C.coral : C.textMuted }}>{ln || ' '}</div>)}
+                    </pre>
+                  </details>
+                ))}
+              </div>
+            )}
+          </Card>
+        ))}
+      </Section>
+
+      <Section id="gov-pointers" title="Foundation pointers in dependent repos" count={pointers.length}>
+        {pointers.length === 0 ? <Empty>No pointer checks in this snapshot.</Empty> : (
+          <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : 'repeat(auto-fill, minmax(300px, 1fr))', gap: 10 }}>
+            {pointers.map((p) => (
+              <Card key={`${p.repo}${p.file}`}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <code style={{ fontFamily: F.mono, fontSize: 12, color: C.text }}>{p.repo}:{p.file || 'pointer file'}</code>
+                  <Pill tone={p.outcome === 'CURRENT' ? 'ok' : 'warn'}>{p.outcome}</Pill>
+                </div>
+                <div style={{ marginTop: 6, fontFamily: F.body, fontSize: 12.5, color: C.textMuted, display: 'grid', gap: 2 }}>
+                  <span>Pinned: <code style={{ fontFamily: F.mono }}>{p.pinned || '—'}</code> · Ratified: <code style={{ fontFamily: F.mono }}>{p.ratified || 'unknown'}</code></span>
+                  <span>Last verified: {p.last_verified ? `${ago(p.last_verified, now)} ago` : 'never'}</span>
+                  {p.note && <span>{p.note}</span>}
+                </div>
+              </Card>
+            ))}
+          </div>
+        )}
+      </Section>
+    </div>
+  );
+}
+
+const tdS = (C) => ({ padding: '5px 6px', borderBottom: `1px solid ${C.border}`, fontFamily: F.body, fontSize: 12, color: C.text, verticalAlign: 'top' });

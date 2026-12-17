@@ -1,4 +1,4 @@
-import { useState, useEffect, useContext, createContext, useMemo, useRef, useSyncExternalStore, lazy, Suspense } from 'react';
+import { useState, useEffect, useMemo, useRef, useSyncExternalStore, lazy, Suspense } from 'react';
 import {
   LayoutGrid,
   CalendarDays,
@@ -29,6 +29,7 @@ import {
   Archive,
   ArchiveRestore,
   Cpu,
+  LayoutDashboard,
 } from 'lucide-react';
 import { initAuth, signIn, signOut, isGisReady } from './lib/auth.js';
 import { driveSync } from './lib/sync-instance.js';
@@ -39,74 +40,15 @@ import { snapBackCards, failureTruth } from './lib/spine-snapback.js';
 import { createdAtLabel, isOverdue } from './lib/date-chip.js';
 import { readProvenance } from './lib/provenance.js';
 import { formatModelLabel, provenanceChipTreatment } from './lib/model-label.js';
+import { THEMES, F, ThemeContext, useTheme, useNarrow } from './theme.js';
+import { restoreView } from './lib/views.js';
+import { parseDashHash } from './lib/dash-links.js';
 
 /* global __APP_VERSION__, __GIT_COMMIT__ */
 // Injected by Vite's define() as string literals (see vite.config.js). In dev the
 // commit is "dev" -> "+dev"; a real build stamps the short hash (or "nogit").
 const BUILD_STAMP = `Kanbantt · v${__APP_VERSION__}+${__GIT_COMMIT__}`;
 
-/* ============================================================
-   THEMES
-   ============================================================ */
-const THEMES = {
-  dark: {
-    name: 'Dark', isLight: false,
-    bg: '#070b14', bgGrain: '#0a101c',
-    surface: '#111827', surfaceHi: '#161f30', surfaceDrop: '#1e2a3f',
-    border: '#1f2a3d', borderHi: '#2a3651',
-    text: '#e4e9f2', textMuted: '#8b95a8', textDim: '#5a6478',
-    ice: '#7dd3fc', iceDeep: '#0ea5e9',
-    frost: '#a5b4fc', amber: '#fbbf24', coral: '#fb7185', mint: '#6ee7b7',
-    eventText: '#a5b4fc',
-    shadow: '0 8px 24px -8px rgba(0,0,0,0.5)',
-    modalBackdrop: 'rgba(4, 6, 12, 0.7)',
-  },
-  light: {
-    name: 'Light', isLight: true,
-    bg: '#f5f5f4', bgGrain: '#fafaf9',
-    surface: '#ffffff', surfaceHi: '#f9fafb', surfaceDrop: '#eef2f7',
-    border: '#e5e7eb', borderHi: '#cbd5e1',
-    // textDim darkened #94a3b8 -> #6b7687 so card date/footer/priority text hits
-    // 4.60:1 on the #ffffff card (was 2.56:1). textMuted is 4.76:1 (body, unchanged);
-    // textDim stays below it to keep body more prominent than metadata.
-    text: '#0f172a', textMuted: '#64748b', textDim: '#6b7687',
-    ice: '#0369a1', iceDeep: '#075985',
-    frost: '#6d28d9', amber: '#b45309', coral: '#dc2626', mint: '#047857',
-    eventText: '#6d28d9',
-    shadow: '0 4px 16px -4px rgba(15, 23, 42, 0.1)',
-    modalBackdrop: 'rgba(15, 23, 42, 0.4)',
-    // Matrix quadrant fills (light only): the shared QUADRANT_DEFS.tintAlpha values
-    // read as near-white on this theme's near-white bg — too faint to separate the
-    // four quadrants from the page or each other. Bumped here (not in QUADRANT_DEFS,
-    // which stays the dark-theme default) so hue semantics are untouched.
-    quadrantTintAlpha: { avoid: '30', plan: '28', deprioritize: '38', do: '30' },
-  },
-  mist: {
-    name: 'Mist', isLight: true,
-    bg: '#aab7c8', bgGrain: '#b4c0cf',
-    surface: '#cdd5e0', surfaceHi: '#e0e5ec', surfaceDrop: '#b8c3d2',
-    border: '#7a849a', borderHi: '#5b6679',
-    text: '#1a1f2e', textMuted: '#3d4659', textDim: '#5b6679',
-    ice: '#1e40af', iceDeep: '#1e3a8a',
-    frost: '#5b21b6', amber: '#92400e', coral: '#991b1b', mint: '#166534',
-    eventText: '#5b21b6',
-    shadow: '0 6px 20px -6px rgba(26, 31, 46, 0.25)',
-    modalBackdrop: 'rgba(26, 31, 46, 0.5)',
-    // Matrix quadrant fills (mist only): see light theme's quadrantTintAlpha note —
-    // same faintness against mist's mid-gray bg, bumped a bit further since the
-    // page itself is more saturated than light's near-white.
-    quadrantTintAlpha: { avoid: '3d', plan: '33', deprioritize: '47', do: '3d' },
-  },
-};
-
-const F = {
-  display: '"Fraunces", "Iowan Old Style", Georgia, serif',
-  body: '"Geist", -apple-system, BlinkMacSystemFont, sans-serif',
-  mono: '"Geist Mono", "JetBrains Mono", ui-monospace, monospace',
-};
-
-const ThemeContext = createContext(THEMES.dark);
-const useTheme = () => useContext(ThemeContext);
 
 /* ============================================================
    CONSTANTS
@@ -499,20 +441,6 @@ function ThemePicker({ theme, setTheme }) {
 /* ============================================================
    GOOGLE CONNECT AFFORDANCE
    ============================================================ */
-// Track narrow viewports so the header Connect control can collapse to an icon.
-function useNarrow(maxWidth = 600) {
-  const [narrow, setNarrow] = useState(
-    () => typeof window !== 'undefined' && window.matchMedia(`(max-width:${maxWidth}px)`).matches,
-  );
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const mq = window.matchMedia(`(max-width:${maxWidth}px)`);
-    const on = () => setNarrow(mq.matches);
-    mq.addEventListener('change', on);
-    return () => mq.removeEventListener('change', on);
-  }, [maxWidth]);
-  return narrow;
-}
 
 function GoogleG({ size = 16 }) {
   return (
@@ -735,6 +663,7 @@ function Header({ view, setView, user, onSignOut, onConnect, gisStatus, onNewTas
     { id: 'calendar', label: 'Calendar', Icon: CalendarDays },
     { id: 'gantt', label: 'Timeline', Icon: GanttChartSquare },
     { id: 'matrix', label: 'Matrix', Icon: Grid2x2 },
+    { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
   ];
 
   return (
@@ -5448,6 +5377,8 @@ function SettingsModal({
 // Disposable MCP spike, reachable at ?spike=1. Lazy so it (and the MCP SDK it
 // pulls in) stays out of the normal app bundle. Remove with the spike/ dir.
 const McpSpike = lazy(() => import('../spike/McpSpike.jsx'));
+// Dashboard is opt-in and code-split: the board views never load it.
+const DashboardView = lazy(() => import('./dashboard/DashboardView.jsx'));
 
 /* ============================================================
    BOOT ERROR STATE
@@ -5517,10 +5448,10 @@ export default function App() {
   // as Calendar's K_CAL_VIEW / Timeline's K_TIMELINE_VIEW. Anything else (incl.
   // absent, e.g. first visit) falls back to Board.
   const [view, setView] = useState(() => {
-    try {
-      const v = JSON.parse(localStorage.getItem(K_VIEW));
-      return v === 'board' || v === 'calendar' || v === 'gantt' || v === 'matrix' ? v : 'board';
-    } catch { return 'board'; }
+    // A dashboard deep link (#dash=...) opens the dashboard; otherwise the
+    // stored preference, as before.
+    if (typeof window !== 'undefined' && parseDashHash(window.location.hash)) return 'dashboard';
+    try { return restoreView(localStorage.getItem(K_VIEW)); } catch { return 'board'; }
   });
   useEffect(() => { safeSet(K_VIEW, view); }, [view]);
   const [editing, setEditing] = useState(null);
@@ -6764,9 +6695,11 @@ export default function App() {
           syncEnabled={syncEnabled} syncStatus={syncStatus}
           onSyncNow={handleSyncNow} onReconnect={handleReconnect}
           spineState={spineState} onSpineRetry={handleSpineRetry} canCreate={!mcpActive} />
-        <FilterBar tags={activeTags} filters={filters} setFilters={setFilters}
-          showArchived={showArchived}
-          onToggleShowArchived={mcpActive ? () => updateArchiveConfig({ showArchived: !showArchived }) : undefined} />
+        {view !== 'dashboard' && (
+          <FilterBar tags={activeTags} filters={filters} setFilters={setFilters}
+            showArchived={showArchived}
+            onToggleShowArchived={mcpActive ? () => updateArchiveConfig({ showArchived: !showArchived }) : undefined} />
+        )}
         {/* RECONNECTING banner: mid-session drop — board shows last-known data, writes blocked */}
         {mcpReconnecting && (
           <div style={{
@@ -6822,6 +6755,13 @@ export default function App() {
         )}
         {view === 'gantt' && (
           <GanttView tasks={filteredTasks} events={events} columns={activeColumns} onTaskClick={openEdit} />
+        )}
+        {view === 'dashboard' && (
+          // Read-only: the dashboard gets the board's cards only to look for
+          // escalations and the owner tag, and only if the user opts in there.
+          <Suspense fallback={<div style={{ padding: 28, fontFamily: F.body, color: C.textMuted }}>Loading dashboard…</div>}>
+            <DashboardView liveCards={mcpActive ? baseTasks : null} liveActive={mcpActive && !mcpReconnecting} />
+          </Suspense>
         )}
         {view === 'matrix' && (
           // readOnly=mcpReadOnly (Pass 2, matches BoardView): matrix drag = classify
