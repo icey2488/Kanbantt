@@ -6,19 +6,29 @@
 // Read-only by design:
 //   - reads the files the config names; writes only the --out file;
 //   - runs only read-only git commands on local clones (for-each-ref, branch
-//     --merged, rev-list --count, log -1, worktree list) with optional locks
-//     off, so not even the index stat cache is touched;
+//     --merged, rev-list --count, log -1, rev-parse --verify, worktree list)
+//     with optional locks off, so not even the index stat cache is touched;
 //   - no network, no credentials, no environment variables, no services.
 // The output can hold private text. Keep the config and the snapshot out of
-// public repositories (see docs/DASHBOARD-ADAPTERS.md).
-import { readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+// public repositories (see docs/DASHBOARD-ADAPTERS.md); --out inside this
+// repository is refused.
+//
+// Every error that leaves the builder (a feed's source.error in the snapshot,
+// a line on stderr) goes through sanitizeError(): one line, home-directory
+// names replaced with <USER> wherever they appear, JSON excerpts dropped
+// (review round 1).
+import { readFileSync, writeFileSync, statSync } from 'node:fs';
+import { dirname, resolve, relative, isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import {
   csvObjects, parseDriftReport, applyDriftReport, reviewRowsFromLog,
   findingRowsFromLog, requestsFromStatusLines, branchesFromGit,
 } from '../../src/lib/dash-adapters.js';
 import { validateSnapshot, SNAPSHOT_KIND } from '../../src/lib/dash-schema.js';
+import { redactText, sanitizeError } from '../../src/lib/dash-redact.js';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 function args(argv) {
   const out = { git: true };
@@ -34,16 +44,20 @@ function args(argv) {
   return out;
 }
 
-// Home-directory names never leave the machine: C:\Users\<name>\..., /home/<name>/..., /Users/<name>/...
-export function redactPath(p) {
-  if (typeof p !== 'string') return p;
-  return p
-    .replace(/^([A-Za-z]:[\\/]Users[\\/])[^\\/]+/i, '$1<USER>')
-    .replace(/^(\/(?:home|Users)\/)[^/]+/, '$1<USER>');
+// Home-directory names never leave the machine, wherever they sit in a string.
+export const redactPath = redactText;
+
+// True when `p` is inside `root` (or is root).
+export function isInside(root, p) {
+  const rel = relative(resolve(root), resolve(p));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
 function git(cwd, argv) {
   return execFileSync('git', ['--no-optional-locks', '-C', cwd, ...argv], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 });
+}
+function gitOk(cwd, argv) {
+  try { git(cwd, argv); return true; } catch { return false; }
 }
 
 function compile(rules) {
@@ -62,19 +76,33 @@ function matcher(rules, key) {
 }
 
 function readText(base, p) { return readFileSync(resolve(base, p), 'utf8'); }
+// When an export was written: the config's fetched_at, else the file's own
+// modification time. Never the builder's clock, so rebuilding from an old
+// export does not make it look fresh (review round 1).
+function exportTime(base, spec) {
+  if (spec.fetched_at) return spec.fetched_at;
+  try { return statSync(resolve(base, spec.path)).mtime.toISOString(); } catch { return null; }
+}
 
 // A feed the config marks "partial": true (an excerpt, a time window) shows as
 // partial, so every count built on it is marked partial too.
-function source(spec, defaults, at, extra = {}) {
-  return { id: spec.id || defaults.id, label: spec.label || defaults.label, mode: 'live', status: spec.partial ? 'partial' : 'ok', covers: spec.covers || defaults.covers, fetched_at: spec.fetched_at || at, stale_after_hours: spec.stale_after_hours ?? defaults.stale_after_hours ?? 24, ...extra };
+function source(spec, defaults, fetchedAt, extra = {}) {
+  return { id: spec.id || defaults.id, label: spec.label || defaults.label, mode: 'live', status: spec.partial ? 'partial' : 'ok', covers: spec.covers || defaults.covers, fetched_at: fetchedAt ?? null, stale_after_hours: spec.stale_after_hours ?? defaults.stale_after_hours ?? 24, ...extra };
 }
 
-function repoFromClone(r, at) {
+function repoFromClone(r, at, forBranch) {
   const cwd = r.path;
   const base = r.default_branch || 'main';
   const remote = r.remote || 'origin';
+  // Compare against the remote's base when it exists locally, else the local
+  // base (a clone with no remote, or one never fetched). Neither: an error.
+  let baseRef = `${remote}/${base}`;
+  if (!gitOk(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}/${base}`])) {
+    if (!gitOk(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${base}`])) throw new Error(`base branch ${base} not found locally or on ${remote}`);
+    baseRef = base;
+  }
   const refs = git(cwd, ['for-each-ref', '--format=%(refname)|%(committerdate:iso-strict)', 'refs/heads', `refs/remotes/${remote}`]);
-  const merged = git(cwd, ['branch', '-a', '--merged', `${remote}/${base}`]).split(/\r?\n/).filter(Boolean);
+  const merged = git(cwd, ['branch', '-a', '--merged', baseRef]).split(/\r?\n/).filter(Boolean);
   const branches = branchesFromGit({ refs, merged, remote, base });
   const worktrees = new Map();
   let wt = null;
@@ -83,10 +111,12 @@ function repoFromClone(r, at) {
     else if (line.startsWith('branch refs/heads/') && wt) worktrees.set(line.slice(18), wt);
   }
   for (const b of branches) {
+    const comp = forBranch(`${r.id}:${b.name}`, b.name);
+    b.linked = comp ? [comp] : [];
     if (b.name === base) continue;
     const ref = b.local ? b.name : `${remote}/${b.name}`;
     try {
-      const [behind, ahead] = git(cwd, ['rev-list', '--left-right', '--count', `${remote}/${base}...${ref}`]).trim().split(/\s+/).map(Number);
+      const [behind, ahead] = git(cwd, ['rev-list', '--left-right', '--count', `${baseRef}...${ref}`]).trim().split(/\s+/).map(Number);
       b.ahead = ahead; b.behind = behind;
     } catch { b.ahead = null; b.behind = null; }
     const path = worktrees.get(b.name);
@@ -95,11 +125,15 @@ function repoFromClone(r, at) {
     // to the adapter on the owner's machine and shown as unknown here.
     b.dirty = null;
   }
-  const [sha, when, ...subj] = git(cwd, ['log', '-1', '--format=%h%x09%cI%x09%s', `${remote}/${base}`]).trim().split('\t');
+  const [sha, when, ...subj] = git(cwd, ['log', '-1', '--format=%h%x09%cI%x09%s', baseRef]).trim().split('\t');
   return {
-    id: r.id, name: r.name || r.id, default_branch: base,
+    id: r.id, name: r.name || r.id, default_branch: base, base_ref: baseRef,
     latest: { sha, at: when, subject: subj.join('\t') },
-    checks: r.checks ?? null, prs: r.prs || [], branches,
+    checks: r.checks ?? null,
+    // PR data is not fetched (it would need a network credential). Absent in
+    // the config means unknown, not "none open".
+    prs: Array.isArray(r.prs) ? r.prs : null,
+    branches,
     fetched_at: at,
   };
 }
@@ -108,6 +142,8 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
   const rules = compile(config.component_match);
   const forPacket = matcher(rules, 'packet');
   const forLine = matcher(rules, 'line');
+  const forBranch = matcher(rules, 'branch');
+  const forCard = matcher(rules, 'card');
   const inputs = config.inputs || {};
   const sources = [];
   const snap = {
@@ -115,38 +151,63 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
     data_class: config.data_class || 'live', title: config.title || 'System',
     revision: config.revision ?? null, owner: config.owner || { id: 'me' },
     groups: config.groups || [], components: config.components || [], edges: config.edges || [],
-    requests: [...(config.requests || [])], reviews: [], findings: [], cards: config.cards || [], events: config.events || [],
+    requests: [...(config.requests || [])], reviews: [], findings: [],
+    cards: (config.cards || []).map((c) => (c && !c.component ? { ...c, component: forCard(c.id, c.title) } : c)),
+    events: config.events || [],
     repos: [], governance: { documents: config.governance?.documents || [], pointers: config.governance?.pointers || [] },
     sources,
   };
-  const attempt = (spec, defaults, fn) => {
+  const attempt = (spec, defaults, fetchedAt, fn) => {
     if (!spec) return;
-    try { fn(); sources.push(source(spec, defaults, spec.fetched_at || now)); }
-    catch (e) { sources.push(source(spec, defaults, spec.fetched_at || now, { status: 'error', error: String(e.message || e).split('\n')[0].slice(0, 200) })); }
+    try { fn(); sources.push(source(spec, defaults, fetchedAt)); }
+    catch (e) { sources.push(source(spec, defaults, fetchedAt, { status: 'error', error: sanitizeError(e) })); }
   };
-  attempt(inputs.drift_report, { id: 'drift-check', label: 'Drift check report', covers: ['governance'], stale_after_hours: 24 }, () => {
-    const report = parseDriftReport(readText(base, inputs.drift_report.path));
-    snap.governance.drift_report = report;
-    snap.governance.documents = applyDriftReport(snap.governance.documents.map((d) => ({ ...d, copies: d.copies || [] })), report, inputs.drift_report.fetched_at || now);
+  const dr = inputs.drift_report;
+  let driftAt = dr?.fetched_at || null;
+  attempt(dr, { id: 'drift-check', label: 'Drift check report', covers: ['governance'], stale_after_hours: 24 }, null, () => {
+    const report = parseDriftReport(readText(base, dr.path));
+    // The checker's own run time: from the report, else the config. Never the
+    // builder's clock (review round 1).
+    driftAt = report.at || dr.fetched_at || null;
+    snap.governance.documents = applyDriftReport(
+      snap.governance.documents.map((d) => ({ ...d, copies: d.copies || [] })),
+      report,
+      { at: driftAt, covers: Array.isArray(dr.covers) ? dr.covers : [] },
+    );
+    snap.governance.drift_report = { exit: report.exit, exit_name: report.exit_name, at: driftAt, conditions: report.conditions, covered: report.covered, clean: report.clean };
   });
-  attempt(inputs.review_log, { id: 'review-log', label: 'Review log', covers: ['reviews'], stale_after_hours: 48 }, () => {
-    snap.reviews = reviewRowsFromLog(csvObjects(readText(base, inputs.review_log.path)), { componentFor: forPacket, source: inputs.review_log.id || 'review-log', ...(inputs.review_log.seats || {}) });
+  if (dr) sources[sources.length - 1].fetched_at = driftAt;
+  const rl = inputs.review_log;
+  attempt(rl, { id: 'review-log', label: 'Review log', covers: ['reviews'], stale_after_hours: 48 }, rl && exportTime(base, rl), () => {
+    snap.reviews = reviewRowsFromLog(csvObjects(readText(base, rl.path)), { componentFor: forPacket, source: rl.id || 'review-log', ...(rl.seats || {}) });
   });
-  attempt(inputs.findings, { id: 'findings', label: 'Review findings', covers: ['findings'], stale_after_hours: 48 }, () => {
-    snap.findings = findingRowsFromLog(csvObjects(readText(base, inputs.findings.path)), { componentFor: forPacket, source: inputs.findings.id || 'findings', includeText: inputs.findings.include_text === true });
+  const fi = inputs.findings;
+  attempt(fi, { id: 'findings', label: 'Review findings', covers: ['findings'], stale_after_hours: 48 }, fi && exportTime(base, fi), () => {
+    snap.findings = findingRowsFromLog(csvObjects(readText(base, fi.path)), { componentFor: forPacket, source: fi.id || 'findings', includeText: fi.include_text === true });
   });
-  attempt(inputs.status_lines, { id: 'status-lines', label: 'Work line status', covers: ['requests'], stale_after_hours: 12 }, () => {
-    snap.requests.push(...requestsFromStatusLines(csvObjects(readText(base, inputs.status_lines.path)), { owner: snap.owner.id, componentFor: forLine, source: inputs.status_lines.id || 'status-lines' }));
+  const sl = inputs.status_lines;
+  attempt(sl, { id: 'status-lines', label: 'Work line status', covers: ['requests'], stale_after_hours: 12 }, sl && exportTime(base, sl), () => {
+    snap.requests.push(...requestsFromStatusLines(csvObjects(readText(base, sl.path)), {
+      owner: snap.owner.id, componentFor: forLine, source: sl.id || 'status-lines',
+      includeText: sl.include_text === true, columns: sl.columns,
+    }));
   });
-  if (config.requests?.length) sources.push(source({ id: 'hand-entered', label: 'Requests entered in the builder config', covers: ['requests'] }, {}, now));
+  if (config.requests?.length) sources.push(source({ id: 'hand-entered', label: 'Requests entered in the builder config', covers: ['requests'] }, {}, config.requests_at || null));
   if (useGit) {
     for (const r of inputs.repos || []) {
-      attempt({ ...r, id: `git:${r.id}`, label: `Git: ${r.name || r.id}` }, { covers: ['repos'], stale_after_hours: 24 }, () => {
-        snap.repos.push(repoFromClone({ ...r, path: resolve(base, r.path) }, now));
+      attempt({ ...r, id: `git:${r.id}`, label: `Git: ${r.name || r.id}` }, { covers: ['repos'], stale_after_hours: 24 }, now, () => {
+        snap.repos.push(repoFromClone({ ...r, path: resolve(base, r.path) }, now, forBranch));
       });
     }
   }
   return snap;
+}
+
+// Counts by error code only: no ids, titles, questions or paths on the console.
+export function describeRefusal(result) {
+  const counts = new Map();
+  for (const c of result.error_codes || []) counts.set(c, (counts.get(c) || 0) + 1);
+  return [...counts].map(([c, n]) => `${c} x${n}`).join(', ') || 'unspecified';
 }
 
 function main() {
@@ -155,18 +216,27 @@ function main() {
     process.stdout.write('usage: build-snapshot.mjs --config <builder.json> --out <snapshot.json> [--no-git] [--now <iso>]\n');
     process.exit(a.help ? 0 : 2);
   }
+  const outPath = resolve(a.out);
+  if (isInside(REPO_ROOT, outPath)) {
+    process.stderr.write('refused: --out is inside the Kanbantt repository; write snapshots to a private location\n');
+    process.exit(2);
+  }
   const cfgPath = resolve(a.config);
-  const config = JSON.parse(readFileSync(cfgPath, 'utf8'));
+  let config;
+  try { config = JSON.parse(readFileSync(cfgPath, 'utf8')); }
+  catch (e) { process.stderr.write(`config not read: ${sanitizeError(e)}\n`); process.exit(2); }
   const snap = buildSnapshot(config, { base: dirname(cfgPath), now: a.now || new Date().toISOString(), useGit: a.git });
   const result = validateSnapshot(snap);
   if (!result.ok) {
-    process.stderr.write(`snapshot refused by the validator:\n  ${result.errors.join('\n  ')}\n`);
+    process.stderr.write(`snapshot refused by the validator: ${describeRefusal(result)}\n`);
     process.exit(1);
   }
-  writeFileSync(resolve(a.out), JSON.stringify(snap, null, 2));
+  writeFileSync(outPath, JSON.stringify(snap, null, 2));
   const bad = snap.sources.filter((s) => s.status !== 'ok');
   // Counts only: no titles, questions or paths in the console output.
   process.stdout.write(`wrote snapshot: ${snap.components.length} components, ${snap.requests.length} requests, ${snap.reviews.length} review rows, ${snap.repos.length} repos, ${snap.sources.length} sources (${bad.length} not ok), ${result.warnings.length} warnings\n`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('build-snapshot.mjs')) main();
+if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('build-snapshot.mjs')) {
+  try { main(); } catch (e) { process.stderr.write(`build failed: ${sanitizeError(e)}\n`); process.exit(1); }
+}

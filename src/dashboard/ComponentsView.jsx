@@ -5,7 +5,10 @@ import { componentSummary, formatAge, dependents, classifyBranch } from '../lib/
 import { Section, Pill, Card, Empty, Btn, Muted, Stat, StageTrack, Severity, SourceLink } from './ui.jsx';
 import { fmtDate, ago, STAGE_TONE } from './format.js';
 
+// "+?" marks a count that may be low: some evidence for that phase could not
+// be classified or placed (spec "ReviewRow"). Each phase carries its own mark.
 const roundsLabel = (n, partial) => (n == null ? null : `${n}${partial ? '+?' : ''}`);
+const partialHint = (r, phase) => (r.partial[phase] ? `Partial: ${r.partial_reasons[phase].join('; ')}` : undefined);
 
 export default function ComponentsView({ snap, now, matches, onOpenComponent, selected }) {
   const C = useTheme();
@@ -28,7 +31,7 @@ export default function ComponentsView({ snap, now, matches, onOpenComponent, se
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 10 }}>
               <Stat label="Owner" value={c.owner || null} />
               <Stat label="In stage" value={s.life.time_in_stage_ms == null ? null : formatAge(s.life.time_in_stage_ms)} />
-              <Stat label="Design rounds" value={roundsLabel(s.rounds.design, s.rounds.partial)} />
+              <Stat label="Rounds (design / impl)" value={s.rounds.design == null ? null : `${roundsLabel(s.rounds.design, s.rounds.partial.design)} / ${roundsLabel(s.rounds.implementation, s.rounds.partial.implementation)}`} />
               <Stat label="Tests" value={s.tests.status === 'unknown' ? null : s.tests.status} tone={s.tests.status === 'fail' ? 'bad' : s.tests.status === 'pass' ? 'ok' : undefined} />
             </div>
             <div style={{ marginTop: 8 }}><Severity counts={s.findings.counts} /></div>
@@ -63,7 +66,11 @@ export default function ComponentsView({ snap, now, matches, onOpenComponent, se
               <td style={td}><Pill tone={STAGE_TONE[s.life.stage] || 'neutral'}>{s.life.stage || 'unknown'}</Pill>{s.life.gaps.length > 0 && <div><Muted>gap: {s.life.gaps.join(', ')}</Muted></div>}</td>
               <td style={td}>{s.life.time_in_stage_ms == null ? <Muted>unknown</Muted> : formatAge(s.life.time_in_stage_ms)}</td>
               <td style={td}>{c.next_milestone ? <>{c.next_milestone.label}<div><Muted>{c.next_milestone.due ? `due ${fmtDate(c.next_milestone.due)}` : 'no date'}</Muted></div></> : <Muted>none recorded</Muted>}</td>
-              <td style={td}>{s.rounds.design == null ? <Muted>unknown</Muted> : `${roundsLabel(s.rounds.design, s.rounds.partial)} / ${s.rounds.implementation}`}</td>
+              <td style={td}>{s.rounds.design == null ? <Muted>unknown</Muted> : (
+                <span title={[partialHint(s.rounds, 'design'), partialHint(s.rounds, 'implementation')].filter(Boolean).join(' · ') || undefined}>
+                  {roundsLabel(s.rounds.design, s.rounds.partial.design)} / {roundsLabel(s.rounds.implementation, s.rounds.partial.implementation)}
+                </span>
+              )}</td>
               <td style={td}><Severity counts={s.findings.counts} /></td>
               <td style={td}>{s.tests.status === 'unknown' ? <Muted>unknown</Muted> : <Pill tone={s.tests.status === 'pass' ? 'ok' : s.tests.status === 'fail' ? 'bad' : 'neutral'}>{s.tests.status}</Pill>}</td>
               <td style={td}>{s.blockers.length ? <Pill tone="warn">{s.blockers.length}</Pill> : <Muted>none</Muted>}</td>
@@ -120,8 +127,8 @@ export function ComponentDetail({ snap, now, id, onClose, onOpenComponent, onSho
         <Stat label="Owner" value={c.owner || null} />
         <Stat label="Stage" value={s.life.stage} />
         <Stat label="In stage" value={s.life.time_in_stage_ms == null ? null : formatAge(s.life.time_in_stage_ms)} />
-        <Stat label="Design rounds" value={roundsLabel(s.rounds.design, s.rounds.partial)} hint="Distinct design revisions reviewed" />
-        <Stat label="Impl. rounds" value={s.rounds.implementation} />
+        <Stat label="Design rounds" value={roundsLabel(s.rounds.design, s.rounds.partial.design)} hint={partialHint(s.rounds, 'design') || 'Distinct design revisions reviewed'} />
+        <Stat label="Impl. rounds" value={roundsLabel(s.rounds.implementation, s.rounds.partial.implementation)} hint={partialHint(s.rounds, 'implementation') || 'Distinct implementation revisions reviewed'} />
         <Stat label="Tests" value={s.tests.status === 'unknown' ? null : `${s.tests.status}${s.tests.failed ? ` (${s.tests.failed} failing)` : ''}`} tone={s.tests.status === 'fail' ? 'bad' : s.tests.status === 'pass' ? 'ok' : undefined} />
         <Stat label="Next milestone" value={c.next_milestone ? `${c.next_milestone.label}${c.next_milestone.due ? `, ${fmtDate(c.next_milestone.due)}` : ''}` : null} />
         <Stat label="Last activity" value={s.last_activity ? `${ago(s.last_activity.at, now)} ago` : null} />
@@ -143,15 +150,19 @@ export function ComponentDetail({ snap, now, id, onClose, onOpenComponent, onSho
         </div>
       </Section>
 
-      <Section id="cd-rounds" title="Review rounds" right={s.rounds.partial ? <Pill tone="warn">partial</Pill> : null}>
+      <Section id="cd-rounds" title="Review rounds" right={(s.rounds.partial.design || s.rounds.partial.implementation) ? <Pill tone="warn">partial</Pill> : null}>
         {s.rounds.design == null ? <Muted>Unknown: no review feed in this snapshot.</Muted> : (
           <>
             {[['design', s.rounds.design_rounds], ['implementation', s.rounds.implementation_rounds]].map(([phase, list]) => (
               <div key={phase} style={{ marginBottom: 8 }}>
-                <div style={{ fontFamily: F.mono, fontSize: 10.5, color: C.textDim, textTransform: 'uppercase' }}>{phase}: {list.length}</div>
+                <div style={{ fontFamily: F.mono, fontSize: 10.5, color: C.textDim, textTransform: 'uppercase' }}>
+                  {phase}: {roundsLabel(list.length, s.rounds.partial[phase])}
+                  {s.rounds.partial[phase] && <span style={{ textTransform: 'none', marginLeft: 6 }}><Pill tone="warn" title={partialHint(s.rounds, phase)}>partial</Pill></span>}
+                </div>
+                {s.rounds.partial[phase] && <div><Muted>{s.rounds.partial_reasons[phase].join('; ')}</Muted></div>}
                 {list.map((r, i) => (
-                  <div key={r.revision} style={{ fontFamily: F.body, fontSize: 12.5, color: C.text, padding: '2px 0' }}>
-                    Round {i + 1} · revision <code style={{ fontFamily: F.mono }}>{r.revision}</code> · {fmtDate(r.first_at)} · {r.seats.length} reviewer{r.seats.length === 1 ? '' : 's'} ({r.seats.join(', ')})
+                  <div key={r.key} style={{ fontFamily: F.body, fontSize: 12.5, color: C.text, padding: '2px 0' }}>
+                    Round {i + 1} · {r.artifact ? <><code style={{ fontFamily: F.mono }}>{r.artifact}</code> </> : null}revision <code style={{ fontFamily: F.mono }}>{r.revision}</code> · {fmtDate(r.first_at)} · {r.seats.length} reviewer{r.seats.length === 1 ? '' : 's'} ({r.seats.join(', ')})
                   </div>
                 ))}
               </div>

@@ -26,7 +26,7 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
     <div>
       <Card style={{ marginBottom: 16, display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center' }}>
         <span style={{ fontFamily: F.body, fontSize: 13, color: C.text }}>
-          Drift check: {rep ? <><b>{rep.condition || (rep.exit === 0 ? 'CLEAN' : `exit ${rep.exit}`)}</b> {rep.at ? <Muted>· ran {ago(rep.at, now)} ago</Muted> : null}</> : <Muted>no report in this snapshot</Muted>}
+          Drift check: {rep ? <><b>{rep.exit_name || (rep.exit === 0 ? 'CLEAN' : rep.exit == null ? 'result unknown' : `exit ${rep.exit}`)}</b> {rep.at ? <Muted>· ran {ago(rep.at, now)} ago</Muted> : <Muted>· run time unknown</Muted>}</> : <Muted>no report in this snapshot</Muted>}
         </span>
         <Pill tone={feed.state === 'ok' ? 'ok' : 'warn'}>governance feed {feed.state}</Pill>
         <Muted>Copies are never synced from here. Approval shows only what was recorded.</Muted>
@@ -43,13 +43,15 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'flex-start' }}>
-                <Pill tone={APPROVAL_TONE[d.approval.status] || 'warn'} title={d.approval.evidence || 'No approval evidence recorded'}>
-                  {d.approval.status.replace('_', ' ')}{d.approval.at ? ` ${fmtDate(d.approval.at)}` : ''}
+                <Pill tone={APPROVAL_TONE[d.approval.status] || 'warn'} title={approvalTitle(d.approval)}>
+                  {d.approval.status.replace('_', ' ')}{d.approval.status === 'ratified' && d.approval.at ? ` ${fmtDate(d.approval.at)}` : ''}
                 </Pill>
                 {d.flags.map((f) => <Pill key={f} tone={FLAG_TONE[f] || 'warn'}>{f}</Pill>)}
               </div>
             </div>
-            {d.approval.evidence && <div style={{ marginTop: 6 }}><Muted>Approval evidence: {d.approval.evidence}</Muted></div>}
+            {d.approval.status === 'ratified' && <div style={{ marginTop: 6 }}><Muted>Ratified revision {d.approval.revision} · evidence: {d.approval.evidence}</Muted></div>}
+            {d.approval.status !== 'ratified' && d.approval.evidence && <div style={{ marginTop: 6 }}><Muted>Approval record: {d.approval.evidence}</Muted></div>}
+            {d.approval.claimed === 'ratified' && <div style={{ marginTop: 4 }}><Muted style={{ color: C.amber }}>Marked ratified, but the record is not bound to {(d.approval.unbound || []).join(', ')}; shown as unknown.</Muted></div>}
             {d.amendment && <div style={{ marginTop: 4 }}><Muted>Amendment: {d.amendment.id || 'unnamed'} ({d.amendment.status}){d.amendment.branch ? ` on ${d.amendment.branch}` : ''}</Muted></div>}
             {d.affects.length > 0 && (
               <div style={{ marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -73,7 +75,8 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
                         <td style={tdS(C)}><code style={{ fontFamily: F.mono, fontSize: 11 }}>{c.pinned_revision || '—'}</code></td>
                         <td style={tdS(C)}><code style={{ fontFamily: F.mono, fontSize: 11 }}>{c.present === false ? 'absent' : (c.current_revision || '—')}</code></td>
                         <td style={tdS(C)}>{c.last_verified ? `${ago(c.last_verified, now)} ago` : <Muted>never</Muted>}</td>
-                        <td style={tdS(C)}>{c.flags.length ? c.flags.map((f) => <Pill key={f} tone={FLAG_TONE[f] || 'warn'}>{f}</Pill>) : <Pill tone="ok">in step</Pill>}</td>
+                        <td style={tdS(C)}>{c.flags.length ? c.flags.map((f) => <Pill key={f} tone={FLAG_TONE[f] || 'warn'}>{f}</Pill>) : <Pill tone="ok">in step</Pill>}
+                          {c.conditions?.length > 1 && <div><Muted>{c.conditions.join(', ')}</Muted></div>}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -99,7 +102,10 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
               <Card key={`${p.repo}${p.file}`}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                   <code style={{ fontFamily: F.mono, fontSize: 12, color: C.text }}>{p.repo}:{p.file || 'pointer file'}</code>
-                  <Pill tone={p.outcome === 'CURRENT' ? 'ok' : 'warn'}>{p.outcome}</Pill>
+                  <span style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                    <Pill tone={p.outcome === 'CURRENT' && !p.flags.includes('unverified') ? 'ok' : 'warn'}>{p.outcome}</Pill>
+                    {p.flags.filter((f) => f !== p.outcome.toLowerCase().replace(/_/g, ' ')).map((f) => <Pill key={f} tone={FLAG_TONE[f] || 'warn'}>{f}</Pill>)}
+                  </span>
                 </div>
                 <div style={{ marginTop: 6, fontFamily: F.body, fontSize: 12.5, color: C.textMuted, display: 'grid', gap: 2 }}>
                   <span>Pinned: <code style={{ fontFamily: F.mono }}>{p.pinned || '—'}</code> · Ratified: <code style={{ fontFamily: F.mono }}>{p.ratified || 'unknown'}</code></span>
@@ -113,6 +119,12 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
       </Section>
     </div>
   );
+}
+
+function approvalTitle(a) {
+  if (a.status === 'ratified') return `Ratified revision ${a.revision} on ${fmtDate(a.at)}; evidence: ${a.evidence}`;
+  if (a.claimed === 'ratified') return `Marked ratified without a bound record (missing: ${(a.unbound || []).join(', ')})`;
+  return a.evidence || 'No approval record';
 }
 
 const tdS = (C) => ({ padding: '5px 6px', borderBottom: `1px solid ${C.border}`, fontFamily: F.body, fontSize: 12, color: C.text, verticalAlign: 'top' });

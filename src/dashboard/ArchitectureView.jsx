@@ -9,6 +9,9 @@ const EDGE_STYLE = {
   runtime: { dash: '', key: 'ice', label: 'runtime call' },
   data: { dash: '6 4', key: 'mint', label: 'data flow' },
   work: { dash: '2 4', key: 'amber', label: 'work dependency' },
+  // An edge kind this reader does not know (a newer snapshot minor): drawn,
+  // never read as one of the kinds above.
+  unknown: { dash: '1 3', key: 'textMuted', label: 'unknown kind' },
 };
 
 export default function ArchitectureView({
@@ -25,7 +28,7 @@ export default function ArchitectureView({
   const { collapsed, edges: edgeFilter, view, list } = mapState;
   const collapsedSet = useMemo(() => new Set(collapsed), [collapsed]);
   const L = useMemo(() => layout(snap, { collapsed: collapsedSet }), [snap, collapsedSet]);
-  const kinds = useMemo(() => (edgeFilter === 'all' ? ['runtime', 'data', 'work'] : [edgeFilter]), [edgeFilter]);
+  const kinds = useMemo(() => (edgeFilter === 'all' ? ['runtime', 'data', 'work', 'unknown'] : [edgeFilter]), [edgeFilter]);
   const hits = useMemo(() => new Set(searchComponents(snap, query)), [snap, query]);
   const traced = useMemo(() => (selected && traceDir ? new Set(trace(snap, selected, traceDir, kinds)) : null), [snap, selected, traceDir, kinds]);
   const stageOf = useMemo(() => Object.fromEntries(snap.components.map((c) => [c.id, lifecycle(c, now).stage])), [snap, now]);
@@ -81,17 +84,22 @@ export default function ArchitectureView({
     }
   };
   const onPointerUp = (e) => { pts.current.delete(e.pointerId); last.current = null; };
+  // The wheel listener is attached once per SVG element (it only exists in map
+  // mode) and reads the current view through a ref, instead of being removed
+  // and re-added on every render (review round 1).
+  const vRef = useRef(v);
+  useEffect(() => { vRef.current = v; });
   useEffect(() => {
     const el = svgRef.current;
     if (!el) return undefined;
     const onWheel = (e) => {
       e.preventDefault();
       const rect = el.getBoundingClientRect();
-      setView((cur) => zoomAt(cur || v, Math.exp(-e.deltaY * 0.0015), e.clientX - rect.left, e.clientY - rect.top));
+      setView((cur) => zoomAt(cur || vRef.current, Math.exp(-e.deltaY * 0.0015), e.clientX - rect.left, e.clientY - rect.top));
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  });
+  }, [setView, list]);
   const onKeyDown = (e) => {
     const step = 60;
     const map = { ArrowLeft: [step, 0], ArrowRight: [-step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] };

@@ -42,7 +42,7 @@ import { readProvenance } from './lib/provenance.js';
 import { formatModelLabel, provenanceChipTreatment } from './lib/model-label.js';
 import { THEMES, F, ThemeContext, useTheme, useNarrow } from './theme.js';
 import { restoreView } from './lib/views.js';
-import { parseDashHash } from './lib/dash-links.js';
+import { parseDashHash, clearDashHash } from './lib/dash-links.js';
 
 /* global __APP_VERSION__, __GIT_COMMIT__ */
 // Injected by Vite's define() as string literals (see vite.config.js). In dev the
@@ -5454,6 +5454,11 @@ export default function App() {
     try { return restoreView(localStorage.getItem(K_VIEW)); } catch { return 'board'; }
   });
   useEffect(() => { safeSet(K_VIEW, view); }, [view]);
+  // Leaving the Dashboard drops its #dash= fragment, so a reload restores the
+  // stored view instead of reopening the dashboard (dashboard review round 1).
+  useEffect(() => {
+    if (view !== 'dashboard' && typeof window !== 'undefined') clearDashHash(window.location, window.history);
+  }, [view]);
   const [editing, setEditing] = useState(null);
   const [isNew, setIsNew] = useState(false);
   const [showSettings, setShowSettings] = useState(false);

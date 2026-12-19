@@ -33,7 +33,7 @@ export default function OverviewView({ snap, now, lastVisit, onMarkSeen, onOpenC
                       <div style={{ fontFamily: F.mono, fontSize: 10.5, color: C.textDim, marginBottom: 4 }}>
                         #{i + 1} · {r.kind} · {r.id}
                       </div>
-                      <div style={{ fontFamily: F.body, fontSize: 15, color: C.text, lineHeight: 1.35 }}>{r.question}</div>
+                      <div style={{ fontFamily: F.body, fontSize: 15, color: C.text, lineHeight: 1.35 }}>{r.question || <Muted>Question text not included in this snapshot; open the source to read it.</Muted>}</div>
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       {r.overdue && <Pill tone="bad">overdue {formatAge(now - Date.parse(r.deadline))}</Pill>}
@@ -75,7 +75,7 @@ export default function OverviewView({ snap, now, lastVisit, onMarkSeen, onOpenC
         <Section id="dash-blockers" title="Blockers owned by others" count={w.general.length}>
           {w.general.length === 0 ? <Empty>No open blockers assigned to someone else.</Empty> : w.general.map((r) => (
             <Card key={r.key} style={{ marginBottom: 8 }}>
-              <div style={{ fontFamily: F.body, fontSize: 13.5, color: C.text }}>{r.question}</div>
+              <div style={{ fontFamily: F.body, fontSize: 13.5, color: C.text }}>{r.question || <Muted>Question text not included.</Muted>}</div>
               <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <Pill>{r.assignee}</Pill><Pill>waiting {formatAge(r.waiting_ms)}</Pill>
                 {r.affects.map((a) => <Pill key={a} tone="info">{nameOf(a)}</Pill>)}
@@ -86,7 +86,7 @@ export default function OverviewView({ snap, now, lastVisit, onMarkSeen, onOpenC
         <Section id="dash-unclear" title="Ownership unclear" count={w.uncertain.length}>
           {w.uncertain.length === 0 ? <Empty>Every open ask has an owner on record.</Empty> : w.uncertain.map((r) => (
             <Card key={r.key} style={{ marginBottom: 8 }}>
-              <div style={{ fontFamily: F.body, fontSize: 13.5, color: C.text }}>{r.question}</div>
+              <div style={{ fontFamily: F.body, fontSize: 13.5, color: C.text }}>{r.question || <Muted>Question text not included.</Muted>}</div>
               <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 <Pill tone="warn">no assignee recorded</Pill><Pill>from {r.requester || 'unknown'}</Pill>
                 {r.sources.map((s) => <SourceLink key={`${s.source}${s.ref}`} source={s} />)}

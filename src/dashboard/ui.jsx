@@ -2,6 +2,7 @@
 // theme, matching the rest of Kanbantt.
 import { useTheme, F } from '../theme.js';
 import { fmtDate } from './format.js';
+import { safeHref } from '../lib/dash-links.js';
 
 export function Section({ title, count, right, children, id }) {
   const C = useTheme();
@@ -131,17 +132,18 @@ export function StageTrack({ life }) {
 
 export function Severity({ counts }) {
   if (!counts) return <Pill title="No review feed">findings unknown</Pill>;
-  const parts = [['critical', 'bad'], ['high', 'bad'], ['medium', 'warn'], ['low', 'neutral'], ['unknown', 'neutral']].filter(([k]) => counts[k]);
+  const parts = [['critical', 'bad'], ['high', 'bad'], ['medium', 'warn'], ['low', 'neutral'], ['suggestion', 'neutral'], ['unknown', 'neutral']].filter(([k]) => counts[k]);
   if (!parts.length) return <Pill tone="ok">no open findings</Pill>;
   return <span style={{ display: 'inline-flex', gap: 4, flexWrap: 'wrap' }}>{parts.map(([k, tone]) => <Pill key={k} tone={tone}>{counts[k]} {k}</Pill>)}</span>;
 }
 
-// External link to a source record. Only http(s) URLs carried in the snapshot
-// are rendered as links; anything else is shown as plain text.
+// External link to a source record. Only an https URL with no credentials in
+// it is rendered as a link (safeHref, spec "Request"); anything else is shown
+// as plain text. No referrer is sent.
 export function SourceLink({ source }) {
   const C = useTheme();
   const label = `${source.source}${source.ref ? ` ${source.ref}` : ''}`;
-  const safe = typeof source.url === 'string' && /^https?:\/\//i.test(source.url);
-  if (!safe) return <span style={{ fontFamily: F.mono, fontSize: 11, color: C.textMuted }}>{label}</span>;
-  return <a href={source.url} target="_blank" rel="noopener noreferrer" style={{ fontFamily: F.mono, fontSize: 11, color: C.ice }}>{label} ↗</a>;
+  const href = safeHref(source.url);
+  if (!href) return <span style={{ fontFamily: F.mono, fontSize: 11, color: C.textMuted }}>{label}</span>;
+  return <a href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" style={{ fontFamily: F.mono, fontSize: 11, color: C.ice }}>{label} ↗</a>;
 }

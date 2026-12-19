@@ -3,7 +3,7 @@
 // the snapshot, and a number with no rows behind it comes back as null so the
 // views can print "unknown" instead of a zero that looks like a fact.
 
-import { LIFECYCLE, SEVERITIES } from './dash-schema.js';
+import { LIFECYCLE, SEVERITIES, EDGE_KINDS } from './dash-schema.js';
 
 const DAY = 86400000;
 const HOUR = 3600000;
@@ -21,9 +21,11 @@ export function feedState(snap, topic, now = Date.now()) {
   if (!covering.length) return { state: 'missing', sources: [] };
   const usable = covering.filter((s) => s.status === 'ok' || s.status === 'partial');
   if (!usable.length) return { state: 'error', sources: covering };
-  const stale = usable.every((s) => isStale(s, now));
-  const partial = usable.some((s) => s.status === 'partial') || usable.length < covering.length;
-  return { state: stale ? 'stale' : (partial ? 'partial' : 'ok'), sources: covering };
+  const staleCount = usable.filter((s) => isStale(s, now)).length;
+  // A fresh feed does not mask a stale one covering the same topic: one stale
+  // feed among fresh ones makes the topic partial (review round 1).
+  const partial = staleCount > 0 || usable.some((s) => s.status === 'partial') || usable.length < covering.length;
+  return { state: staleCount === usable.length ? 'stale' : (partial ? 'partial' : 'ok'), sources: covering };
 }
 
 export function isStale(source, now = Date.now()) {
@@ -44,6 +46,20 @@ export function sourceHealth(snap, now = Date.now()) {
   }));
 }
 
+// --------------------------------------------------------------- groups ----
+
+// A group and its ancestors, nearest first. Stops at a repeat, so a parent
+// cycle (refused by the validator, but this runs on whatever it is given)
+// cannot loop.
+export function groupAncestors(snap, groupId) {
+  const parent = new Map(snap.groups.map((g) => [g.id, g.parent || null]));
+  const out = [];
+  const seen = new Set();
+  let g = groupId;
+  while (g && !seen.has(g)) { seen.add(g); out.push(g); g = parent.get(g) || null; }
+  return out;
+}
+
 // ------------------------------------------------------------ dependencies --
 
 // Reverse dependency index: who depends on X. Work dependencies come from
@@ -51,7 +67,8 @@ export function sourceHealth(snap, now = Date.now()) {
 export function dependents(snap) {
   const rev = new Map(snap.components.map((c) => [c.id, new Set()]));
   for (const c of snap.components) for (const d of c.depends_on) rev.get(d)?.add(c.id);
-  for (const e of snap.edges) if (rev.has(e.from) && rev.has(e.to)) rev.get(e.from).add(e.to);
+  // Edges of an unknown kind are drawn but never read as a dependency.
+  for (const e of snap.edges) if (EDGE_KINDS.includes(e.kind) && rev.has(e.from) && rev.has(e.to)) rev.get(e.from).add(e.to);
   return rev;
 }
 
@@ -72,18 +89,23 @@ export function downstreamOf(snap, ids) {
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
 // Stable identity for "the same ask seen in two places". A board card id wins
-// (the Spine escalation and the Lines row both point at it); otherwise the
-// first source+ref; otherwise the normalized question text.
+// (a board escalation and a status-log row can both point at the same card);
+// otherwise the first source+ref; otherwise the normalized question text;
+// otherwise the request's own id.
 export function requestKey(r) {
   if (r.card_id) return `card:${r.card_id}`;
   const s = r.sources.find((x) => x.source && x.ref);
   if (s) return `src:${s.source}:${s.ref}`;
-  return `q:${norm(r.question)}`;
+  const q = norm(r.question);
+  return q ? `q:${q}` : `id:${r.id}`;
 }
+
+const MIN_Q = 12; // shorter questions ("Approve?") are too generic to match on
 
 // Merge duplicates. Later evidence wins for status: a copy resolved after the
 // newest open sighting resolves the whole request (so a refresh clears it),
-// while a re-raise after a resolution reopens it.
+// while a re-raise after a resolution reopens it. On equal times the resolved
+// copy wins (minute-precision logs often tie).
 export function dedupeRequests(requests) {
   const groups = new Map();
   for (const r of requests) {
@@ -91,21 +113,27 @@ export function dedupeRequests(requests) {
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(r);
   }
-  // Second pass: a request whose card id matches another group's question
-  // twin is folded by question as well, so a card and a chat line about the
-  // same ask collapse even when only one side knows the card id.
-  const byQ = new Map();
-  for (const [k, list] of groups) {
-    const q = norm(list[0].question);
-    if (q && byQ.has(q) && q.length > 12) {
-      groups.get(byQ.get(q)).push(...list);
-      groups.delete(k);
-    } else if (q) byQ.set(q, k);
+  // Question matching is a fallback only, for a group that carries no card
+  // id (review round 1). Two groups with different explicit card ids never
+  // merge, whatever their questions say. A group without a card id folds
+  // into the one card group that asks the same question; a group with no
+  // identity at all may also fold into the one source group that does. Two
+  // or more candidates is ambiguous, and nothing is merged.
+  const qOf = (list) => new Set(list.map((r) => norm(r.question)).filter((q) => q.length > MIN_Q));
+  const entries = [...groups.entries()].map(([k, list]) => ({ k, list, qs: qOf(list) }));
+  for (const g of entries) {
+    if (g.k.startsWith('card:') || !g.qs.size || !groups.has(g.k)) continue;
+    const shares = (h) => h !== g && groups.has(h.k) && [...g.qs].some((q) => h.qs.has(q));
+    let cands = entries.filter((h) => h.k.startsWith('card:') && shares(h));
+    if (!cands.length && (g.k.startsWith('q:') || g.k.startsWith('id:'))) cands = entries.filter((h) => h.k.startsWith('src:') && shares(h));
+    if (cands.length !== 1) continue;
+    groups.get(cands[0].k).push(...g.list);
+    groups.delete(g.k);
   }
   const out = [];
   for (const [key, list] of groups) {
     const stamp = (r) => Math.max(t(r.resolved_at) || 0, t(r.updated_at) || 0, t(r.created_at) || 0);
-    const sorted = [...list].sort((a, b) => stamp(b) - stamp(a));
+    const sorted = [...list].sort((a, b) => stamp(b) - stamp(a) || (b.status === 'resolved') - (a.status === 'resolved'));
     const latest = sorted[0];
     const firstSeen = Math.min(...list.map((r) => t(r.created_at)).filter(ok));
     const deadlines = list.map((r) => t(r.deadline)).filter(ok);
@@ -217,30 +245,54 @@ export function lifecycle(component, now = Date.now()) {
 
 // ---------------------------------------------------------------- rounds ----
 
-// A design round is one distinct revision of a design that went to review.
-// Three seats reviewing the same revision is one round. Retries, placeholder
-// "sent" rows, comments, owner notes and job rows never count; they stay in the
+// A design round is one distinct revision of one design artifact that went to
+// review and came back with a completed verdict. Three seats reviewing the
+// same revision is one round. Retries, pending placeholders, errors and
+// timeouts, comments, owner notes and job rows never count; they stay in the
 // evidence trail with the reason they were excluded. Implementation reviews
 // are counted separately. If the review feed is missing, the count is null.
+//
+// Round identity (review round 1): artifact id + normalized revision, so two
+// designs that both call their first revision "R1" are two rounds. An
+// implementation revision that is a commit hash is globally unique, so it
+// stands alone (two packets on one commit are one round).
+//
+// Partial, per phase (review round 1): a phase's count is partial when a row
+// for it could not be placed (no revision, no artifact, an unclassified
+// verdict or seat), when a review row's phase is unknown (both phases), or
+// when the review feed is partial or stale (both phases). A count that is not
+// partial had complete coverage.
+const IS_HASH = /^[0-9a-f]{7,40}$/;
 export function reviewRounds(snap, componentId, now = Date.now()) {
   const feed = feedState(snap, 'reviews', now);
   const rows = snap.reviews.filter((r) => r.component === componentId);
   const excluded = [];
   const counted = { design: new Map(), implementation: new Map() };
-  let undated = 0;
+  const reasons = { design: new Set(), implementation: new Set() };
+  const mark = (phase, why) => {
+    if (phase === 'design' || phase === 'implementation') reasons[phase].add(why);
+    else { reasons.design.add(why); reasons.implementation.add(why); }
+  };
   for (const r of rows) {
+    if (r.kind === 'unclassified') { mark(r.phase, 'unclassified row'); excluded.push({ row: r, reason: 'unclassified' }); continue; }
     if (r.kind !== 'review') { excluded.push({ row: r, reason: r.kind }); continue; }
-    if (r.phase !== 'design' && r.phase !== 'implementation') { excluded.push({ row: r, reason: 'phase unknown' }); continue; }
-    const rev = r.revision || null;
-    if (!rev) { undated += 1; excluded.push({ row: r, reason: 'no revision recorded' }); continue; }
+    if (r.phase !== 'design' && r.phase !== 'implementation') { mark('unknown', 'review with unknown phase'); excluded.push({ row: r, reason: 'phase unknown' }); continue; }
+    const rev = r.revision ? String(r.revision).trim().toLowerCase() : null;
+    if (!rev) { mark(r.phase, 'review with no revision'); excluded.push({ row: r, reason: 'no revision recorded' }); continue; }
+    const artifact = r.artifact || r.packet || null;
+    let key;
+    if (r.phase === 'implementation' && IS_HASH.test(rev)) key = `commit:${rev.slice(0, 7)}`;
+    else if (artifact) key = `${String(artifact).toLowerCase()}|${rev}`;
+    else { mark(r.phase, 'review with no artifact id'); key = `?|${rev}`; }
     const m = counted[r.phase];
-    if (!m.has(rev)) m.set(rev, { revision: rev, first_at: r.at, seats: [], rows: [] });
-    const round = m.get(rev);
+    if (!m.has(key)) m.set(key, { key, artifact, revision: r.revision, first_at: r.at, seats: [], rows: [] });
+    const round = m.get(key);
     round.rows.push(r);
     if (r.seat && !round.seats.includes(r.seat)) round.seats.push(r.seat);
     if (t(r.at) < t(round.first_at)) round.first_at = r.at;
   }
-  const list = (m) => [...m.values()].sort((a, b) => t(a.first_at) - t(b.first_at));
+  if (feed.state === 'partial' || feed.state === 'stale') mark('unknown', `review feed ${feed.state}`);
+  const list = (m) => [...m.values()].sort((a, b) => (t(a.first_at) || 0) - (t(b.first_at) || 0));
   const unknown = feed.state === 'missing' || feed.state === 'error';
   return {
     design: unknown ? null : counted.design.size,
@@ -248,7 +300,8 @@ export function reviewRounds(snap, componentId, now = Date.now()) {
     design_rounds: list(counted.design),
     implementation_rounds: list(counted.implementation),
     excluded,
-    partial: undated > 0 || feed.state === 'partial' || feed.state === 'stale',
+    partial: { design: reasons.design.size > 0, implementation: reasons.implementation.size > 0 },
+    partial_reasons: { design: [...reasons.design], implementation: [...reasons.implementation] },
     feed: feed.state,
   };
 }
@@ -262,8 +315,9 @@ export function openFindings(snap, componentId, now = Date.now()) {
   const feed = feedState(snap, 'findings', now);
   if (feed.state === 'missing' || feed.state === 'error') return { counts: null, rows: [], feed: feed.state };
   const rows = snap.findings.filter((f) => f.component === componentId && isOpenFinding(f));
-  const counts = Object.fromEntries([...SEVERITIES, 'unknown'].map((s) => [s, 0]));
-  for (const f of rows) counts[SEVERITIES.includes(f.severity) ? f.severity : 'unknown'] += 1;
+  const buckets = [...SEVERITIES, 'suggestion'];
+  const counts = Object.fromEntries([...buckets, 'unknown'].map((s) => [s, 0]));
+  for (const f of rows) counts[buckets.includes(f.severity) ? f.severity : 'unknown'] += 1;
   return { counts, rows, feed: feed.state };
 }
 
@@ -313,7 +367,7 @@ export function componentSummary(snap, c, now = Date.now()) {
     last_activity: activity[0] || null,
     activity,
     requests: open,
-    blockers: [...open.filter((r) => r.kind === 'blocker' || r.kind === 'decision').map((r) => ({ kind: 'request', id: r.id, label: r.question })),
+    blockers: [...open.filter((r) => r.kind === 'blocker' || r.kind === 'decision').map((r) => ({ kind: 'request', id: r.id, label: r.question || r.id })),
       ...blockedBy.map((d) => ({ kind: 'dependency', id: d, label: d }))],
     tests: c.tests && c.tests.status ? c.tests : { status: 'unknown' },
     cards: snap.cards.filter((k) => k.component === c.id || c.aliases.cards.includes(k.id)),
@@ -354,8 +408,8 @@ export function changesSince(snap, since, now = Date.now()) {
   const items = [];
   for (const e of snap.events) if (t(e.at) > from) items.push({ at: e.at, kind: e.kind, summary: e.summary, component: e.component || null, ref: e.ref || null });
   for (const r of dedupeRequests(snap.requests)) {
-    if (r.status === 'open' && t(r.created_at) > from) items.push({ at: r.created_at, kind: 'request opened', summary: r.question, component: r.affects[0] || null, ref: r.id });
-    if (r.status === 'resolved' && t(r.resolved_at) > from) items.push({ at: r.resolved_at, kind: 'request resolved', summary: r.question, component: r.affects[0] || null, ref: r.id });
+    if (r.status === 'open' && t(r.created_at) > from) items.push({ at: r.created_at, kind: 'request opened', summary: r.question || r.id, component: r.affects[0] || null, ref: r.id });
+    if (r.status === 'resolved' && t(r.resolved_at) > from) items.push({ at: r.resolved_at, kind: 'request resolved', summary: r.question || r.id, component: r.affects[0] || null, ref: r.id });
   }
   for (const c of snap.components) {
     for (const e of c.evidence) if (LIFECYCLE.includes(e.kind) && t(e.at) > from) items.push({ at: e.at, kind: e.kind, summary: `${c.name || c.id} ${e.kind}`, component: c.id, ref: e.ref || null });
@@ -378,12 +432,13 @@ export function governanceRows(snap, now = Date.now(), { verifyHours = 168 } = {
     if (d.approval.status === 'unknown') flags.add('approval unknown');
     const copies = d.copies.map((c) => {
       const cf = new Set();
-      const cond = String(c.condition || '').toUpperCase();
-      if (c.present === false || cond === 'MISSING_COPY') cf.add('missing');
-      if (cond === 'DRIFT' || (c.current_revision && c.pinned_revision && c.diff)) cf.add('drifted');
-      if (cond === 'STALENESS') cf.add('stale');
-      if (cond === 'PIN_MISMATCH' || (c.pinned_revision && d.canonical?.revision && c.pinned_revision !== d.canonical.revision)) cf.add('pin behind');
-      if (cond === 'HEADER_UNPARSEABLE') cf.add('header unparseable');
+      // Every condition the check reported for this copy, not only the first.
+      const conds = new Set([c.condition, ...(c.conditions || [])].filter(Boolean).map((x) => String(x).toUpperCase()));
+      if (c.present === false || conds.has('MISSING_COPY')) cf.add('missing');
+      if (conds.has('DRIFT') || (c.current_revision && c.pinned_revision && c.diff)) cf.add('drifted');
+      if (conds.has('STALENESS')) cf.add('stale');
+      if (conds.has('PIN_MISMATCH') || (c.pinned_revision && d.canonical?.revision && c.pinned_revision !== d.canonical.revision)) cf.add('pin behind');
+      if (conds.has('HEADER_UNPARSEABLE')) cf.add('header unparseable');
       const ver = t(c.last_verified);
       if (!ok(ver) || now - ver > verifyHours * HOUR) cf.add('unverified');
       return { ...c, flags: [...cf] };
@@ -422,7 +477,7 @@ export function repoRows(snap, now = Date.now()) {
     const branches = r.branches
       .filter((b) => b.name !== r.default_branch)
       .map((b) => ({ ...b, class: classifyBranch(b), age_ms: ok(t(b.created_at || b.last_commit_at)) ? now - t(b.created_at || b.last_commit_at) : null }))
-      .sort((a, b) => t(b.last_commit_at) - t(a.last_commit_at));
+      .sort((a, b) => (t(b.last_commit_at) || 0) - (t(a.last_commit_at) || 0));
     const counts = { 'local-only': 0, 'remote-only': 0, unmerged: 0, 'merged-leftover': 0 };
     for (const b of branches) counts[b.class] += 1;
     return { ...r, branches, counts };
@@ -440,12 +495,4 @@ export function formatAge(ms) {
   else if (a < DAY) s = `${Math.round(a / HOUR)}h`;
   else s = `${Math.round(a / DAY)}d`;
   return neg ? `in ${s}` : s;
-}
-
-// Cheap stable hash for "seen" markers kept on this device. Ids only, never
-// titles or text, so device storage holds nothing readable about the work.
-export function hashId(s) {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i += 1) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
-  return (h >>> 0).toString(36);
 }

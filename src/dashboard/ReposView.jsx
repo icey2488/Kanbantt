@@ -4,6 +4,7 @@ import { useTheme, F, useNarrow } from '../theme.js';
 import { repoRows, feedState, formatAge } from '../lib/dash-derive.js';
 import { Section, Pill, Card, Empty, Muted, Btn } from './ui.jsx';
 import { ago } from './format.js';
+import { safeHref } from '../lib/dash-links.js';
 
 const CLASS_TONE = { 'local-only': 'warn', 'remote-only': 'info', unmerged: 'neutral', 'merged-leftover': 'plan' };
 const CHECK_TONE = { pass: 'ok', fail: 'bad', pending: 'warn' };
@@ -39,11 +40,12 @@ export default function ReposView({ snap, now, matches, onOpenComponent }) {
                 <div>Latest: {r.latest ? <><code style={{ fontFamily: F.mono }}>{r.latest.sha}</code> {r.latest.subject} <Muted>· {ago(r.latest.at, now)} ago</Muted></> : <Muted>unknown</Muted>}</div>
               </div>
               <div style={{ marginTop: 10 }}>
-                <div style={{ fontFamily: F.mono, fontSize: 10.5, color: C.textDim, marginBottom: 4 }}>OPEN PULL REQUESTS · {r.prs.filter((p) => p.state === 'open').length}</div>
-                {r.prs.filter((p) => p.state === 'open').length === 0 ? <Muted>None open.</Muted> : r.prs.filter((p) => p.state === 'open').map((p) => (
-                  <div key={p.number} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', padding: '3px 0', fontFamily: F.body, fontSize: 13, color: C.text }}>
+                {/* prs null = PR data not in this snapshot (unknown); [] = known, none open. */}
+                <div style={{ fontFamily: F.mono, fontSize: 10.5, color: C.textDim, marginBottom: 4 }}>OPEN PULL REQUESTS · {r.prs == null ? '?' : openPrs(r).length}</div>
+                {r.prs == null ? <Muted>Unknown: no PR data in this snapshot.</Muted> : openPrs(r).length === 0 ? <Muted>None open.</Muted> : openPrs(r).map((p, i) => (
+                  <div key={`${p.number ?? ''}-${i}`} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', padding: '3px 0', fontFamily: F.body, fontSize: 13, color: C.text }}>
                     <GitPullRequest size={13} color={C.textMuted} />
-                    {/^https?:\/\//i.test(p.url || '') ? <a href={p.url} target="_blank" rel="noopener noreferrer" style={{ color: C.ice }}>#{p.number}</a> : <span>#{p.number}</span>}
+                    {safeHref(p.url) ? <a href={safeHref(p.url)} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" style={{ color: C.ice }}>#{p.number}</a> : <span>#{p.number}</span>}
                     <span>{p.title}</span>
                     {p.draft && <Pill>draft</Pill>}
                     <Pill tone={CHECK_TONE[p.checks] || 'neutral'}>checks {p.checks || 'unknown'}</Pill>
@@ -92,5 +94,7 @@ export default function ReposView({ snap, now, matches, onOpenComponent }) {
     </div>
   );
 }
+
+const openPrs = (r) => (r.prs || []).filter((p) => p.state === 'open');
 
 const td = (C) => ({ padding: '6px', borderBottom: `1px solid ${C.border}`, fontFamily: F.body, fontSize: 12.5, color: C.text, verticalAlign: 'top', whiteSpace: 'nowrap' });

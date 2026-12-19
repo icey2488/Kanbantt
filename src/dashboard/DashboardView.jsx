@@ -7,17 +7,21 @@
 //     the user ticks "Remember on this device" (opt-in), and cleared by Forget.
 //   - Live board asks (escalations and the owner tag from the board already on
 //     screen) are added only when the user turns that on, and only while the
-//     board is connected. That path is read-only: it never resolves anything.
-//   - The URL fragment carries view, filter enums and ids only. Search text
-//     and anything from the snapshot body stay out of it.
+//     board is connected. The opt-in lives in memory for this visit and is
+//     dropped when the board disconnects, so it never carries over to another
+//     connection. That path is read-only: it never resolves anything.
+//   - The URL fragment carries the tab, filter enums and the map view only.
+//     Component and group ids from the snapshot go into a link only through
+//     "Copy link" (an explicit share). Search text never does.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Upload, FlaskConical, RefreshCw, Trash2, AlertTriangle, Info, Search } from 'lucide-react';
+import { Upload, FlaskConical, RefreshCw, Trash2, AlertTriangle, Info, Search, Link2 } from 'lucide-react';
 import { useTheme, F, useNarrow } from '../theme.js';
 import { parseSnapshotText, validateSnapshot } from '../lib/dash-schema.js';
-import { lifecycle, sourceHealth, waitingOnMe, staleWork, componentSummary } from '../lib/dash-derive.js';
+import { lifecycle, sourceHealth, waitingOnMe, staleWork, componentSummary, groupAncestors } from '../lib/dash-derive.js';
 import { decisionImpact } from '../lib/dash-graph.js';
 import { parseDashHash, buildDashHash, DEFAULT_DASH_STATE, DASH_TABS } from '../lib/dash-links.js';
 import { requestsFromBoard } from '../lib/dash-adapters.js';
+import { sanitizeError } from '../lib/dash-redact.js';
 import { demoSnapshot } from '../lib/dash-demo.js';
 import { Btn, Pill, Muted, Select, Empty, Card } from './ui.jsx';
 import { ago } from './format.js';
@@ -30,11 +34,19 @@ import ReposView from './ReposView.jsx';
 const K_SOURCE = 'kanbantt:dash:source:v1';
 const K_SNAPSHOT = 'kanbantt:dash:snapshot:v1';
 const K_LAST = 'kanbantt:dash:last-visit:v1';
-const K_LIVE = 'kanbantt:dash:live-board:v1';
+// Earlier builds persisted the live-board opt-in here; it is now in memory
+// only, and the old key is removed on load.
+const K_LIVE_LEGACY = 'kanbantt:dash:live-board:v1';
 const K_OWNER_TAG = 'kanbantt:dash:owner-tag:v1';
 
 const read = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
 const write = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or blocked: stay in memory */ } };
+
+// Last-visit writes are deferred one tick and cancelled if the view mounts
+// again at once. React StrictMode mounts, unmounts and remounts on first load;
+// without this the dev/preview build recorded "visited now" immediately and
+// the changes panel was always empty (review round 1).
+const pendingVisit = new Map();
 
 const TAB_LABEL = { overview: 'Overview', components: 'Components', architecture: 'Architecture', governance: 'Governance', repos: 'Repositories' };
 
@@ -56,10 +68,14 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
   const [importError, setImportError] = useState(null);
   const [remember, setRemember] = useState(() => !!read(K_SNAPSHOT));
   const fileRef = useRef(null);
-  const [liveOn, setLiveOn] = useState(() => read(K_LIVE) === true);
+  const boardConnected = liveCards != null;
+  const [liveOn, setLiveOn] = useState(false);
   const [ownerTag, setOwnerTag] = useState(() => read(K_OWNER_TAG) || 'needs-me');
   useEffect(() => write(K_SOURCE, source), [source]);
-  useEffect(() => write(K_LIVE, liveOn || null), [liveOn]);
+  useEffect(() => write(K_LIVE_LEGACY, null), []);
+  // Dropping the connection drops the opt-in: a later connection (possibly to
+  // another board) has to be opted into again.
+  useEffect(() => { if (!boardConnected) setLiveOn(false); }, [boardConnected]);
   useEffect(() => write(K_OWNER_TAG, ownerTag === 'needs-me' ? null : ownerTag), [ownerTag]);
 
   const demo = useMemo(() => (source === 'demo' ? validateSnapshot(demoSnapshot(demoRev, now)) : null), [source, demoRev, now]);
@@ -69,27 +85,34 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
   // Live board overlay: opt-in, read-only, only while connected.
   const snap = useMemo(() => {
     if (!baseSnap) return null;
-    if (!liveOn) return baseSnap;
+    if (!liveOn || !boardConnected) return baseSnap;
     if (!liveActive) {
-      return { ...baseSnap, sources: [...baseSnap.sources, { id: 'live-board', label: 'Live board (not connected)', mode: 'live', status: 'missing', covers: ['requests'] }] };
+      return { ...baseSnap, sources: [...baseSnap.sources, { id: 'live-board', label: 'Live board (reconnecting)', mode: 'live', status: 'missing', covers: ['requests'], fetched_at: null }] };
     }
-    const componentFor = (card) => baseSnap.components.find((c) => c.aliases.cards.includes(card.id))?.id || null;
+    // A card maps to a component through the component's card aliases or the
+    // snapshot's own card rows ({ id, component }).
+    const cardComp = new Map(baseSnap.cards.filter((k) => k.component).map((k) => [k.id, k.component]));
+    const componentFor = (card) => baseSnap.components.find((c) => c.aliases.cards.includes(card.id))?.id || cardComp.get(card.id) || null;
     const extra = requestsFromBoard(liveCards || [], { ownerTag, owner: baseSnap.owner.id, componentFor });
+    const liveSource = { id: 'live-board', label: 'Live board (escalations and owner tag)', mode: 'live', status: 'ok', covers: ['requests'], fetched_at: new Date(now).toISOString(), stale_after_hours: 1 };
     const merged = validateSnapshot({
       ...baseSnap,
       requests: [...baseSnap.requests, ...extra],
-      sources: [...baseSnap.sources, { id: 'live-board', label: 'Live board (escalations and owner tag)', mode: 'live', status: 'ok', covers: ['requests'], fetched_at: new Date(now).toISOString(), stale_after_hours: 1 }],
+      sources: [...baseSnap.sources, liveSource],
       data_class: baseSnap.data_class === 'live' ? 'live' : 'mixed',
     });
-    return merged.ok ? merged.snapshot : baseSnap;
-  }, [baseSnap, liveOn, liveActive, liveCards, ownerTag, now]);
+    if (merged.ok) return merged.snapshot;
+    // Report failure, don't hide it: the snapshot stays as imported and the
+    // live feed shows as an error with the reason.
+    return { ...baseSnap, sources: [...baseSnap.sources, { ...liveSource, status: 'error', error: `live board asks not added: ${sanitizeError(merged.errors[0] || 'validation failed')}` }] };
+  }, [baseSnap, liveOn, boardConnected, liveActive, liveCards, ownerTag, now]);
 
   const onFile = async (e) => {
     const f = e.target.files?.[0];
     e.target.value = '';
     if (!f) return;
     const r = parseSnapshotText(await f.text());
-    if (!r.ok) { setImportError(r.errors); return; }
+    if (!r.ok) { setImportError(r.errors.map((x) => sanitizeError(x))); return; }
     setImportError(null);
     setImported({ snapshot: r.snapshot, warnings: r.warnings, remembered: remember, at: Date.now() });
     if (remember) write(K_SNAPSHOT, r.snapshot);
@@ -111,7 +134,14 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
   if (visit.key !== lastKey) setVisit({ key: lastKey, at: initialVisit(lastKey, source) });
   const lastVisit = visit.at;
   // Leaving the dashboard (or switching source) records the visit.
-  useEffect(() => () => write(lastKey, { at: new Date().toISOString() }), [lastKey]);
+  useEffect(() => {
+    clearTimeout(pendingVisit.get(lastKey));
+    pendingVisit.delete(lastKey);
+    return () => {
+      const at = new Date().toISOString();
+      pendingVisit.set(lastKey, setTimeout(() => { pendingVisit.delete(lastKey); write(lastKey, { at }); }, 0));
+    };
+  }, [lastKey]);
   const markSeen = () => { const at = new Date().toISOString(); setVisit({ key: lastKey, at }); write(lastKey, { at }); };
 
   // ---- view state + deep links -------------------------------------------
@@ -119,15 +149,37 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
   const [mapState, setMapState] = useState(() => ({ collapsed: [], edges: ds.edges || 'all', view: ds.view || null, list: false }));
   const [query, setQuery] = useState('');
   const [highlight, setHighlight] = useState(null);
+  const [linkNote, setLinkNote] = useState(null);
+  const loaded = !!snap;
+  const linkState = { ...ds, edges: mapState.edges, view: ds.tab === 'architecture' ? mapState.view : null };
+  // The address bar follows the view only once a snapshot is loaded (nothing
+  // is written while the dashboard is empty), and never carries ids.
   useEffect(() => {
+    if (!loaded || typeof history === 'undefined') return;
     const h = buildDashHash({ ...ds, edges: mapState.edges, view: ds.tab === 'architecture' ? mapState.view : null });
-    if (typeof history !== 'undefined' && location.hash !== h) history.replaceState(null, '', `${location.pathname}${location.search}${h}`);
-  }, [ds, mapState.edges, mapState.view]);
+    if (location.hash !== h) history.replaceState(history.state ?? null, '', `${location.pathname}${location.search}${h}`);
+  }, [loaded, ds, mapState.edges, mapState.view]);
   useEffect(() => {
-    const onHash = () => { const p = parseDashHash(location.hash); if (p) setDs((cur) => ({ ...cur, ...p })); };
+    const onHash = () => {
+      const p = parseDashHash(location.hash);
+      if (!p) return;
+      // The address bar never carries ids, so a fragment without them keeps
+      // the current selection instead of clearing it.
+      setDs((cur) => ({ ...cur, ...p, component: p.component ?? cur.component, group: p.group ?? cur.group }));
+      // Back/forward to a map link restores its edge filter and view too.
+      setMapState((m) => ({ ...m, edges: p.edges, view: p.view || m.view }));
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+  // Sharing ids is an explicit action: the link with the selected component
+  // and group goes to the clipboard (or is shown to copy by hand); the
+  // address bar is not changed.
+  const copyLink = async () => {
+    const url = `${location.origin}${location.pathname}${location.search}${buildDashHash(linkState, { share: true })}`;
+    try { await navigator.clipboard.writeText(url); setLinkNote({ ok: true, url }); }
+    catch { setLinkNote({ ok: false, url }); }
+  };
   const setTab = (tab) => setDs((s) => ({ ...s, tab }));
   const openComponent = useCallback((id) => setDs((s) => ({ ...s, component: id })), []);
   const closeComponent = useCallback(() => setDs((s) => ({ ...s, component: null })), []);
@@ -145,7 +197,7 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
     const q = query.trim().toLowerCase();
     const mine = ds.attention === 'needs-me' ? new Set(waitingOnMe(snap, now).mine.flatMap((r) => r.affects)) : null;
     const stale = ds.attention === 'stale' ? new Set(staleWork(snap, now).filter((x) => x.kind === 'component').map((x) => x.id)) : null;
-    const groupOf = (c) => { const ids = []; let g = c.group; while (g) { ids.push(g); g = snap.groups.find((x) => x.id === g)?.parent; } return ids; };
+    const groupOf = (c) => groupAncestors(snap, c.group);
     return new Set(snap.components.filter((c) => {
       if (q && ![c.id, c.name, c.owner, c.purpose].filter(Boolean).some((v) => String(v).toLowerCase().includes(q))) return false;
       if (ds.group && !groupOf(c).includes(ds.group)) return false;
@@ -213,8 +265,16 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
             <input type="checkbox" checked={remember} onChange={(e) => toggleRemember(e.target.checked)} /> Remember on this device
           </label>
         )}
+        <Btn small onClick={copyLink} title="Copy a link to this view, including the selected component and group"><Link2 size={12} /> Copy link</Btn>
         <Btn small onClick={forget} title="Unload the snapshot and forget it on this device"><Trash2 size={12} /> {source === 'demo' ? 'Close demo' : 'Forget'}</Btn>
       </div>
+      {linkNote && (
+        <div role="status" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '0 0 12px', fontFamily: F.body, fontSize: 12.5, color: C.textMuted }}>
+          {linkNote.ok ? 'Link copied. It names the selected component and group; share it only with people who may see them.' : 'Copy this link by hand. It names the selected component and group:'}
+          {!linkNote.ok && <input readOnly value={linkNote.url} aria-label="Link to this view" onFocus={(e) => e.target.select()} style={{ flex: '1 1 260px', fontFamily: F.mono, fontSize: 11, background: C.surface, color: C.text, border: `1px solid ${C.border}`, borderRadius: 5, padding: '3px 6px' }} />}
+          <Btn small onClick={() => setLinkNote(null)} title="Dismiss">OK</Btn>
+        </div>
+      )}
       {importError && <ImportError C={C} errors={importError} />}
 
       <details style={{ marginBottom: 12 }} open={troubled.length > 0 && !narrow}>
@@ -235,7 +295,7 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
                 <Muted>{s.age_hours == null ? 'fetch time unknown' : s.clock_skew ? 'fetch time is ahead of this clock' : `${s.age_hours}h old`}</Muted>
               </div>
               {s.coverage && <div><Muted>{s.coverage}</Muted></div>}
-              {s.error && <div><Muted style={{ color: C.coral }}>{s.error}</Muted></div>}
+              {s.error && <div><Muted style={{ color: C.coral }}>{sanitizeError(s.error, 300)}</Muted></div>}
             </Card>
           ))}
         </div>
@@ -244,15 +304,15 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
             {warnings.slice(0, 20).map((w) => <li key={w}>{w}</li>)}
           </ul>
         )}
-        {/* Capability gate: offered only when a board is connected over MCP
-            (or already on, so it can be turned off). */}
-        {(liveCards != null || liveOn) && (
+        {/* Capability gate: offered only while a board is connected over MCP.
+            Disconnecting turns it off. */}
+        {boardConnected && (
         <label style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 10, fontFamily: F.body, fontSize: 12.5, color: C.textMuted }}>
           <input type="checkbox" checked={liveOn} onChange={(e) => setLiveOn(e.target.checked)} />
           Add asks from the live board (escalations and cards tagged
           <input value={ownerTag} onChange={(e) => setOwnerTag(e.target.value.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40))} aria-label="Owner tag"
             style={{ width: 110, background: C.surface, color: C.text, border: `1px solid ${C.border}`, borderRadius: 5, padding: '2px 6px', fontFamily: F.mono, fontSize: 11.5 }} />)
-          {liveOn && !liveActive && <Pill tone="warn">board not connected</Pill>}
+          {liveOn && !liveActive && <Pill tone="warn">board reconnecting</Pill>}
         </label>
         )}
       </details>

@@ -1,9 +1,16 @@
 // Deep links for the dashboard, kept in the URL fragment (never sent to a
-// server, never in a request log). Only enumerated values and id-shaped
-// tokens are written or read: free text such as a search query is never put
-// in a link, and anything else in the fragment is ignored, not echoed.
+// server, never in a request log).
 //
-//   #dash=components&c=CMP-INGEST&stage=built&group=core&feed=stale&z=1.25,40,-12
+// What may appear in the address bar (spec "Private data"; review round 1):
+//   - by default, only the tab name, enum filters and the map's numeric view:
+//       #dash=architecture&stage=built&edges=data&z=1.25,40,-12
+//   - component and group ids come from the imported snapshot and can name
+//     private work, so they are written only when the user asks for a link
+//     to share (buildDashHash(state, { share: true })):
+//       #dash=components&c=CMP-INGEST&group=core
+// Free text such as a search query is never put in a link. Reading a link
+// accepts the id fields (the user opened a shared link on purpose), and
+// anything else in the fragment is ignored, not echoed.
 
 export const DASH_TABS = ['overview', 'components', 'architecture', 'governance', 'repos'];
 export const STAGE_FILTERS = ['any', 'unknown', 'designed', 'built', 'merged', 'deployed', 'verified'];
@@ -18,6 +25,7 @@ export const DEFAULT_DASH_STATE = Object.freeze({
 
 const pickEnum = (v, list, d) => (list.includes(v) ? v : d);
 const pickId = (v) => (typeof v === 'string' && ID_RE.test(v) ? v : null);
+const finite = (n) => typeof n === 'number' && Number.isFinite(n);
 
 export function parseDashHash(hash) {
   const raw = String(hash || '').replace(/^#/, '');
@@ -40,19 +48,45 @@ export function parseDashHash(hash) {
   };
 }
 
-export function buildDashHash(state) {
+export function buildDashHash(state, { share = false } = {}) {
   const s = { ...DEFAULT_DASH_STATE, ...state };
   const p = new URLSearchParams();
   p.set('dash', pickEnum(s.tab, DASH_TABS, 'overview'));
-  const c = pickId(s.component);
-  if (c) p.set('c', c);
+  if (share) {
+    const c = pickId(s.component);
+    if (c) p.set('c', c);
+  }
   if (s.stage !== 'any') p.set('stage', pickEnum(s.stage, STAGE_FILTERS, 'any'));
-  const g = pickId(s.group);
-  if (g) p.set('group', g);
+  if (share) {
+    const g = pickId(s.group);
+    if (g) p.set('group', g);
+  }
   if (s.attention !== 'all') p.set('attn', pickEnum(s.attention, ATTENTION_FILTERS, 'all'));
   if (s.edges !== 'all') p.set('edges', pickEnum(s.edges, EDGE_FILTERS, 'all'));
-  if (s.view && Number.isFinite(s.view.k)) p.set('z', `${round(s.view.k, 3)},${round(s.view.x, 1)},${round(s.view.y, 1)}`);
+  const v = s.view;
+  if (v && finite(v.k) && finite(v.x) && finite(v.y)) p.set('z', `${round(v.k, 3)},${round(v.x, 1)},${round(v.y, 1)}`);
   return `#${p.toString()}`;
 }
 
 const round = (n, d) => Number(Number(n).toFixed(d));
+
+// Remove a dashboard fragment from the address bar, keeping path and query.
+// Called when the user leaves the Dashboard tab, so a reload restores the
+// stored view instead of reopening the dashboard (review round 1). A fragment
+// that is not a dashboard link is left alone. Returns true when it changed.
+export function clearDashHash(loc, hist) {
+  if (!loc || !hist || !parseDashHash(loc.hash)) return false;
+  hist.replaceState(hist.state ?? null, '', `${loc.pathname}${loc.search}`);
+  return true;
+}
+
+// Outbound links to a source record (spec "Request"): https only, with no
+// user name or password in the URL. Anything else is shown as plain text.
+// The link opens with rel="noopener noreferrer", so no referrer is sent.
+export function safeHref(url) {
+  if (typeof url !== 'string' || url.length > 2048) return null;
+  let u;
+  try { u = new URL(url); } catch { return null; }
+  if (u.protocol !== 'https:' || u.username || u.password) return null;
+  return u.href;
+}

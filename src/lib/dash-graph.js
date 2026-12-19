@@ -29,10 +29,21 @@ export function allEdges(snap) {
   return out;
 }
 
+// Group tree. A group whose parent chain loops (the validator refuses such a
+// snapshot; this stays safe on any input) is placed at the top level instead
+// of under its parent, so it is neither dropped from the map nor recursed
+// into forever.
 function childrenOf(snap) {
   const groups = new Map(snap.groups.map((g) => [g.id, { group: g, groups: [], comps: [] }]));
   const roots = { group: null, groups: [], comps: [] };
-  for (const g of snap.groups) (groups.get(g.parent) || roots).groups.push(g.id);
+  const parentOf = new Map(snap.groups.map((g) => [g.id, g.parent || null]));
+  const loops = (id) => {
+    const seen = new Set([id]);
+    let p = parentOf.get(id);
+    while (p && groups.has(p)) { if (seen.has(p)) return true; seen.add(p); p = parentOf.get(p); }
+    return false;
+  };
+  for (const g of snap.groups) (loops(g.id) ? roots : (groups.get(g.parent) || roots)).groups.push(g.id);
   for (const c of snap.components) (groups.get(c.group) || roots).comps.push(c.id);
   return { groups, roots };
 }
@@ -43,13 +54,16 @@ export function layout(snap, { collapsed = new Set() } = {}) {
   const nodes = new Map(); // id -> {id, kind, x, y, w, h, depth, group}
   const owner = new Map(); // component/group id -> visible ancestor id
 
+  const visiting = new Set(); // recursion guard: a group is measured once per path
   function measure(entry, depth) {
     // Returns {w, h, place(x, y)}.
     const items = [
-      ...entry.groups.map((gid) => {
+      ...entry.groups.filter((gid) => !visiting.has(gid)).map((gid) => {
         const g = groups.get(gid);
         if (collapsed.has(gid)) return { id: gid, kind: 'group', collapsed: true, w: NODE_W, h: NODE_H, inner: g };
+        visiting.add(gid);
         const m = measure(g, depth + 1);
+        visiting.delete(gid);
         return { id: gid, kind: 'group', collapsed: false, w: m.w, h: m.h, m };
       }),
       ...entry.comps.map((cid) => ({ id: cid, kind: 'component', w: NODE_W, h: NODE_H })),
@@ -79,10 +93,16 @@ export function layout(snap, { collapsed = new Set() } = {}) {
               owner.set(it.id, parentVisible || it.id);
               // Everything inside a collapsed group is represented by it.
               const stack = [it.inner];
+              const folded = new Set([it.id]);
               while (stack.length) {
                 const e = stack.pop();
                 for (const c of e.comps) owner.set(c, parentVisible || it.id);
-                for (const g of e.groups) { owner.set(g, parentVisible || it.id); stack.push(groups.get(g)); }
+                for (const g of e.groups) {
+                  if (folded.has(g)) continue;
+                  folded.add(g);
+                  owner.set(g, parentVisible || it.id);
+                  stack.push(groups.get(g));
+                }
               }
             } else {
               nodes.set(it.id, { id: it.id, kind: 'group', collapsed: false, x, y, w: it.w, h: it.h, depth, group: entry.group?.id || null });

@@ -18,7 +18,7 @@ export function demoSnapshot(revision = 1, now = Date.now()) {
   const ev = (kind, ago, ref, source = 'demo-git') => ({ kind, at: at(-ago), ref, source });
 
   return {
-    kind: 'claunker-dashboard-snapshot',
+    kind: 'kanbantt-dashboard-snapshot',
     schema_version: '1.0',
     generated_at: at(0),
     data_class: 'synthetic',
@@ -199,11 +199,12 @@ export function demoSnapshot(revision = 1, now = Date.now()) {
       },
     ],
     governance: {
-      drift_report: { at: at(-1 * H), exit: 1, condition: 'DRIFT', source: 'demo-drift' },
+      drift_report: { at: at(-1 * H), exit: 1, exit_name: 'DRIFT', conditions: [], clean: false, source: 'demo-drift' },
       documents: [
         {
           id: 'DOC-POLICY', title: 'Job policy', canonical: { repo: 'orchard-docs', path: 'POLICY.md', revision: 'abc1234' },
-          approval: { status: 'ratified', at: at(-74 * D), evidence: 'demo: ratification record R-7' },
+          // Bound record: document id, exact revision, decision date, evidence.
+          approval: { status: 'ratified', document_id: 'DOC-POLICY', revision: 'abc1234', at: at(-74 * D), evidence: 'demo: ratification record R-7' },
           affects: ['CMP-POLICY', 'CMP-WORKER'],
           copies: [
             { repo: 'orchard-core', path: 'docs/POLICY.md', required: true, pinned_revision: 'abc1234', current_revision: 'abc1234', last_verified: at(-1 * H), condition: null },
@@ -227,7 +228,7 @@ export function demoSnapshot(revision = 1, now = Date.now()) {
         },
         {
           id: 'DOC-STYLE', title: 'Style guide', canonical: { repo: 'orchard-docs', path: 'STYLE.md', revision: '5ty1e00' },
-          approval: { status: 'mystery' }, // unrecognised -> shown as unknown, never ratified
+          approval: { status: 'mystery' }, // unrecognized -> shown as unknown, never ratified
           affects: [], copies: [{ repo: 'orchard-ui', path: 'STYLE.md', required: false, pinned_revision: '5ty1e00', current_revision: '5ty1e00' }],
         },
       ],
