@@ -39,6 +39,7 @@ import { snapBackCards, failureTruth } from './lib/spine-snapback.js';
 import { createdAtLabel, isOverdue } from './lib/date-chip.js';
 import { readProvenance } from './lib/provenance.js';
 import { formatModelLabel, provenanceChipTreatment } from './lib/model-label.js';
+import { tagCatalogNotice, tagsNotReadIds, moreLabel } from './lib/spine-tag-read-status.js';
 
 /* global __APP_VERSION__, __GIT_COMMIT__ */
 // Injected by Vite's define() as string literals (see vite.config.js). In dev the
@@ -1252,6 +1253,26 @@ function TaskCard({ task, tags, onClick, onDragStart, onDragOver, onDrop, onDrag
             >
               <AlertTriangle size={10} strokeWidth={2.25} />
               {denied ? 'Denied' : 'Escalated'}
+            </span>
+          )}
+          {task.tagsNotRead && (
+            // Tag-catalog read status (MCP mode, owner condition 2026-12-18): the
+            // spine listed this card in board_get's tag_read_skipped, so its
+            // free-form tags are missing from the catalog and filters. Quiet
+            // dashed marker — NOT the escalation pill styling. Display only.
+            <span
+              title="The spine could not read this card's tags. Its free-form tags are not shown until a later poll reads them."
+              style={{
+                display: 'inline-flex', alignItems: 'center', gap: 4,
+                marginBottom: 6, marginLeft: escalated ? 6 : 0,
+                padding: '2px 6px', borderRadius: 5,
+                border: `1px dashed ${C.textDim}`,
+                color: C.textMuted, fontFamily: F.mono, fontSize: 9, fontWeight: 600,
+                letterSpacing: '0.06em', textTransform: 'uppercase',
+              }}
+            >
+              <Hash size={10} strokeWidth={2} />
+              tags not read
             </span>
           )}
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
@@ -5639,6 +5660,9 @@ export default function App() {
   const spineTasks = useMemo(() => {
     if (!spineModel) return null;
     const today = iso(new Date());
+    // board_get tag_read_skipped (validated in mcp-connection buildModel): these
+    // cards' tags were not read into the catalog → TaskCard shows a marker.
+    const tagsNotRead = tagsNotReadIds(spineModel);
     return spineModel.cards
       .filter((c) => !c.deleted_at)
       .map((c) => ({
@@ -5670,6 +5694,7 @@ export default function App() {
         // (and robust if the spread is ever narrowed). Display only; the board
         // never resolves or clears it here.
         badge: c.badge || null,
+        tagsNotRead: tagsNotRead.has(c.id),
       }));
   }, [spineModel]);
   const activeColumns = mcpActive ? spineModel.columns : columns;
@@ -5678,6 +5703,14 @@ export default function App() {
   // A card tag missing from it is dropped from display, as for local mode.
   const activeTags = mcpActive ? (spineModel.tags || NO_TAGS) : tags;
   const baseTasks = mcpActive ? spineTasks : tasks;
+  // Tag-catalog read-status notice (MCP mode, owner condition 2026-12-18): built
+  // from board_get's optional keys on the polled model; null when the catalog is
+  // complete, so it clears on its own after a later complete poll.
+  const tagNotice = useMemo(
+    () => (mcpActive ? tagCatalogNotice(spineModel, (spineTasks || []).map((t) => t.id)) : null),
+    [mcpActive, spineModel, spineTasks],
+  );
+  const [tagNoticeCollapsed, setTagNoticeCollapsed] = useState(false);
 
   // Theme + sync toggle are device-local; load them on mount (and purge the
   // retired session key). Board data does NOT come from here — the store owns it.
@@ -6811,6 +6844,85 @@ export default function App() {
             }}>Switch</button>
           </div>
         )}
+        {/* TAG CATALOG INCOMPLETE notice (owner condition 2026-12-18): non-blocking,
+            names WHICH cards were skipped. Every server string renders as a React
+            text child (escaped) — never as HTML. Clears when a poll is complete. */}
+        {mcpActive && tagNotice && (() => {
+          const listStyle = { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4, maxHeight: 120, overflowY: 'auto' };
+          const idStyle = {
+            fontFamily: F.mono, fontSize: 10.5, color: C.textMuted,
+            padding: '1px 6px', borderRadius: 4, border: `1px solid ${C.border}`, background: C.surface,
+          };
+          const more = (n) => moreLabel(n) && (
+            <span style={{ fontFamily: F.mono, fontSize: 10.5, color: C.textDim, padding: '1px 4px' }}>{moreLabel(n)}</span>
+          );
+          return (
+            <div role="status" style={{
+              padding: '8px 20px', background: `${C.amber}10`, borderBottom: `1px solid ${C.amber}33`,
+              fontFamily: F.body, fontSize: 12, color: C.text,
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 8, color: C.amber }}>
+                  <Hash size={12} strokeWidth={2} color={C.amber} />
+                  Tag catalog incomplete
+                </span>
+                <button onClick={() => setTagNoticeCollapsed((v) => !v)} style={{
+                  background: 'transparent', border: `1px solid ${C.amber}66`, borderRadius: 4,
+                  color: C.amber, padding: '2px 8px', cursor: 'pointer',
+                  fontFamily: F.mono, fontSize: 10, letterSpacing: '0.05em', textTransform: 'uppercase',
+                }}>{tagNoticeCollapsed ? 'Show details' : 'Hide details'}</button>
+              </div>
+              {!tagNoticeCollapsed && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
+                  {tagNotice.unread && <div>{tagNotice.unread.message}</div>}
+                  {tagNotice.skipped && (
+                    <div>
+                      <div>{tagNotice.skipped.message}</div>
+                      {tagNotice.skipped.onBoard.items.length > 0 && (
+                        <div style={{ marginTop: 4 }}>
+                          <div style={{ color: C.textMuted }}>{tagNotice.skipped.onBoardLabel}</div>
+                          <div style={listStyle}>
+                            {tagNotice.skipped.onBoard.items.map((id) => {
+                              const task = (baseTasks || []).find((t) => t.id === id);
+                              return (
+                                <button key={id} title="Open this card"
+                                  onClick={() => { if (task) openEdit(task); }}
+                                  style={{ ...idStyle, cursor: 'pointer' }}>{id}</button>
+                              );
+                            })}
+                            {more(tagNotice.skipped.onBoard.more)}
+                          </div>
+                        </div>
+                      )}
+                      {tagNotice.skipped.notOnBoard.items.length > 0 && (
+                        <div style={{ marginTop: 4 }}>
+                          <div style={{ color: C.textMuted }}>{tagNotice.skipped.notOnBoardLabel}</div>
+                          <div style={listStyle}>
+                            {tagNotice.skipped.notOnBoard.items.map((id) => (
+                              <span key={id} style={idStyle}>{id}</span>
+                            ))}
+                            {more(tagNotice.skipped.notOnBoard.more)}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {tagNotice.unidentified && (
+                    <div>
+                      <div>{tagNotice.unidentified.message}</div>
+                      <div style={listStyle}>
+                        {tagNotice.unidentified.items.map((e) => (
+                          <span key={e.key} style={idStyle}>{e.label}</span>
+                        ))}
+                        {more(tagNotice.unidentified.more)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
         {view === 'board' && (
           <BoardView tasks={filteredTasks} tags={activeTags} columns={activeColumns}
             onTaskClick={openEdit} onMove={moveTask} onQuickAdd={quickAdd}
