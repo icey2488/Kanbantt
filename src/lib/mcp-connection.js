@@ -31,6 +31,7 @@
 
 import { createMCPProvider } from './spine-mcp-provider.js';
 import { toBoardTags } from './spine-tag-catalog.js';
+import { readTagCatalogKeys } from './spine-tag-read-status.js';
 
 export const LOCAL_INDICATOR = 'Local';
 export const MCP_UNAVAILABLE_INDICATOR = 'Local (MCP unavailable)';
@@ -399,7 +400,7 @@ export function createMcpConnection({
   }
 
   /* ---- polling (only while MCP is active and not reconnecting; realtime:false ⇒ poll) ---- */
-  function buildModel(board, cards, includedArchived) {
+  function buildModel(board, cards, includedArchived, boardOut) {
     return {
       columns: toBoardColumns(board && board.columns),
       // The board's tag catalog (board_get → board.tags), mapped to the local
@@ -413,6 +414,12 @@ export function createMcpConnection({
       // an include_archived:true fetch carries PURGE AUTHORITY over archived cards —
       // the consumer's reconcile (reconcileSpineModel) keys off this flag.
       includedArchived: !!includedArchived,
+      // board_get's optional tag-catalog keys (tag_catalog_incomplete,
+      // tag_read_skipped, tag_read_skipped_unidentified), validated again here
+      // because makeProvider is injectable. Present only when valid, so a
+      // complete catalog builds the same model as before and a later complete
+      // poll clears the board's notice on its own.
+      ...readTagCatalogKeys(boardOut),
     };
   }
   async function pollOnce() {
@@ -427,7 +434,8 @@ export function createMcpConnection({
     try {
       // Re-read per tick so a "Show archived" toggle flips the NEXT poll's fetch.
       const incArch = typeof includeArchived === 'function' ? !!includeArchived() : !!includeArchived;
-      const { board } = await active.getBoard();
+      const boardOut = await active.getBoard();
+      const { board } = boardOut;
       const { cards } = await active.list({ includeDeleted: false, includeArchived: incArch });
       // Re-check AFTER the awaits (FIX A): a teardown (disconnect) or a mid-poll degrade can
       // land while these were in flight. Without this gate the continuation would call
@@ -435,7 +443,7 @@ export function createMcpConnection({
       // successor-clobber the disposed guard closes.
       if (disposed || state.provider !== 'mcp' || state.reconnecting) return;
       unreachableStrikes = 0; // a clean poll cycle heals the background-strike counter (FIX C)
-      applyModel(buildModel(board, cards, incArch));
+      applyModel(buildModel(board, cards, incArch, boardOut));
     } finally {
       pollInFlight = false;
     }

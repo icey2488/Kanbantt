@@ -43,6 +43,7 @@
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { withTagCatalogKeys } from './spine-tag-read-status.js';
 
 /* global __APP_VERSION__ */
 
@@ -467,6 +468,11 @@ export function createMCPProvider({
      * board_get → { board, kanbantt_schema_version }. Validates the data schema
      * version (refuse a major-newer schema, mirroring card-store.validateBlob —
      * never partially adopt a board shape we don't understand).
+     *
+     * The optional tag-catalog keys (tag_catalog_incomplete, tag_read_skipped,
+     * tag_read_skipped_unidentified — see spine-tag-read-status.js) are passed
+     * through VALIDATED: a wrong type is dropped, never thrown. A result without
+     * them is returned unchanged.
      */
     async getBoard() {
       requireConnected();
@@ -475,7 +481,7 @@ export function createMCPProvider({
       if (sv != null && sv > SUPPORTED_SCHEMA_VERSION) {
         throw new MCPProviderError('schema_unsupported', `server board schema_version ${sv} newer than supported ${SUPPORTED_SCHEMA_VERSION}`, { found: sv, expected: SUPPORTED_SCHEMA_VERSION });
       }
-      return out; // { board, kanbantt_schema_version }
+      return withTagCatalogKeys(out); // { board, kanbantt_schema_version, ...valid tag-catalog keys }
     },
 
     /* ---- cards (column passes through from the server; NEVER recomputed) ---- */
