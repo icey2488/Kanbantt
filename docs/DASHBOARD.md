@@ -11,13 +11,20 @@ fifth tab, loaded only when opened.
   labeled demo. The only live feed it can read in the browser is the board you
   already connected, and only after you tick "Add asks from the live board".
 - **Read-only.** Nothing in the tab writes to any source. "Respond at" links
-  open the source where you answer.
-- **Capability-gated.** The live-board option appears only when a board is
-  connected over MCP, and reads nothing while it is reconnecting.
-- **Private data stays out of URLs, logs and public assets.** Deep links hold
-  only the tab, enum filters and IDs. Search text is kept in memory. The
-  last-visit marker stores only a time, per data source (demo or import). An imported
-  snapshot is kept in memory unless you tick "Remember on this device".
+  open the source where you answer (https links only, sent with no referrer).
+- **Capability-gated.** The live-board option appears only while a board is
+  connected over MCP, reads nothing while it is reconnecting, and is turned
+  off when the board disconnects. The tick is not stored on the device.
+  Archived and deleted cards are never read as asks.
+- **Private data stays out of URLs, logs and public assets.** The address bar
+  holds only the tab, enum filters and the map view; nothing is written to it
+  until a snapshot is loaded, and leaving the Dashboard tab removes it, so a
+  reload returns to the view you chose. Component and group IDs go into a
+  link only when you choose **Copy link**. Search text is kept in memory and
+  never put in a link. Error messages are one line with home-directory names
+  replaced by `<USER>`. The last-visit marker stores only a time, per data
+  source (demo or import). An imported snapshot is kept in memory unless you
+  tick "Remember on this device".
 - **Freshness is always visible.** The Sources panel lists every feed with its
   mode (live or synthetic), status, age, what it covers and any error. Stale
   and failed feeds mark the metrics that rely on them, and missing data shows
@@ -37,7 +44,9 @@ fifth tab, loaded only when opened.
   (designed, built, merged, deployed, verified, from evidence only), next
   milestone, dependencies, blockers, time in stage, last activity, design and
   implementation review rounds, open findings by severity and test status.
-  Each opens a detail panel with the dated evidence trail.
+  Each opens a detail panel with the dated evidence trail. A round count
+  marked `+?` may be low: some review evidence for that phase could not be
+  classified or placed, and the panel says why.
 - **Architecture.** An interactive map: pan, zoom from system to subsystem to
   component, fit and reset, search, collapsible groups, upstream and
   downstream tracing. Edges are directed and labeled; runtime, data flow and
@@ -48,15 +57,21 @@ fifth tab, loaded only when opened.
 - **Governance.** Canonical documents with repo, path, revision and approval
   status, the components they affect, every required copy with pinned and
   current versions, last verification and diffs. Copies are flagged missing,
-  drifted, superseded, pending amendment or unverified. Ratification is never
-  inferred and copies are never synced from here.
+  drifted, superseded, pending amendment or unverified. A document shows as
+  ratified only when its approval record names the document, the exact
+  revision, a decision date and evidence; otherwise it shows as unknown.
+  Pointers show their checker outcome and an unverified flag when not checked
+  in the last 7 days. Copies are never synced from here.
 - **Repositories.** Default branch, latest change, open PRs with checks and
-  reviews, and outstanding branches with base, ahead/behind, age, last
-  activity, linked work, PR and worktree status. Branches are classed as
-  local only, remote only, unmerged or merged leftover.
+  reviews (or "unknown" when the snapshot has no PR data), and outstanding
+  branches with base, ahead/behind, age, last activity, linked work, PR and
+  worktree status. Branches are classed as local only, remote only, unmerged
+  or merged leftover.
 
-Filters (search, stage, group, attention) are shared across tabs and kept in
-the URL fragment with the selected component and map view.
+Filters (search, stage, group, attention) are shared across tabs. The stage
+and attention filters and the map view are kept in the URL fragment; search
+text, the group filter and the selected component are not (use **Copy link**
+to share those).
 
 ## Getting data in
 
@@ -88,6 +103,7 @@ running the app.
 | `src/lib/dash-graph.js` | map layout, tracing, zoom |
 | `src/lib/dash-links.js` | deep links |
 | `src/lib/dash-adapters.js` | feed adapters |
+| `src/lib/dash-redact.js` | one-line, home-path-redacted error text |
 | `src/lib/dash-demo.js` | synthetic demo |
 | `src/lib/dash.test.js` | tests, including board-view regressions |
 | `src/dashboard/` | the views |
