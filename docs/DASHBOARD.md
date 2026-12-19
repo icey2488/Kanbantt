@@ -36,8 +36,10 @@ fifth tab, loaded only when opened.
   the question, options, recommendation (or "No recommendation documented"),
   requester, wait time, deadline, what it affects and unblocks, and links to
   respond at the source. Ranked by urgency, impact and age; the score breakdown
-  is shown. Duplicates across feeds are merged and resolved requests drop off
-  on refresh. Blockers owned by others and requests with no owner are listed
+  is shown. The same ask seen in two feeds is merged when both name the same
+  card (and thread) or the same source record; asks are never merged because
+  their questions read the same. Resolved requests drop off on refresh.
+  Blockers owned by others and requests with no owner are listed
   separately, followed by changes since your last visit, work active in the
   last 7 days, and stale work.
 - **Components.** One row per stable component ID: purpose, owner, lifecycle
@@ -50,34 +52,50 @@ fifth tab, loaded only when opened.
 - **Architecture.** An interactive map: pan, zoom from system to subsystem to
   component, fit and reset, search, collapsible groups, upstream and
   downstream tracing. Edges are directed and labeled; runtime, data flow and
-  work dependencies are drawn differently; planned parts are dashed. "Show on
+  work dependencies are drawn differently; planned parts are dashed. An edge
+  of a kind this version does not know is drawn in "All" but never followed
+  by tracing. Groups nested more than 24 deep are drawn at the top level (the
+  Sources panel says so). "Show on
   map" from a decision highlights the nodes it affects. Mouse, touch and
   keyboard all work (arrows pan, + and − zoom, 0 fits), and a list view is
   offered for screen readers and small screens.
 - **Governance.** Canonical documents with repo, path, revision and approval
   status, the components they affect, every required copy with pinned and
   current versions, last verification and diffs. Copies are flagged missing,
-  drifted, superseded, pending amendment or unverified. A document shows as
-  ratified only when its approval record names the document, the exact
-  revision, a decision date and evidence; otherwise it shows as unknown.
-  Pointers show their checker outcome and an unverified flag when not checked
-  in the last 7 days. Copies are never synced from here.
+  drifted, superseded, pending amendment or unverified. A copy counts as
+  verified only when the drift checker reported on it in a run, dated with
+  the checker's own run time; being listed as enrolled in the builder config
+  is not enough, and the drift card shows how many enrolled copies the run
+  actually checked. A document shows as ratified only when its approval
+  record names the document, the exact revision, a decision date and time
+  with a zone, and a non-blank evidence reference; otherwise it shows as
+  unknown. Pointers show their checker outcome and an unverified flag when
+  not checked in the last 7 days. Copies are never synced from here.
 - **Repositories.** Default branch, latest change, open PRs with checks and
-  reviews (or "unknown" when the snapshot has no PR data), and outstanding
+  reviews (or "unknown" when the snapshot has no PR data; a missing review
+  count shows as `?`), and outstanding
   branches with base, ahead/behind, age, last activity, linked work, PR and
   worktree status. Branches are classed as local only, remote only, unmerged
   or merged leftover.
 
 Filters (search, stage, group, attention) are shared across tabs. The stage
-and attention filters and the map view are kept in the URL fragment; search
-text, the group filter and the selected component are not (use **Copy link**
-to share those).
+and attention filters and the map view are kept in the URL fragment. The
+group filter and the selected component are not; **Copy link** adds those two
+to the link it copies. Search text is never put in any link, including the
+one **Copy link** makes; it stays in memory on this device.
+
+Only a fragment that starts with `#dash=` is read as a dashboard link, and
+only such a fragment is removed when you leave the tab; any other fragment is
+left alone.
 
 ## Getting data in
 
 1. Build a snapshot on your own machine:
    `node scripts/dashboard/build-snapshot.mjs --config <private>/builder.json --out <private>/snapshot.json`
-   (see `docs/DASHBOARD-ADAPTERS.md`).
+   (see `docs/DASHBOARD-ADAPTERS.md`). The config must say whether the data
+   is `live`, `synthetic` or `mixed`; the builder refuses a config that does
+   not. Errors print as a fixed code (`error config-unreadable: ...`), never
+   with your paths or text.
 2. In the Dashboard tab, choose **Import snapshot** and pick the file.
 3. To update, build again and choose **Import newer**. Requests resolved since
    the last import drop off, and the change list shows what moved.
@@ -103,6 +121,7 @@ running the app.
 | `src/lib/dash-graph.js` | map layout, tracing, zoom |
 | `src/lib/dash-links.js` | deep links |
 | `src/lib/dash-adapters.js` | feed adapters |
+| `src/lib/dash-overlay.js` | live board overlay merge |
 | `src/lib/dash-redact.js` | one-line, home-path-redacted error text |
 | `src/lib/dash-demo.js` | synthetic demo |
 | `src/lib/dash.test.js` | tests, including board-view regressions |

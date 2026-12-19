@@ -26,15 +26,29 @@ on the owner's machine.
   source with `status: "error"` and a one-line reason. Every metric that
   depends on it shows "unknown" or carries a stale/error mark.
 - **No invented values.** Missing fields stay missing. A feed's `fetched_at`
-  is the time its data was produced (the config's `fetched_at`, else the
-  export file's modification time, else the time the checker reports), never
-  the builder's clock. Git feeds, read live, use the build time.
+  is the time its data was produced, never the builder's clock:
+  - file feeds (review log, findings, status lines): the config's
+    `fetched_at`, else the export file's modification time;
+  - the drift check: the checker's own run time from the report (`at:`), else
+    the config's `fetched_at`, else the export file's modification time;
+  - git feeds, read live, use the build time.
 - **Private text stays local.** Free text (status-line questions and
   requesters, finding summaries) is copied only when the config asks for it
-  (`include_text: true`). The builder prints counts and error codes only,
-  never ids, titles, questions or paths. Every error it records or prints is
-  one line with home-directory names replaced by `<USER>` wherever they
-  appear. `--out` inside this repository is refused.
+  (`include_text: true`).
+- **Bounded console output.** The builder's console gets counts, and on
+  failure one fixed line `error <code>: <fixed text>` (codes:
+  `bad-argument`, `out-inside-repo`, `out-unresolvable`, `config-unreadable`,
+  `config-not-json`, `config-data-class`, `snapshot-refused` with the
+  validator's error-code counts, `out-write-failed`, `internal`). It never
+  prints input text, a path, an id, a title or a question.
+- **Errors inside the snapshot.** A feed's `sources[].error` is one line with
+  home-directory names replaced by `<USER>` wherever they appear; the rest of
+  a path can remain, which is why the snapshot file itself is private.
+- **Output location.** `--out` inside this repository is refused. The check
+  compares whole path segments (a folder named `..private` inside the repo is
+  inside), on the real path (symlinks and junctions followed for the part of
+  the path that exists; case ignored on Windows). If the real path cannot be
+  determined, the builder refuses.
 
 ## Adapters
 
@@ -57,27 +71,44 @@ exit: 1 (DRIFT)
   ` key=` ends it.
 - `CHECKED copy=repo:path` names a copy the run covered with no condition.
 - `at:` (also `ran_at:` or `generated_at:`) is when the checker ran.
-- `exit: N (NAME)` is the checker's exit code and name.
+- `exit: N (NAME)` is the checker's exit code and name; the name is optional.
+  `N` must be an integer 0..255. Several exit lines are allowed only if they
+  agree.
 
-Output: `{ exit, exit_name, at, conditions: [{ condition, copy, ...details }], covered: ['repo:path'], clean }`.
-The same field names are used in the snapshot's `governance.drift_report` and
-read by the Governance view.
+Output: `{ exit, exit_name, at, conditions: [{ condition, copy, ...details }], covered: ['repo:path'], clean, exit_problem }`.
+`covered` is observed coverage only: the copies the checker named in this
+run. `exit_problem` is `invalid` or `conflict` when the exit line cannot be
+trusted (and `exit` is then `null`). The same field names are used in the
+snapshot's `governance.drift_report` and read by the Governance view.
 
-`applyDriftReport(documents, report, { at, covers })`:
+`applyDriftReport(documents, report)`:
 
-- A run that did not finish — no exit line, or exit 9 or higher — is a feed
-  failure. It throws; the builder records the feed as an error and no copy
-  changes.
-- Only covered copies change. A copy is covered when the report names it on
-  any line, or when it is listed in `covers` (the builder config's
-  `inputs.drift_report.covers`, the copies enrolled in the checker). Every
-  other copy keeps its prior condition and `last_verified`.
+- A run that did not finish or cannot be read is a feed failure: no exit
+  line, exit 9 or higher, an exit that is not an integer 0..255, or exit
+  lines that contradict each other. It throws; the builder records the feed
+  as an error and no copy changes.
+- Only copies the checker named in this run change (a condition line or a
+  `CHECKED` line). Every other copy keeps its prior condition, diff and
+  `last_verified`.
+- **Enrollment is not evidence.** The builder config's
+  `inputs.drift_report.enrolled` lists the copies the checker is meant to
+  check. It is recorded as `drift_report.enrolled` and shown as "checked N of
+  M enrolled copies"; it never marks a copy verified and never clears a
+  condition. (Round 1 let a configured list stand in for coverage; round-2
+  review found that could turn an unchecked copy green.)
 - A covered copy gets every condition the run reported for it
   (`conditions[]`, with `condition` the first). A covered copy with none has
-  its old condition cleared, and a copy the run saw is no longer marked
-  absent. `MISSING_COPY` marks it absent.
-- `last_verified` is set to the checker's run time (`report.at`, else
-  `inputs.drift_report.fetched_at`). With neither, it is left unchanged.
+  its old condition and any stored `diff` cleared, and a copy the run saw is
+  no longer marked absent. `MISSING_COPY` marks it absent.
+- `last_verified` is set only to the checker's own run time (`report.at`).
+  With no run time in the report it is left unchanged; neither the builder's
+  clock nor a config date is used.
+- The drift source's `covers` (its feed topics) is always `["governance"]`
+  unless the config sets `topics`. Copy names never become topics.
+- Not yet covered: binding a copy's verification to the canonical and copy
+  revisions the checker compared. The report carries revisions only as free
+  condition details (for example `pinned=`); the checker's real export was
+  not available when this was written.
 
 The canonical documents, their required copies, pins and **approval records**
 come from the builder config, never from the report. The report says whether
@@ -90,27 +121,41 @@ are ignored): `Date`, `Task ID`, `Packet`, `Artifact` (optional), `Commit`,
 `Subject`, `Round`, `Seat`, `Model`, `Verdict`, `Critical`, `High`, `Medium`,
 `Low`, `Design round`.
 
+- Dates are read first. A review-seat row whose date cannot be read is kept
+  as `unclassified` with `reason: "unreadable date"` (its phase is then
+  partial) and never takes part in retry detection; a row from any other
+  seat with an unreadable date is dropped.
 - Seats: `reviewSeats` (no default; the config must list them),
   `ownerSeats` (default `Owner`), `jobSeats` (default `Job`), `otherSeats`.
   A seat in none of the lists is `unclassified`, which marks the count
   partial instead of silently counting zero.
 - Verdicts from a review seat (`classifyVerdict`):
   - empty, `Sent`, `Queued`, `Running`, `In progress` → `pending`;
-  - `Error`, `Failure`, `Timeout`, `Timed out`, `Aborted`, `Cancelled`,
+  - `Error`, `Failed…` (runner or transport failures such as "Failed
+    (timeout)"), `Failure`, `Timeout`, `Timed out`, `Aborted`, `Cancelled`,
     `No response` → `error`;
   - `Comment`, `Note`, `FYI`, `Question` → `comment`;
   - `Approve…`, `Proceed…`, `Do not proceed`, `Findings`, `Changes
-    requested`, `Reject…`, `Block…`, `Pass`, `Fail`, `No verdict line` (a
-    review that came back without its closing line) → `review`;
+    requested`, `Reject…`, `Block…`, `Pass`, `Fail` → `review`;
+  - `No verdict line` → `review` only with evidence that findings came back:
+    a count in the text ("No verdict line (0 critical)") or a number in the
+    row's `Critical`/`High`/`Medium`/`Low` columns; otherwise `unclassified`;
   - anything else → `unclassified`.
-- The same seat again with a completed verdict on the same artifact and
-  revision is a `retry`. A row with no revision is never a retry.
-- Phase is design when `Design round` is set, or the subject or packet says
-  design; otherwise implementation when a commit hash is recorded; otherwise
-  unknown. A `Commit` cell must start with a 7–40 digit hex hash (notes may
-  follow it); other text is not a commit.
+- The same seat again with a completed verdict on the same artifact, phase
+  and revision is a `retry`. A row with no revision is never a retry.
+- Phase is design when `Design round` is set; otherwise from the packet name's
+  words, else the subject's words: a whole word `impl`, `implementation` or
+  `code` means implementation and wins over `design` in the same name
+  (`design-system-impl` is implementation; `redesign` is not a design word);
+  a whole word `design` (or a `DSN-` id) means design. Otherwise
+  implementation when a commit hash is recorded; otherwise unknown. A
+  `Commit` cell must start with a 7–64 digit hex hash (notes may follow it);
+  other text is not a commit.
 - Revision is the design round label, else the commit, else the packet's hash
-  suffix, normalized (`normalizeRevision`).
+  suffix, normalized by the one revision rule in
+  `docs/DASHBOARD-SNAPSHOT-SPEC.md` "ReviewRow" (`normalizeRevision`, shared
+  with the reader): full commit identity is kept, and a short hash that
+  abbreviates exactly one longer hash in the log takes its identity.
 - Artifact is the `Artifact` column, else the packet name with its per-send
   suffixes removed: a trailing hash and round tokens such as `-r2`, `-v3`
   (`artifactOf`).
@@ -136,13 +181,20 @@ starts with the name (`Timestamp (UTC)` matches `Timestamp`). Defaults:
 | where (for `component_match[].line`) | `Where`, `Branch` | `columns.where` |
 | wait | any header starting `Waiting on` | — |
 
+- Cell values are trimmed (`line-a ` and `line-a` are one line). A blank
+  name in `columns` is ignored, and an override with no usable name keeps the
+  default.
 - Rows whose time cannot be read are skipped: they cannot be ordered.
 - The newest row per line wins. A non-empty wait is an open request assigned
   to the owner; a wait that was later cleared becomes a resolved request,
   dated by the row that cleared it, so it drops off "Waiting on me" on the
   next import.
 - A wait cell that says there is nothing to do (`Nothing…`, `None…`, `n/a`,
-  `No action`, or only dashes) is not an ask.
+  `No action`, or only dashes) is not an ask. A placeholder word followed by
+  "of" is a real ask ("None of the options work; pick C").
+- Each request carries the source identity `status-lines` + line, which is
+  how it merges with the same ask from another feed. Question text is never
+  used to merge.
 - `created_at` is the start of the current waiting streak: a wait cleared and
   raised again later is dated from the new raise.
 - The wait text and requester are copied only with `includeText`
@@ -157,12 +209,28 @@ user's connected board. Deleted and archived cards are skipped.
   (the same test the board uses for its resolve control).
 - A badge that is `approved`, `denied` or `resolved` becomes a resolved
   request, so an imported open copy of the same card clears.
-- A card tagged with the owner tag (default `needs-me`) is an open action.
+- A card tagged with the owner tag (default `needs-me`) is an open action
+  with `thread: "owner-tag"`. It is emitted whatever the escalation badge
+  says: a resolved escalation and an owner tag on one card are two asks, and
+  the escalation's resolution never closes the tag ask (different card
+  identity, see the snapshot spec "Request").
 - Nothing else on the board is treated as an ask; any other badge status is
   ignored.
 
 A card maps to a component through `components[].aliases.cards` or the
 snapshot's `cards[].component`.
+
+Merging into the loaded snapshot (`applyLiveOverlay` in
+`src/lib/dash-overlay.js`):
+
+- Any `live-board` source already in the snapshot is replaced, so there is
+  always exactly one (also while reconnecting and on failure).
+- A live request whose id is already used in the snapshot (for example an
+  imported `esc:<id>`) gets a fresh `live:` id. Ids are labels only: live and
+  imported rows of the same ask merge by card identity or source identity,
+  so an approved live badge closes the imported ask.
+- If the merged snapshot does not validate, the snapshot stays as imported
+  and the live source shows `error` with a one-line, redacted reason.
 
 ### Git refs → branches (builder only)
 
@@ -198,7 +266,7 @@ them out and they show as unknown.
   "governance": { "documents": [], "pointers": [] },
   "requests": [],
   "inputs": {
-    "drift_report": { "path": "exports/drift.txt", "fetched_at": "2026-12-17T08:00:00Z", "covers": ["repo-b:docs/SPEC.md"] },
+    "drift_report": { "path": "exports/drift.txt", "fetched_at": "2026-12-17T08:00:00Z", "enrolled": ["repo-b:docs/SPEC.md"] },
     "review_log":   { "path": "exports/review-log.csv", "seats": { "reviewSeats": ["seat-A", "seat-B"], "jobSeats": ["Job"] } },
     "findings":     { "path": "exports/findings.csv", "include_text": false },
     "status_lines": { "path": "exports/lines.csv", "include_text": false, "columns": { "requester": "Requester", "where": "Where" } },
@@ -210,6 +278,15 @@ them out and they show as unknown.
 Paths are relative to the config file. Keep the config, the exports and the
 snapshot in a private location, never in this repository.
 
+- `data_class` is required, with no default: `live`, `synthetic` or `mixed`.
+  A config without a valid value is refused (`config-data-class`), so
+  synthetic data is never published as `live`.
+- On any input, `topics` overrides the feed topics written to its source's
+  `covers`; without it each input has fixed topics (drift check:
+  `governance`; review log: `reviews`; findings: `findings`; status lines:
+  `requests`; repos: `repos`). An older config's `drift_report.covers` list
+  of copies is ignored: it is neither topics nor coverage.
+
 ## Writing a new adapter
 
 1. Add a pure function to `src/lib/dash-adapters.js` that takes text or
@@ -218,4 +295,5 @@ snapshot in a private location, never in this repository.
    including a malformed row and a missing column.
 3. Wire it into the builder behind a new `inputs.<name>` key, wrapped in the
    builder's `attempt()` so a failure becomes an error source.
-4. Name the topics it covers in its source's `covers`.
+4. Give it fixed default topics (its source's `covers`); a config may
+   override them only with `topics`.
