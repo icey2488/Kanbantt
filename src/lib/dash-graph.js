@@ -8,6 +8,16 @@
 //   component that waits on it. So "downstream" always means "affected next".
 
 import { downstreamOf } from './dash-derive.js';
+import { groupDepths, MAX_GROUP_DEPTH, EDGE_KINDS } from './dash-schema.js';
+
+// Edge kinds for a map filter. `draw` is what the map shows; `trace` is what
+// upstream/downstream tracing follows. An edge of unknown kind is drawn in
+// "All" but never traced (review round 2: the view passed 'unknown' to the
+// traversal, so an unrecognized edge joined the default trace).
+export function edgeKindsFor(filter) {
+  if (filter === 'all' || !EDGE_KINDS.includes(filter)) return { draw: [...EDGE_KINDS, 'unknown'], trace: [...EDGE_KINDS] };
+  return { draw: [filter], trace: [filter] };
+}
 
 export const NODE_W = 172;
 export const NODE_H = 58;
@@ -32,18 +42,16 @@ export function allEdges(snap) {
 // Group tree. A group whose parent chain loops (the validator refuses such a
 // snapshot; this stays safe on any input) is placed at the top level instead
 // of under its parent, so it is neither dropped from the map nor recursed
-// into forever.
+// into forever. So is a group nested deeper than MAX_GROUP_DEPTH (review
+// round 2: a long acyclic chain overflowed the recursive layout); the
+// validator warns about those. Layout recursion is therefore bounded by
+// MAX_GROUP_DEPTH whatever the input.
 function childrenOf(snap) {
   const groups = new Map(snap.groups.map((g) => [g.id, { group: g, groups: [], comps: [] }]));
   const roots = { group: null, groups: [], comps: [] };
-  const parentOf = new Map(snap.groups.map((g) => [g.id, g.parent || null]));
-  const loops = (id) => {
-    const seen = new Set([id]);
-    let p = parentOf.get(id);
-    while (p && groups.has(p)) { if (seen.has(p)) return true; seen.add(p); p = parentOf.get(p); }
-    return false;
-  };
-  for (const g of snap.groups) (loops(g.id) ? roots : (groups.get(g.parent) || roots)).groups.push(g.id);
+  const depth = groupDepths(snap.groups);
+  const nested = (g) => g.parent && groups.has(g.parent) && depth.get(g.id) <= MAX_GROUP_DEPTH;
+  for (const g of snap.groups) (nested(g) ? groups.get(g.parent) : roots).groups.push(g.id);
   for (const c of snap.components) (groups.get(c.group) || roots).comps.push(c.id);
   return { groups, roots };
 }
@@ -73,7 +81,8 @@ export function layout(snap, { collapsed = new Set() } = {}) {
     for (let i = 0; i < items.length; i += cols) rows.push(items.slice(i, i + cols));
     const rowH = rows.map((r) => Math.max(...r.map((i) => i.h)));
     const rowW = rows.map((r) => r.reduce((s, i) => s + i.w, 0) + GAP * (r.length - 1));
-    const innerW = Math.max(NODE_W, ...rowW, 0);
+    // reduce, not spread: a large snapshot would exceed the argument limit.
+    const innerW = rowW.reduce((m, x) => Math.max(m, x), NODE_W);
     const innerH = rowH.reduce((s, h) => s + h, 0) + GAP * Math.max(0, rows.length - 1);
     const isBox = entry.group !== null;
     const w = innerW + (isBox ? PAD * 2 : 0);
@@ -121,8 +130,8 @@ export function layout(snap, { collapsed = new Set() } = {}) {
   const top = measure(roots, 0);
   top.place(0, 0, null);
   const all = [...nodes.values()];
-  const width = Math.max(0, ...all.map((n) => n.x + n.w));
-  const height = Math.max(0, ...all.map((n) => n.y + n.h));
+  const width = all.reduce((m, n) => Math.max(m, n.x + n.w), 0);
+  const height = all.reduce((m, n) => Math.max(m, n.y + n.h), 0);
 
   // Aggregate edges onto visible endpoints; drop self-loops created by folding.
   const agg = new Map();
@@ -167,9 +176,10 @@ export function edgePath(a, b) {
   return { d: `M${p1.x},${p1.y} C${p1.x},${my} ${p2.x},${my} ${p2.x},${p2.y}`, mid: { x: (p1.x + p2.x) / 2, y: my } };
 }
 
-// BFS over component-level edges. kinds: which edge kinds to follow.
-export function trace(snap, id, direction, kinds = ['runtime', 'data', 'work']) {
-  const edges = allEdges(snap).filter((e) => kinds.includes(e.kind));
+// BFS over component-level edges. kinds: which edge kinds to follow. An
+// unknown-kind edge is never followed, even if a caller lists 'unknown'.
+export function trace(snap, id, direction, kinds = EDGE_KINDS) {
+  const edges = allEdges(snap).filter((e) => e.kind !== 'unknown' && kinds.includes(e.kind));
   const next = new Map();
   for (const e of edges) {
     const [a, b] = direction === 'upstream' ? [e.to, e.from] : [e.from, e.to];

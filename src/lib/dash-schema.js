@@ -45,10 +45,78 @@ export const REVIEW_ROW_KINDS = ['review', 'retry', 'comment', 'pending', 'error
 export const REQUEST_KINDS = ['decision', 'action', 'blocker', 'info'];
 export const APPROVAL_STATUSES = ['ratified', 'proposed', 'draft', 'pending_amendment', 'superseded', 'unknown'];
 
+// Pointer outcomes the governance view knows by name; any other text is kept
+// (upper-cased) and shown as a flag, never as CURRENT.
+export const POINTER_OUTCOME_UNKNOWN = 'VERIFICATION_UNAVAILABLE';
+// Deepest group nesting the map lays out as nested boxes. A group deeper than
+// this is drawn at the top level with a warning (review round 2: a long,
+// valid, acyclic parent chain overflowed the layout's recursion).
+export const MAX_GROUP_DEPTH = 24;
+// Drift-check exit codes are process exit statuses (spec "Drift check").
+export const MAX_EXIT_CODE = 255;
+
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isStr = (v) => typeof v === 'string';
 const isIso = (v) => isStr(v) && !Number.isNaN(Date.parse(v));
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+const blank = (v) => !isStr(v) || !v.trim();
+// The documented decision-timestamp format (spec "Governance"): an ISO 8601
+// date and time with seconds optional and a Z or numeric offset, e.g.
+// 2026-12-01T09:30:00Z. A bare year or a date without a zone is not enough
+// to bind a ratification (review round 2).
+const ISO_DATETIME = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,9})?)?(Z|[+-]([01]\d|2[0-3]):?[0-5]\d)$/;
+export const isIsoDateTime = (v) => isStr(v) && ISO_DATETIME.test(v.trim()) && !Number.isNaN(Date.parse(v.trim()));
+// Describe an untrusted value for a warning without calling its methods: a
+// JSON object such as {"toString": 1} throws when converted with String()
+// (review round 2: a request status object threw during validation).
+export function show(v) {
+  if (isStr(v)) return v.length > 60 ? `${v.slice(0, 59)}…` : v;
+  if (isNum(v) || typeof v === 'boolean') return String(v);
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return '(a list)';
+  return `(${typeof v})`;
+}
+
+// ------------------------------------------------------- revision identity --
+
+// One revision rule for every reader (review round 2: the adapter and the
+// round counter normalized differently, so an imported snapshot could count
+// "R1" and "Round 1" as two rounds). Commit hashes keep their full lowercase
+// identity; two hashes are one revision when one is a prefix of the other
+// (see canonicalHashes). Round labels "1", "R1", "v1", "Round 1", "rev 1" are
+// one label "r1". Other text is lowercased with whitespace collapsed.
+const HASH = /^[0-9a-f]{7,64}$/i;
+export const isHashRevision = (v) => isStr(v) && HASH.test(v);
+export function normalizeRevision(v) {
+  if (v === null || v === undefined) return null;
+  if (!isStr(v) && !isNum(v)) return null;
+  const s = String(v).trim();
+  if (!s) return null;
+  if (HASH.test(s)) return s.toLowerCase();
+  const m = s.match(/^(?:round|rev(?:ision)?|r|v)?\s*[-#]?\s*(\d+)$/i);
+  if (m) return `r${Number(m[1])}`;
+  return s.toLowerCase().replace(/\s+/g, ' ');
+}
+
+// Map each hash to the one full identity it abbreviates. A short hash that
+// is a prefix of exactly one longer hash in the set takes that identity; one
+// that prefixes two different longer hashes is ambiguous, keeps its own
+// identity and is reported so the count can be marked partial.
+export function canonicalHashes(revs) {
+  const hs = [...new Set(revs.filter((r) => isHashRevision(r)).map((r) => r.toLowerCase()))].sort((a, b) => b.length - a.length);
+  const map = new Map();
+  const ambiguous = new Set();
+  for (const h of hs) {
+    const longer = new Set();
+    for (const x of hs) if (x.length > h.length && x.startsWith(h)) longer.add(map.get(x));
+    if (longer.size === 1) map.set(h, [...longer][0]);
+    else {
+      map.set(h, h);
+      if (longer.size > 1) ambiguous.add(h);
+    }
+  }
+  return { map, ambiguous };
+}
 
 // Migration hook. Keyed by the document's major version; each step returns a
 // document one major newer. Only v1 exists, so the table is empty and the hook
@@ -128,16 +196,19 @@ export function validateSnapshot(doc) {
   const w = warnings;
   const s = { ...migrated };
   s.title = txt(s.title, 'title', w);
+  // Rendered in the synthetic banner (review round 2: an object here passed
+  // validation and reached JSX).
+  s.revision = txt(s.revision, 'revision', w) ?? null;
   s.owner = isObj(s.owner) ? { ...s.owner, id: txt(s.owner.id, 'owner.id', w) || 'me', aliases: strList(s.owner.aliases), label: txt(s.owner.label, 'owner.label', w) } : { id: 'me', aliases: [] };
   s.sources = arr(s.sources, 'sources', w).map((x, i) => normSource(x, i, w));
   s.groups = arr(s.groups, 'groups', w).filter((g) => hasId(g, 'groups', w)).map((g) => normGroup(g, w));
   s.components = arr(s.components, 'components', w).filter((c) => hasId(c, 'components', w)).map((c) => normComponent(c, w));
   s.edges = arr(s.edges, 'edges', w).map((e) => normEdge(e, w)).filter(Boolean);
   s.requests = arr(s.requests, 'requests', w).filter((r) => hasId(r, 'requests', w)).map((r) => normRequest(r, w));
-  s.reviews = arr(s.reviews, 'reviews', w).map((r) => normReview(r, w));
-  s.findings = arr(s.findings, 'findings', w).map((f) => normFinding(f, w));
+  s.reviews = objects(arr(s.reviews, 'reviews', w), 'reviews', w).map((r) => normReview(r, w));
+  s.findings = objects(arr(s.findings, 'findings', w), 'findings', w).map((f) => normFinding(f, w));
   s.cards = arr(s.cards, 'cards', w).filter((c) => hasId(c, 'cards', w)).map((c) => normCard(c, w));
-  s.events = arr(s.events, 'events', w).filter((e) => isObj(e) && isIso(e.at)).map((e) => normEvent(e, w));
+  s.events = kept(arr(s.events, 'events', w), (e) => isObj(e) && isIso(e.at), 'events', 'not an object, or no readable time', w).map((e) => normEvent(e, w));
   s.repos = arr(s.repos, 'repos', w).filter((r) => hasId(r, 'repos', w)).map((r) => normRepo(r, w));
   s.governance = normGovernance(s.governance, w);
 
@@ -176,8 +247,41 @@ export function validateSnapshot(doc) {
   for (const r of s.requests) for (const a of r.affects) if (!compIds.has(a)) w.push(`request ${r.id}: affects unknown ${a}`);
   const unlinked = s.reviews.filter((r) => !r.component).length;
   if (unlinked) w.push(`${unlinked} review row${unlinked === 1 ? ' is' : 's are'} not linked to any component and count toward no round`);
+  // A review naming a component that is not in the snapshot cannot be
+  // counted anywhere; reviewRounds marks that phase partial (review round 2).
+  const dangling = s.reviews.filter((r) => r.component && !compIds.has(r.component)).length;
+  if (dangling) w.push(`${dangling} review row${dangling === 1 ? ' names' : 's name'} a component not in this snapshot; review counts for that phase are partial`);
+  const deep = [...groupDepths(s.groups)].filter(([, d]) => d > MAX_GROUP_DEPTH).length;
+  if (deep) w.push(`${deep} group${deep === 1 ? ' is' : 's are'} nested deeper than ${MAX_GROUP_DEPTH} levels and drawn at the top level of the map`);
 
   return { ok: true, errors: [], error_codes: [], warnings: w, snapshot: s };
+}
+
+// Depth of every group in an acyclic parent forest (a top-level group is 0).
+// Iterative and memoized, so a chain of any length is safe; a group on a
+// cycle gets Infinity (the validator refuses cycles before this matters).
+export function groupDepths(groups) {
+  const parent = new Map(groups.map((g) => [g.id, g.parent || null]));
+  const depth = new Map();
+  for (const g of groups) {
+    if (depth.has(g.id)) continue;
+    const path = [];
+    const onPath = new Set();
+    let cur = g.id;
+    let base = -1;
+    while (cur && parent.has(cur)) {
+      if (depth.has(cur)) { base = depth.get(cur); break; }
+      if (onPath.has(cur)) { base = Infinity; break; }
+      onPath.add(cur);
+      path.push(cur);
+      cur = parent.get(cur);
+    }
+    for (let i = path.length - 1; i >= 0; i -= 1) {
+      base = base === Infinity ? Infinity : base + 1;
+      depth.set(path[i], base);
+    }
+  }
+  return depth;
 }
 
 // Every cycle in the parent graph, each listed once, as [a, b, ..., a].
@@ -210,6 +314,17 @@ function hasId(x, name, warnings) {
   warnings.push(`${name}: an entry without an id was skipped`);
   return false;
 }
+// Keep the entries that pass `ok`; one warning per list says how many were
+// skipped and why (spec "Rules": skipped malformed entries are reported).
+function kept(list, ok, name, why, warnings) {
+  const out = list.filter(ok);
+  const skipped = list.length - out.length;
+  if (skipped) warnings.push(`${name}: skipped ${skipped} malformed entr${skipped === 1 ? 'y' : 'ies'} (${why})`);
+  return out;
+}
+const objects = (list, name, w) => kept(list, isObj, name, 'not an object', w);
+// An optional nested list: absent is empty; present but not a list warns.
+const subList = (v, name, w) => (v === undefined || v === null ? [] : arr(v, name, w));
 function dupIds(list, label, err) {
   const seen = new Set();
   const reported = new Set();
@@ -259,10 +374,13 @@ function isos(o, fields, where, w) {
 }
 
 function normSource(x, i, w) {
-  if (!isObj(x)) return { id: `source-${i}`, label: 'unnamed source', status: 'missing', mode: 'unknown', covers: [] };
+  if (!isObj(x)) {
+    w.push(`sources: entry ${i} is not an object; shown as a missing source`);
+    return { id: `source-${i}`, label: 'unnamed source', status: 'missing', mode: 'unknown', covers: [] };
+  }
   const id = isStr(x.id) && x.id ? x.id : `source-${i}`;
   const status = SOURCE_STATUSES.includes(x.status) ? x.status : 'missing';
-  if (x.status && status !== x.status) w.push(`source ${id}: unknown status ${String(x.status)}`);
+  if (x.status && status !== x.status) w.push(`source ${id}: unknown status ${show(x.status)}`);
   const out = texts(x, ['label', 'error', 'coverage'], `source ${id}`, w);
   return {
     ...out,
@@ -276,16 +394,33 @@ function normSource(x, i, w) {
 }
 
 function normGroup(g, w) {
-  return { ...texts(g, ['label'], `group ${g.id}`, w), parent: isStr(g.parent) && g.parent ? g.parent : null };
+  let parent = null;
+  if (isStr(g.parent) && g.parent) parent = g.parent;
+  else if (g.parent !== undefined && g.parent !== null && g.parent !== '') w.push(`group ${g.id}: parent is not text; ignored`);
+  return { ...texts(g, ['label'], `group ${g.id}`, w), parent };
 }
+
+export const TEST_STATUSES = ['pass', 'fail', 'unknown'];
 
 function normComponent(c, w) {
   const where = `component ${c.id}`;
   const aliases = isObj(c.aliases) ? c.aliases : {};
   const ms = isObj(c.next_milestone) ? { ...c.next_milestone, label: txt(c.next_milestone.label, `${where}.next_milestone.label`, w) ?? null, due: iso(c.next_milestone.due, `${where}.next_milestone.due`, w) ?? null } : null;
-  const tests = isObj(c.tests)
-    ? { ...c.tests, status: txt(c.tests.status, `${where}.tests.status`, w) || 'unknown', failed: num(c.tests.failed, `${where}.tests.failed`, w), passed: num(c.tests.passed, `${where}.tests.passed`, w) }
-    : { status: 'unknown' };
+  let tests = { status: 'unknown' };
+  if (isObj(c.tests)) {
+    const st = isStr(c.tests.status) ? c.tests.status.trim().toLowerCase() : c.tests.status;
+    const status = TEST_STATUSES.includes(st) ? st : 'unknown';
+    if (c.tests.status !== undefined && status !== st) w.push(`${where}.tests.status ${show(c.tests.status)} is not pass, fail or unknown; shown as unknown`);
+    tests = {
+      ...c.tests,
+      status,
+      failed: num(c.tests.failed, `${where}.tests.failed`, w),
+      passed: num(c.tests.passed, `${where}.tests.passed`, w),
+      at: iso(c.tests.at, `${where}.tests.at`, w),
+      source: txt(c.tests.source, `${where}.tests.source`, w),
+      ref: txt(c.tests.ref, `${where}.tests.ref`, w),
+    };
+  }
   return {
     ...texts(c, ['name', 'purpose', 'owner'], where, w),
     group: isStr(c.group) && c.group ? c.group : null,
@@ -295,8 +430,9 @@ function normComponent(c, w) {
       cards: strList(aliases.cards), branches: strList(aliases.branches),
       packets: strList(aliases.packets), repos: strList(aliases.repos), paths: strList(aliases.paths),
     },
-    evidence: Array.isArray(c.evidence) ? c.evidence.filter((e) => isObj(e) && isIso(e.at)).map((e) => texts(e, ['kind', 'ref', 'source'], `${where}.evidence`, w)) : [],
-    docs: Array.isArray(c.docs) ? c.docs.filter(isObj).map((d) => texts(d, ['id', 'title', 'repo', 'path'], `${where}.docs`, w)) : [],
+    evidence: kept(subList(c.evidence, `${where}.evidence`, w), (e) => isObj(e) && isIso(e.at), `${where}.evidence`, 'not an object, or no readable time', w)
+      .map((e) => texts(e, ['kind', 'ref', 'source'], `${where}.evidence`, w)),
+    docs: objects(subList(c.docs, `${where}.docs`, w), `${where}.docs`, w).map((d) => texts(d, ['id', 'title', 'repo', 'path'], `${where}.docs`, w)),
     planned: c.planned === true,
     next_milestone: ms,
     tests,
@@ -306,35 +442,48 @@ function normComponent(c, w) {
 function normEdge(e, w) {
   if (!isObj(e) || !isStr(e.from) || !isStr(e.to)) { w.push('edges: an edge without from/to was skipped'); return null; }
   const kind = EDGE_KINDS.includes(e.kind) ? e.kind : 'unknown';
-  if (e.kind !== undefined && kind !== e.kind) w.push(`edge ${e.from}->${e.to}: unknown kind ${String(e.kind)}, drawn as unknown`);
+  if (e.kind !== undefined && kind !== e.kind) w.push(`edge ${e.from}->${e.to}: unknown kind ${show(e.kind)}, drawn as unknown`);
   return { ...texts(e, ['label'], `edge ${e.from}->${e.to}`, w), kind, planned: e.planned === true };
+}
+
+// Trimmed text or null; a non-text value warns. For identity fields, where a
+// blank string must never match another blank string.
+function ident(v, where, w) {
+  const s = txt(v, where, w);
+  return isStr(s) && s.trim() ? s.trim() : null;
 }
 
 function normRequest(r, w) {
   const where = `request ${r.id}`;
   const kind = REQUEST_KINDS.includes(r.kind) ? r.kind : 'decision';
-  if (r.kind !== undefined && kind !== r.kind) w.push(`${where}: unknown kind ${String(r.kind)}, shown as decision`);
+  if (r.kind !== undefined && kind !== r.kind) w.push(`${where}: unknown kind ${show(r.kind)}, shown as decision`);
   // Unknown status stays visible as open (an ask that might need the owner is
   // never hidden), with a warning (spec "Request").
   const status = r.status === 'resolved' ? 'resolved' : 'open';
-  if (r.status !== undefined && r.status !== 'open' && r.status !== 'resolved') w.push(`${where}: unknown status ${String(r.status)}, shown as open`);
+  if (r.status !== undefined && r.status !== 'open' && r.status !== 'resolved') w.push(`${where}: unknown status ${show(r.status)}, shown as open`);
   const assignee = isStr(r.assignee) && r.assignee.trim() ? r.assignee.trim() : null;
+  const sources = objects(subList(r.sources, `${where}.sources`, w), `${where}.sources`, w)
+    .map((s) => ({ ...texts(s, ['url'], `${where}.sources`, w), source: ident(s.source, `${where}.sources.source`, w), ref: ident(s.ref, `${where}.sources.ref`, w) }));
   return {
-    ...isos(texts(r, ['question', 'recommendation', 'requester', 'doc', 'branch', 'card_id'], where, w), ['created_at', 'updated_at', 'resolved_at', 'deadline'], where, w),
+    ...isos(texts(r, ['question', 'recommendation', 'requester', 'doc', 'branch'], where, w), ['created_at', 'updated_at', 'resolved_at', 'deadline'], where, w),
     kind,
     status,
-    card_id: isStr(r.card_id) && r.card_id.trim() ? r.card_id.trim() : null,
+    // A numeric card id is kept as text (review round 2: it was dropped).
+    card_id: ident(r.card_id, `${where}.card_id`, w),
+    // Asks on one card with different threads are different asks (spec
+    // "Request"): the live board's owner tag is thread "owner-tag", so a
+    // resolved escalation on the same card never closes it.
+    thread: ident(r.thread, `${where}.thread`, w),
     options: strList(r.options),
     affects: strList(r.affects),
-    sources: Array.isArray(r.sources) ? r.sources.filter(isObj).map((s) => texts(s, ['source', 'ref', 'url'], `${where}.sources`, w)) : [],
+    sources,
     assignee,
   };
 }
 
 function normReview(r, w) {
-  if (!isObj(r)) return { kind: 'other', phase: 'unknown' };
   return {
-    ...texts(r, ['id', 'revision', 'artifact', 'packet', 'seat', 'verdict', 'model'], 'review', w),
+    ...texts(r, ['id', 'revision', 'artifact', 'packet', 'seat', 'verdict', 'model', 'source', 'reason'], 'review', w),
     at: iso(r.at, 'review.at', w) ?? null,
     component: isStr(r.component) && r.component ? r.component : null,
     kind: REVIEW_ROW_KINDS.includes(r.kind) ? r.kind : 'other',
@@ -343,10 +492,9 @@ function normReview(r, w) {
 }
 
 function normFinding(f, w) {
-  if (!isObj(f)) return { severity: 'unknown' };
   const sev = isStr(f.severity) ? f.severity.toLowerCase() : '';
   return {
-    ...texts(f, ['id', 'summary', 'disposition', 'packet', 'seat'], 'finding', w),
+    ...texts(f, ['id', 'summary', 'disposition', 'packet', 'seat', 'source'], 'finding', w),
     at: iso(f.at, 'finding.at', w) ?? null,
     component: isStr(f.component) && f.component ? f.component : null,
     severity: FINDING_SEVERITIES.includes(sev) ? sev : 'unknown',
@@ -357,8 +505,11 @@ function normCard(c, w) {
   return { ...texts(c, ['title', 'column', 'component'], `card ${c.id}`, w), updated_at: iso(c.updated_at, `card ${c.id}.updated_at`, w) ?? null };
 }
 
+// An event's kind is shown as a label and searched with .includes(); an
+// event without one is labeled "event" (review round 2).
 function normEvent(e, w) {
-  return texts(e, ['kind', 'summary', 'component', 'ref', 'source'], 'event', w);
+  const out = texts(e, ['kind', 'summary', 'component', 'ref', 'source'], 'event', w);
+  return { ...out, kind: isStr(out.kind) && out.kind.trim() ? out.kind : 'event' };
 }
 
 function normRepo(r, w) {
@@ -366,50 +517,64 @@ function normRepo(r, w) {
   const latest = isObj(r.latest) ? { ...texts(r.latest, ['sha', 'subject'], `${where}.latest`, w), at: iso(r.latest.at, `${where}.latest.at`, w) ?? null } : null;
   const checks = isObj(r.checks) ? texts(r.checks, ['status'], `${where}.checks`, w) : null;
   // Absent PR data stays null ("not in this snapshot"); an empty list is a
-  // known "none open" (review round 1: the two looked the same).
+  // known "none open" (review round 1: the two looked the same). A review
+  // count that is missing or malformed stays null, never 0 (review round 2).
+  const count = (v, f) => num(v, `${where}.prs.reviews.${f}`, w) ?? null;
   const prs = Array.isArray(r.prs)
-    ? r.prs.filter(isObj).map((p) => ({
-      ...texts(p, ['number', 'title', 'branch', 'state', 'checks', 'url'], `${where}.prs`, w),
+    ? objects(r.prs, `${where}.prs`, w).map((p) => ({
+      ...isos(texts(p, ['number', 'title', 'branch', 'state', 'checks', 'url'], `${where}.prs`, w), ['updated_at'], `${where}.prs`, w),
       draft: p.draft === true,
-      reviews: isObj(p.reviews) ? { approved: num(p.reviews.approved, `${where}.prs.reviews`, w) ?? 0, changes_requested: num(p.reviews.changes_requested, `${where}.prs.reviews`, w) ?? 0 } : null,
+      reviews: isObj(p.reviews) ? { approved: count(p.reviews.approved, 'approved'), changes_requested: count(p.reviews.changes_requested, 'changes_requested') } : null,
     }))
-    : null;
+    : (r.prs === undefined || r.prs === null ? null : (w.push(`${where}.prs is not a list; PR data unknown`), null));
   return {
     ...texts(r, ['name', 'default_branch'], where, w),
     latest,
     checks,
     prs,
-    branches: Array.isArray(r.branches) ? r.branches.filter((b) => isObj(b) && isStr(b.name) && b.name).map((b) => ({
+    branches: kept(subList(r.branches, `${where}.branches`, w), (b) => isObj(b) && isStr(b.name) && b.name, `${where}.branches`, 'not an object, or no name', w).map((b) => ({
       ...isos(texts(b, ['base', 'worktree', 'pr'], `${where}.branch`, w), ['last_commit_at', 'created_at'], `${where}.branch`, w),
       ahead: num(b.ahead, `${where}.branch.ahead`, w) ?? null,
       behind: num(b.behind, `${where}.branch.behind`, w) ?? null,
       local: bool(b.local), remote: bool(b.remote), merged: bool(b.merged), dirty: bool(b.dirty),
+      merged_local: bool(b.merged_local), merged_remote: bool(b.merged_remote),
       linked: strList(b.linked),
-    })) : [],
+    })),
   };
 }
 
 // A ratified status is shown as ratified only when the record binds it to this
 // document id, the exact canonical revision, a decision date and an evidence
-// reference (review round 1, spec "Governance"). Otherwise it is unknown, with
-// what was claimed and what was missing kept for the view.
+// reference (review round 1, spec "Governance"). Review round 2: each binding
+// field must be nonblank after trimming, and the decision date must be an ISO
+// 8601 date-time with a zone (isIsoDateTime). Otherwise it is unknown.
+// `claimed`, `unbound` and `raw` are derived here from the validation result;
+// values of those names in the imported record are discarded, so a view can
+// rely on their types (review round 2: an imported `unbound` object reached
+// .join()).
 function normApproval(a, doc, w) {
   if (!isObj(a)) return { status: 'unknown' };
+  const rest = { ...a };
+  delete rest.claimed;
+  delete rest.unbound;
+  delete rest.raw;
+  const where = `document ${doc.id}.approval`;
   const status = APPROVAL_STATUSES.includes(a.status) ? a.status : 'unknown';
   const out = {
-    ...a,
+    ...rest,
     status,
-    document_id: txt(a.document_id, `document ${doc.id}.approval.document_id`, w) ?? null,
-    revision: txt(a.revision, `document ${doc.id}.approval.revision`, w) ?? null,
-    at: iso(a.at, `document ${doc.id}.approval.at`, w) ?? null,
-    evidence: txt(a.evidence, `document ${doc.id}.approval.evidence`, w) ?? null,
+    document_id: ident(a.document_id, `${where}.document_id`, w),
+    revision: ident(a.revision, `${where}.revision`, w),
+    at: iso(a.at, `${where}.at`, w) ?? null,
+    evidence: ident(a.evidence, `${where}.evidence`, w),
   };
-  if (status !== a.status) out.raw = isStr(a.status) ? a.status : null;
+  if (status !== a.status && isStr(a.status)) out.raw = show(a.status);
   if (status === 'ratified') {
     const missing = [];
+    const canonRev = isStr(doc.canonical?.revision) ? doc.canonical.revision.trim() : '';
     if (out.document_id !== doc.id) missing.push('document id');
-    if (!doc.canonical?.revision || out.revision !== doc.canonical.revision) missing.push('exact revision');
-    if (!out.at) missing.push('decision date');
+    if (!canonRev || out.revision !== canonRev) missing.push('exact revision');
+    if (!isIsoDateTime(out.at)) missing.push('decision date');
     if (!out.evidence) missing.push('evidence reference');
     if (missing.length) {
       w.push(`document ${doc.id}: ratification is not bound to ${missing.join(', ')}; shown as unknown`);
@@ -432,33 +597,53 @@ function normCopy(c, docId, w) {
   };
 }
 
+// Exit codes are integers 0..255; anything else is unknown (null) with a
+// warning, and the view shows "result unknown" (review round 2).
 function normDriftReport(r, w) {
   if (!isObj(r)) return undefined;
+  let exit = null;
+  if (Number.isInteger(r.exit) && r.exit >= 0 && r.exit <= MAX_EXIT_CODE) exit = r.exit;
+  else if (r.exit !== undefined && r.exit !== null) w.push(`drift_report.exit ${show(r.exit)} is not an exit code; result unknown`);
   return {
     ...r,
-    exit: Number.isInteger(r.exit) ? r.exit : null,
+    exit,
     exit_name: txt(r.exit_name, 'drift_report.exit_name', w) ?? null,
     at: iso(r.at, 'drift_report.at', w) ?? null,
-    conditions: Array.isArray(r.conditions) ? r.conditions.filter(isObj) : [],
+    conditions: objects(subList(r.conditions, 'drift_report.conditions', w), 'drift_report.conditions', w)
+      .map((c) => texts(c, ['condition', 'copy', 'doc'], 'drift_report.conditions', w)),
+    // Copies the checker reported on in this run (observed coverage), and the
+    // copies the config enrolled. Distinct lists; neither is a feed topic.
+    covered: strList(r.covered),
+    enrolled: strList(r.enrolled),
     clean: r.clean === true,
   };
+}
+
+function normPointer(p, w) {
+  const out = isos(texts(p, ['repo', 'file', 'pinned', 'ratified', 'note'], 'pointer', w), ['last_verified'], 'pointer', w);
+  // The view upper-cases and lower-cases the outcome; a missing or non-text
+  // outcome is "verification unavailable" (review round 2: it threw).
+  let outcome = POINTER_OUTCOME_UNKNOWN;
+  if (isStr(p.outcome) && p.outcome.trim()) outcome = p.outcome.trim().toUpperCase();
+  else if (p.outcome !== undefined && p.outcome !== null && p.outcome !== '') w.push(`pointer ${show(out.repo)}: outcome is not text; shown as ${POINTER_OUTCOME_UNKNOWN}`);
+  return { ...out, outcome };
 }
 
 function normGovernance(g, w) {
   if (!isObj(g)) return { documents: [], pointers: [] };
   const documents = arr(g.documents, 'governance.documents', w).filter((d) => hasId(d, 'governance.documents', w)).map((d) => {
-    const canonical = isObj(d.canonical) ? texts(d.canonical, ['repo', 'path', 'revision'], `document ${d.id}.canonical`, w) : null;
-    const base = { ...texts(d, ['title'], `document ${d.id}`, w), canonical };
+    const where = `document ${d.id}`;
+    const canonical = isObj(d.canonical) ? texts(d.canonical, ['repo', 'path', 'revision'], `${where}.canonical`, w) : null;
+    const base = { ...texts(d, ['title'], where, w), canonical };
     return {
       ...base,
       approval: normApproval(d.approval, base, w),
       affects: strList(d.affects),
-      amendment: isObj(d.amendment) ? texts(d.amendment, ['id', 'status', 'branch'], `document ${d.id}.amendment`, w) : null,
-      copies: Array.isArray(d.copies) ? d.copies.filter(isObj).map((c) => normCopy(c, d.id, w)) : [],
+      amendment: isObj(d.amendment) ? texts(d.amendment, ['id', 'status', 'branch'], `${where}.amendment`, w) : null,
+      copies: objects(subList(d.copies, `${where}.copies`, w), `${where}.copies`, w).map((c) => normCopy(c, d.id, w)),
     };
   });
-  const pointers = arr(g.pointers, 'governance.pointers', w).filter(isObj)
-    .map((p) => isos(texts(p, ['repo', 'file', 'pinned', 'ratified', 'outcome', 'note'], 'pointer', w), ['last_verified'], 'pointer', w));
+  const pointers = objects(arr(g.pointers, 'governance.pointers', w), 'governance.pointers', w).map((p) => normPointer(p, w));
   const out = { ...g, documents, pointers };
   const rep = normDriftReport(g.drift_report, w);
   if (rep) out.drift_report = rep; else delete out.drift_report;

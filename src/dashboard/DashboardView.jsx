@@ -20,7 +20,7 @@ import { parseSnapshotText, validateSnapshot } from '../lib/dash-schema.js';
 import { lifecycle, sourceHealth, waitingOnMe, staleWork, componentSummary, groupAncestors } from '../lib/dash-derive.js';
 import { decisionImpact } from '../lib/dash-graph.js';
 import { parseDashHash, buildDashHash, DEFAULT_DASH_STATE, DASH_TABS } from '../lib/dash-links.js';
-import { requestsFromBoard } from '../lib/dash-adapters.js';
+import { applyLiveOverlay } from '../lib/dash-overlay.js';
 import { sanitizeError } from '../lib/dash-redact.js';
 import { demoSnapshot } from '../lib/dash-demo.js';
 import { Btn, Pill, Muted, Select, Empty, Card } from './ui.jsx';
@@ -82,29 +82,12 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
   const baseSnap = source === 'demo' ? demo?.snapshot : source === 'import' ? imported?.snapshot : null;
   const warnings = source === 'demo' ? demo?.warnings || [] : imported?.warnings || [];
 
-  // Live board overlay: opt-in, read-only, only while connected.
+  // Live board overlay: opt-in, read-only, only while connected. The merge
+  // (id collisions, one live source, failure reporting) is applyLiveOverlay.
   const snap = useMemo(() => {
     if (!baseSnap) return null;
     if (!liveOn || !boardConnected) return baseSnap;
-    if (!liveActive) {
-      return { ...baseSnap, sources: [...baseSnap.sources, { id: 'live-board', label: 'Live board (reconnecting)', mode: 'live', status: 'missing', covers: ['requests'], fetched_at: null }] };
-    }
-    // A card maps to a component through the component's card aliases or the
-    // snapshot's own card rows ({ id, component }).
-    const cardComp = new Map(baseSnap.cards.filter((k) => k.component).map((k) => [k.id, k.component]));
-    const componentFor = (card) => baseSnap.components.find((c) => c.aliases.cards.includes(card.id))?.id || cardComp.get(card.id) || null;
-    const extra = requestsFromBoard(liveCards || [], { ownerTag, owner: baseSnap.owner.id, componentFor });
-    const liveSource = { id: 'live-board', label: 'Live board (escalations and owner tag)', mode: 'live', status: 'ok', covers: ['requests'], fetched_at: new Date(now).toISOString(), stale_after_hours: 1 };
-    const merged = validateSnapshot({
-      ...baseSnap,
-      requests: [...baseSnap.requests, ...extra],
-      sources: [...baseSnap.sources, liveSource],
-      data_class: baseSnap.data_class === 'live' ? 'live' : 'mixed',
-    });
-    if (merged.ok) return merged.snapshot;
-    // Report failure, don't hide it: the snapshot stays as imported and the
-    // live feed shows as an error with the reason.
-    return { ...baseSnap, sources: [...baseSnap.sources, { ...liveSource, status: 'error', error: `live board asks not added: ${sanitizeError(merged.errors[0] || 'validation failed')}` }] };
+    return applyLiveOverlay(baseSnap, { cards: liveCards || [], ownerTag, active: !!liveActive, now });
   }, [baseSnap, liveOn, boardConnected, liveActive, liveCards, ownerTag, now]);
 
   const onFile = async (e) => {
@@ -301,7 +284,8 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
         </div>
         {warnings.length > 0 && (
           <ul style={{ fontFamily: F.mono, fontSize: 11, color: C.textMuted, margin: '8px 0 0', paddingLeft: 18 }}>
-            {warnings.slice(0, 20).map((w) => <li key={w}>{w}</li>)}
+            {/* Index keys: two warnings can have the same text. */}
+            {warnings.slice(0, 20).map((w, i) => <li key={i}>{w}</li>)}
           </ul>
         )}
         {/* Capability gate: offered only while a board is connected over MCP.
@@ -362,7 +346,7 @@ function ImportError({ C, errors }) {
   return (
     <div role="alert" style={{ margin: '10px 0', padding: '8px 12px', borderRadius: 8, border: `1px solid ${C.coral}66`, background: `${C.coral}12`, fontFamily: F.body, fontSize: 12.5, color: C.text }}>
       <b>Snapshot not loaded.</b> Nothing was changed.
-      <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>{errors.slice(0, 8).map((e) => <li key={e}>{e}</li>)}</ul>
+      <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>{errors.slice(0, 8).map((e, i) => <li key={i}>{e}</li>)}</ul>
     </div>
   );
 }

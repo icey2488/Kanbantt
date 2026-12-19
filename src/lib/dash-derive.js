@@ -3,7 +3,7 @@
 // the snapshot, and a number with no rows behind it comes back as null so the
 // views can print "unknown" instead of a zero that looks like a fact.
 
-import { LIFECYCLE, SEVERITIES, EDGE_KINDS } from './dash-schema.js';
+import { LIFECYCLE, SEVERITIES, EDGE_KINDS, normalizeRevision, canonicalHashes, isHashRevision } from './dash-schema.js';
 
 const DAY = 86400000;
 const HOUR = 3600000;
@@ -88,62 +88,78 @@ export function downstreamOf(snap, ids) {
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
-// Stable identity for "the same ask seen in two places". A board card id wins
-// (a board escalation and a status-log row can both point at the same card);
-// otherwise the first source+ref; otherwise the normalized question text;
-// otherwise the request's own id.
+// Identities of one ask (spec "Request", review rounds 1 and 2). Only these
+// make two rows "the same ask"; question text never does, because two
+// unrelated asks can share a question ("Approve?") and a resolution of one
+// must not hide the other.
+//   - card identity: card_id plus thread. A board escalation and a status-log
+//     row about the same card share it. A different thread on the same card
+//     ("owner-tag") is a different ask.
+//   - source identities: each source + ref the row was read from.
+export function cardIdentity(r) {
+  return r.card_id ? `card:${r.card_id}${r.thread ? `#${r.thread}` : ''}` : null;
+}
+export function sourceIdentities(r) {
+  return (r.sources || []).filter((x) => x.source && x.ref).map((x) => `src:${x.source}:${x.ref}`);
+}
+// The group key a row starts in: its card identity, else its first source
+// identity, else its own id (an identity-free row is never merged).
 export function requestKey(r) {
-  if (r.card_id) return `card:${r.card_id}`;
-  const s = r.sources.find((x) => x.source && x.ref);
-  if (s) return `src:${s.source}:${s.ref}`;
-  const q = norm(r.question);
-  return q ? `q:${q}` : `id:${r.id}`;
+  return cardIdentity(r) || sourceIdentities(r)[0] || `id:${r.id}`;
 }
 
-const MIN_Q = 12; // shorter questions ("Approve?") are too generic to match on
-
-// Merge duplicates. Later evidence wins for status: a copy resolved after the
-// newest open sighting resolves the whole request (so a refresh clears it),
-// while a re-raise after a resolution reopens it. On equal times the resolved
-// copy wins (minute-precision logs often tie).
+// Merge duplicates. Rows merge only on a shared identity:
+//   1. rows with the same card identity form one group; two different card
+//      identities never merge, whatever else they share;
+//   2. a row without a card id joins the one card group that carries one of
+//      its source identities (two candidates is ambiguous: it stays apart);
+//   3. other rows without a card id merge with rows that share a source
+//      identity;
+//   4. a row with no card id and no source is its own group.
+// Later evidence wins for status: a copy resolved after the newest open
+// sighting resolves the whole request (so a refresh clears it), while a
+// re-raise after a resolution reopens it. On equal times the resolved copy
+// wins (minute-precision logs often tie).
 export function dedupeRequests(requests) {
   const groups = new Map();
+  const add = (k, r) => { if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); };
+  const cardOfSource = new Map(); // source identity -> Set of card keys
+  const loose = [];
   for (const r of requests) {
-    const k = requestKey(r);
-    if (!groups.has(k)) groups.set(k, []);
-    groups.get(k).push(r);
+    const ck = cardIdentity(r);
+    if (!ck) { loose.push(r); continue; }
+    add(ck, r);
+    for (const s of sourceIdentities(r)) {
+      if (!cardOfSource.has(s)) cardOfSource.set(s, new Set());
+      cardOfSource.get(s).add(ck);
+    }
   }
-  // Question matching is a fallback only, for a group that carries no card
-  // id (review round 1). Two groups with different explicit card ids never
-  // merge, whatever their questions say. A group without a card id folds
-  // into the one card group that asks the same question; a group with no
-  // identity at all may also fold into the one source group that does. Two
-  // or more candidates is ambiguous, and nothing is merged.
-  const qOf = (list) => new Set(list.map((r) => norm(r.question)).filter((q) => q.length > MIN_Q));
-  const entries = [...groups.entries()].map(([k, list]) => ({ k, list, qs: qOf(list) }));
-  for (const g of entries) {
-    if (g.k.startsWith('card:') || !g.qs.size || !groups.has(g.k)) continue;
-    const shares = (h) => h !== g && groups.has(h.k) && [...g.qs].some((q) => h.qs.has(q));
-    let cands = entries.filter((h) => h.k.startsWith('card:') && shares(h));
-    if (!cands.length && (g.k.startsWith('q:') || g.k.startsWith('id:'))) cands = entries.filter((h) => h.k.startsWith('src:') && shares(h));
-    if (cands.length !== 1) continue;
-    groups.get(cands[0].k).push(...g.list);
-    groups.delete(g.k);
+  const srcGroup = new Map(); // source identity -> group key, for loose rows
+  for (const r of loose) {
+    const ids = sourceIdentities(r);
+    if (!ids.length) { add(`id:${r.id}`, r); continue; }
+    const cards = new Set();
+    for (const s of ids) for (const k of cardOfSource.get(s) || []) cards.add(k);
+    if (cards.size === 1) { add([...cards][0], r); continue; }
+    if (cards.size > 1) { add(`id:${r.id}`, r); continue; }
+    const k = ids.map((s) => srcGroup.get(s)).find(Boolean) || ids[0];
+    for (const s of ids) if (!srcGroup.has(s)) srcGroup.set(s, k);
+    add(k, r);
   }
   const out = [];
   for (const [key, list] of groups) {
     const stamp = (r) => Math.max(t(r.resolved_at) || 0, t(r.updated_at) || 0, t(r.created_at) || 0);
     const sorted = [...list].sort((a, b) => stamp(b) - stamp(a) || (b.status === 'resolved') - (a.status === 'resolved'));
     const latest = sorted[0];
-    const firstSeen = Math.min(...list.map((r) => t(r.created_at)).filter(ok));
-    const deadlines = list.map((r) => t(r.deadline)).filter(ok);
+    const firstSeen = list.map((r) => t(r.created_at)).filter(ok).reduce((m, x) => Math.min(m, x), Infinity);
+    const deadline = list.map((r) => t(r.deadline)).filter(ok).reduce((m, x) => Math.min(m, x), Infinity);
     const pick = (f) => sorted.find((r) => r[f] && (!Array.isArray(r[f]) || r[f].length))?.[f];
     out.push({
       ...latest,
       key,
       status: latest.status,
       created_at: ok(firstSeen) ? new Date(firstSeen).toISOString() : latest.created_at,
-      deadline: deadlines.length ? new Date(Math.min(...deadlines)).toISOString() : null,
+      deadline: ok(deadline) ? new Date(deadline).toISOString() : null,
       question: pick('question') || latest.question,
       options: pick('options') || [],
       recommendation: pick('recommendation') || null,
@@ -262,7 +278,13 @@ export function lifecycle(component, now = Date.now()) {
 // verdict or seat), when a review row's phase is unknown (both phases), or
 // when the review feed is partial or stale (both phases). A count that is not
 // partial had complete coverage.
-const IS_HASH = /^[0-9a-f]{7,40}$/;
+//
+// Review round 2: revisions go through the same normalizeRevision rule the
+// adapter uses (an imported snapshot's "R1" and "Round 1" are one revision);
+// commit hashes keep their full identity, and a short hash joins the one
+// longer hash it abbreviates (an ambiguous short hash marks the phase
+// partial). A review row whose date could not be read, or that names a
+// component not in the snapshot, also marks its phase partial.
 export function reviewRounds(snap, componentId, now = Date.now()) {
   const feed = feedState(snap, 'reviews', now);
   const rows = snap.reviews.filter((r) => r.component === componentId);
@@ -273,23 +295,41 @@ export function reviewRounds(snap, componentId, now = Date.now()) {
     if (phase === 'design' || phase === 'implementation') reasons[phase].add(why);
     else { reasons.design.add(why); reasons.implementation.add(why); }
   };
+  const compIds = new Set(snap.components.map((c) => c.id));
+  for (const r of snap.reviews) {
+    if (r.component && !compIds.has(r.component) && (r.kind === 'review' || r.kind === 'unclassified')) mark(r.phase, 'review row names a component not in this snapshot');
+  }
+  const revOf = (r) => normalizeRevision(r.revision);
+  const { map: canon, ambiguous } = canonicalHashes(rows.map(revOf).filter(Boolean));
   for (const r of rows) {
-    if (r.kind === 'unclassified') { mark(r.phase, 'unclassified row'); excluded.push({ row: r, reason: 'unclassified' }); continue; }
+    if (r.kind === 'unclassified') {
+      mark(r.phase, r.reason === 'unreadable date' ? 'review row with an unreadable date' : 'unclassified row');
+      excluded.push({ row: r, reason: r.reason || 'unclassified' });
+      continue;
+    }
     if (r.kind !== 'review') { excluded.push({ row: r, reason: r.kind }); continue; }
     if (r.phase !== 'design' && r.phase !== 'implementation') { mark('unknown', 'review with unknown phase'); excluded.push({ row: r, reason: 'phase unknown' }); continue; }
-    const rev = r.revision ? String(r.revision).trim().toLowerCase() : null;
+    let rev = revOf(r);
     if (!rev) { mark(r.phase, 'review with no revision'); excluded.push({ row: r, reason: 'no revision recorded' }); continue; }
+    if (isHashRevision(rev)) {
+      // Partial means "may be low": an ambiguous short hash is not counted
+      // as a round of its own.
+      if (ambiguous.has(rev)) { mark(r.phase, 'short commit hash matches more than one commit'); excluded.push({ row: r, reason: 'ambiguous short hash' }); continue; }
+      rev = canon.get(rev) || rev;
+    }
     const artifact = r.artifact || r.packet || null;
     let key;
-    if (r.phase === 'implementation' && IS_HASH.test(rev)) key = `commit:${rev.slice(0, 7)}`;
+    if (r.phase === 'implementation' && isHashRevision(rev)) key = `commit:${rev}`;
     else if (artifact) key = `${String(artifact).toLowerCase()}|${rev}`;
     else { mark(r.phase, 'review with no artifact id'); key = `?|${rev}`; }
     const m = counted[r.phase];
-    if (!m.has(key)) m.set(key, { key, artifact, revision: r.revision, first_at: r.at, seats: [], rows: [] });
+    if (!m.has(key)) m.set(key, { key, artifact, revision: r.revision, first_at: null, seats: [], rows: [] });
     const round = m.get(key);
     round.rows.push(r);
     if (r.seat && !round.seats.includes(r.seat)) round.seats.push(r.seat);
-    if (t(r.at) < t(round.first_at)) round.first_at = r.at;
+    // The earliest readable time, whatever order the rows arrive in (review
+    // round 2: a first row without a time left first_at null).
+    if (ok(t(r.at)) && (!ok(t(round.first_at)) || t(r.at) < t(round.first_at))) round.first_at = r.at;
   }
   if (feed.state === 'partial' || feed.state === 'stale') mark('unknown', `review feed ${feed.state}`);
   const list = (m) => [...m.values()].sort((a, b) => (t(a.first_at) || 0) - (t(b.first_at) || 0));

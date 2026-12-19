@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, useEffect, useCallback } from 'react';
 import { ZoomIn, ZoomOut, Maximize2, List, Network, ChevronRight, ChevronDown, ArrowUpLeft, ArrowDownRight, X } from 'lucide-react';
 import { useTheme, F, useNarrow } from '../theme.js';
-import { layout, trace, fitView, zoomAt, zoomLevel, searchComponents, allEdges } from '../lib/dash-graph.js';
+import { layout, trace, fitView, zoomAt, zoomLevel, searchComponents, allEdges, edgeKindsFor } from '../lib/dash-graph.js';
 import { lifecycle } from '../lib/dash-derive.js';
 import { Btn, Pill, Muted, Select } from './ui.jsx';
 
@@ -28,9 +28,10 @@ export default function ArchitectureView({
   const { collapsed, edges: edgeFilter, view, list } = mapState;
   const collapsedSet = useMemo(() => new Set(collapsed), [collapsed]);
   const L = useMemo(() => layout(snap, { collapsed: collapsedSet }), [snap, collapsedSet]);
-  const kinds = useMemo(() => (edgeFilter === 'all' ? ['runtime', 'data', 'work', 'unknown'] : [edgeFilter]), [edgeFilter]);
+  // Unknown-kind edges are drawn in "All" but never traced (edgeKindsFor).
+  const { draw: kinds, trace: traceKinds } = useMemo(() => edgeKindsFor(edgeFilter), [edgeFilter]);
   const hits = useMemo(() => new Set(searchComponents(snap, query)), [snap, query]);
-  const traced = useMemo(() => (selected && traceDir ? new Set(trace(snap, selected, traceDir, kinds)) : null), [snap, selected, traceDir, kinds]);
+  const traced = useMemo(() => (selected && traceDir ? new Set(trace(snap, selected, traceDir, traceKinds)) : null), [snap, selected, traceDir, traceKinds]);
   const stageOf = useMemo(() => Object.fromEntries(snap.components.map((c) => [c.id, lifecycle(c, now).stage])), [snap, now]);
   const compById = useMemo(() => Object.fromEntries(snap.components.map((c) => [c.id, c])), [snap]);
   const groupById = useMemo(() => Object.fromEntries(snap.groups.map((g) => [g.id, g])), [snap]);
@@ -294,4 +295,4 @@ function Legend({ C, narrow }) {
   );
 }
 
-const trunc = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const trunc = (s, n) => { const v = String(s ?? ''); return v.length > n ? `${v.slice(0, n - 1)}…` : v; };

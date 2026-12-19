@@ -26,7 +26,9 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
     <div>
       <Card style={{ marginBottom: 16, display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center' }}>
         <span style={{ fontFamily: F.body, fontSize: 13, color: C.text }}>
-          Drift check: {rep ? <><b>{rep.exit_name || (rep.exit === 0 ? 'CLEAN' : rep.exit == null ? 'result unknown' : `exit ${rep.exit}`)}</b> {rep.at ? <Muted>· ran {ago(rep.at, now)} ago</Muted> : <Muted>· run time unknown</Muted>}</> : <Muted>no report in this snapshot</Muted>}
+          Drift check: {rep ? <><b>{rep.exit_name || (rep.exit === 0 ? 'CLEAN' : rep.exit == null ? 'result unknown' : `exit ${rep.exit}`)}</b> {rep.at ? <Muted>· ran {ago(rep.at, now)} ago</Muted> : <Muted>· run time unknown</Muted>}
+            {/* Enrollment is not evidence: only copies the checker named in this run are verified. */}
+            {rep.enrolled.length > 0 && <Muted> · checked {rep.enrolled.filter((k) => rep.covered.includes(k)).length} of {rep.enrolled.length} enrolled copies</Muted>}</> : <Muted>no report in this snapshot</Muted>}
         </span>
         <Pill tone={feed.state === 'ok' ? 'ok' : 'warn'}>governance feed {feed.state}</Pill>
         <Muted>Copies are never synced from here. Approval shows only what was recorded.</Muted>
@@ -81,7 +83,7 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
                     ))}
                   </tbody>
                 </table>
-                {d.copies.filter((c) => c.diff).map((c) => (
+                {d.copies.filter((c) => typeof c.diff === 'string' && c.diff).map((c) => (
                   <details key={`diff${c.repo}${c.path}`} style={{ marginTop: 6 }}>
                     <summary style={{ fontFamily: F.body, fontSize: 12, color: C.textMuted, cursor: 'pointer' }}>Diff for {c.repo}:{c.path}</summary>
                     <pre style={{ margin: '6px 0 0', padding: 10, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 6, fontFamily: F.mono, fontSize: 11, color: C.text, overflowX: 'auto' }}>

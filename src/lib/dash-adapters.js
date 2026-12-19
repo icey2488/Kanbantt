@@ -4,6 +4,11 @@
 // never open a file, a socket or a URL themselves. docs/DASHBOARD-ADAPTERS.md
 // is the spec each adapter follows.
 
+import { normalizeRevision, canonicalHashes, isHashRevision, MAX_EXIT_CODE } from './dash-schema.js';
+
+// One revision rule for the adapter and the reader (review round 2).
+export { normalizeRevision };
+
 // ------------------------------------------------------------------ CSV ----
 
 // RFC 4180: quoted fields, doubled quotes, CRLF or LF, embedded newlines.
@@ -55,22 +60,32 @@ const get = (row, ...names) => {
 //                             runs until the next " key=" token)
 //   CHECKED copy=repo:path    a copy the run covered with no condition
 //   at: <ISO 8601>            when the checker ran (also ran_at:/generated_at:)
-//   exit: N (NAME)            the checker's exit code and name
+//   exit: N (NAME)            the checker's exit code and name (name optional)
 // Output: { exit, exit_name, at, conditions: [{ condition, copy, ... }],
-// covered: ['repo:path', ...], clean }. One field-name set, used by the
-// builder, the snapshot and the Governance view (review round 1).
+// covered: ['repo:path', ...], clean, exit_problem }. One field-name set, used
+// by the builder, the snapshot and the Governance view (review round 1).
+// `covered` is observed coverage only: copies the checker itself named in
+// this run. A config's enrolled copies are a separate list and never count as
+// covered (review round 2).
+// `exit_problem` is set when the exit line cannot be trusted (review round 2):
+// 'invalid' (not an integer 0..255), or 'conflict' (two exit lines that
+// disagree). Either is a feed failure in applyDriftReport.
 export const DRIFT_FAILURE_EXIT = 9; // exit >= 9: the checker itself failed
 
 export function parseDriftReport(text) {
   const conditions = [];
   const covered = new Set();
-  let exit = null;
-  let exitName = null;
+  const exits = [];
   let at = null;
-  for (const raw of String(text).split(/\r?\n/)) {
+  for (const raw of String(text).split(/\r\n|\r|\n/)) {
     const line = raw.trim();
-    const m = line.match(/^exit:\s*(\d+)\s*\(([A-Z_]+)\)/);
-    if (m) { exit = Number(m[1]); exitName = m[2]; continue; }
+    const e = line.match(/^exit:\s*(.*)$/i);
+    if (e) {
+      const m = e[1].trim().match(/^(\d{1,3})(?:\s*\(([A-Za-z_]+)\))?$/);
+      const code = m ? Number(m[1]) : NaN;
+      exits.push(m && code <= MAX_EXIT_CODE ? { exit: code, name: m[2] ? m[2].toUpperCase() : null } : { invalid: true });
+      continue;
+    }
     const t = line.match(/^(?:at|ran_at|generated_at):\s*(\S+)\s*$/i);
     if (t) { const p = Date.parse(t[1]); if (!Number.isNaN(p)) at = new Date(p).toISOString(); continue; }
     const c = line.match(/^([A-Z_]{4,})\s+(.*)$/);
@@ -83,34 +98,52 @@ export function parseDriftReport(text) {
     if (c[1] === 'CHECKED') continue;
     conditions.push({ ...detail, condition: c[1] });
   }
-  return { exit, exit_name: exitName, at, conditions, covered: [...covered], clean: exit === 0 };
+  let exit = null;
+  let exitName = null;
+  let problem = null;
+  if (exits.some((x) => x.invalid)) problem = 'invalid';
+  else if (new Set(exits.map((x) => x.exit)).size > 1) problem = 'conflict';
+  else if (exits.length) {
+    exit = exits[0].exit;
+    const names = [...new Set(exits.map((x) => x.name).filter(Boolean))];
+    if (names.length > 1) problem = 'conflict';
+    else exitName = names[0] || null;
+  }
+  if (problem) { exit = null; exitName = null; }
+  return { exit, exit_name: exitName, at, conditions, covered: [...covered], clean: exit === 0, exit_problem: problem };
 }
 
 // Attach a drift-check run to the copies of governance documents.
-//   - A run that did not finish (no exit line, or exit >= 9) is a feed
-//     failure: this throws, the builder records the feed as an error, and no
-//     copy changes.
-//   - Only copies the run covered change: a copy named on any line of the
-//     report, or listed in opts.covers (the checker's enrolled copies, from the
-//     builder config). Every other copy keeps its prior condition and
-//     last_verified untouched.
+//   - A run that did not finish or cannot be read is a feed failure: no exit
+//     line, an exit >= 9, an exit that is not an integer 0..255, or exit lines
+//     that contradict each other. This throws, the builder records the feed
+//     as an error, and no copy changes.
+//   - Only copies the checker named in this run change (a condition line or a
+//     CHECKED line). Enrollment from the builder config (opts.enrolled) is
+//     never evidence: an enrolled copy the run did not name keeps its prior
+//     condition and last_verified untouched (review round 2).
 //   - A covered copy gets every condition the run reported for it (a copy can
-//     be both DRIFT and PIN_MISMATCH); a covered copy with none is cleared.
-//   - last_verified is set to the checker's own run time (report.at, else
-//     opts.at from the config). With no run time it is left unchanged, never
-//     filled with the builder's clock.
-export function applyDriftReport(documents, report, opts = {}) {
-  if (report.exit === null || report.exit >= DRIFT_FAILURE_EXIT) {
-    throw new Error(`drift check did not complete (${report.exit === null ? 'no exit line' : `exit ${report.exit} ${report.exit_name || ''}`.trim()}); copies left unchanged`);
+//     be both DRIFT and PIN_MISMATCH); a covered copy with none is cleared,
+//     including any stored diff from an earlier drifted run.
+//   - last_verified is set to the checker's own run time (report.at) only.
+//     With no run time in the report it is left unchanged: neither the
+//     builder's clock nor a config date is substituted.
+export function applyDriftReport(documents, report) {
+  if (report.exit_problem) {
+    throw new Error(`drift check result unreadable (${report.exit_problem === 'conflict' ? 'contradictory exit lines' : 'exit is not an integer 0..255'}); copies left unchanged`);
   }
-  const at = report.at || opts.at || null;
-  const covered = new Set([...(report.covered || []), ...(opts.covers || [])]);
+  if (!Number.isInteger(report.exit) || report.exit < 0 || report.exit >= DRIFT_FAILURE_EXIT) {
+    throw new Error(`drift check did not complete (${report.exit === null || report.exit === undefined ? 'no exit line' : `exit ${report.exit} ${report.exit_name || ''}`.trim()}); copies left unchanged`);
+  }
+  const at = report.at || null;
+  const conditions = Array.isArray(report.conditions) ? report.conditions : [];
+  const covered = new Set([...(report.covered || []), ...conditions.map((x) => x.copy).filter(Boolean)]);
   return documents.map((d) => ({
     ...d,
     copies: (d.copies || []).map((c) => {
       const key = `${c.repo}:${c.path}`;
-      const hits = report.conditions.filter((x) => x.copy === key);
-      if (!hits.length && !covered.has(key)) return c;
+      if (!covered.has(key)) return c;
+      const hits = conditions.filter((x) => x.copy === key);
       const names = [...new Set(hits.map((h) => h.condition))];
       const missing = names.includes('MISSING_COPY');
       const out = {
@@ -120,6 +153,7 @@ export function applyDriftReport(documents, report, opts = {}) {
         drift_detail: hits.length ? hits : null,
         last_verified: at || c.last_verified,
       };
+      if (!names.length) delete out.diff; // clean now: an old diff is stale
       if (missing) out.present = false;
       else if (c.present === false) delete out.present; // the run saw it
       return out;
@@ -133,33 +167,27 @@ export function applyDriftReport(documents, report, opts = {}) {
 // round 1: comments, errors and timeouts were being counted). Anything that
 // matches none of these is 'unclassified' and makes the count partial.
 const VERDICT_PENDING = /^(sent|queued|running|in progress|waiting|started)\b/i;
-const VERDICT_ERROR = /^(error|errored|failed to|failure|timeout|timed out|aborted|cancel+ed|crashed|no response|no reply)\b/i;
+// "Failed ..." is a runner or transport failure ("Failed (timeout)", "Failed:
+// runner crashed", "Failed - 502"), not a review verdict (review round 2).
+// The single word "Fail" stays a verdict.
+const VERDICT_ERROR = /^(error|errored|failed|failure|timeout|timed out|aborted|cancel+ed|crashed|no response|no reply)\b/i;
 const VERDICT_COMMENT = /^(comment|commented|note|fyi|question)\b/i;
-// "No verdict line" is a review that came back with findings but without the
-// closing verdict line; it is a completed review.
-const VERDICT_DONE = /^(approve|approved|lgtm|accept|accepted|proceed|do not proceed|don't proceed|findings|changes requested|request changes|requested changes|reject|rejected|block|blocked|pass|passed|fail|failed|no verdict line)\b/i;
+const VERDICT_DONE = /^(approve|approved|lgtm|accept|accepted|proceed|do not proceed|don't proceed|findings|changes requested|request changes|requested changes|reject|rejected|block|blocked|pass|passed|fail)\b/i;
+// "No verdict line" is a review that came back without its closing verdict
+// line. It counts as completed only with evidence that findings came back: a
+// finding count in the text ("No verdict line (0 critical)") or in the row's
+// severity columns (review round 2: the label alone was being counted).
+const NO_VERDICT = /^no verdict line\b/i;
+const COUNT_IN_TEXT = /\(\s*\d+\s+(critical|high|medium|low|findings?)\b/i;
 
-export function classifyVerdict(verdict) {
+export function classifyVerdict(verdict, { hasCounts = false } = {}) {
   const v = String(verdict || '').trim();
   if (!v || VERDICT_PENDING.test(v)) return 'pending';
   if (VERDICT_ERROR.test(v)) return 'error';
   if (VERDICT_COMMENT.test(v)) return 'comment';
+  if (NO_VERDICT.test(v)) return hasCounts || COUNT_IN_TEXT.test(v) ? 'review' : 'unclassified';
   if (VERDICT_DONE.test(v)) return 'review';
   return 'unclassified';
-}
-
-const HASH = /^[0-9a-f]{7,40}$/i;
-// Revision identity: commit hashes compare on their first 7 hex digits,
-// lowercased (a short and a full hash are one revision); round labels "1",
-// "R1", "v1", "Round 1", "rev 1" are one label "r1"; other text is
-// lowercased with whitespace collapsed.
-export function normalizeRevision(v) {
-  const s = String(v ?? '').trim();
-  if (!s) return null;
-  if (HASH.test(s)) return s.slice(0, 7).toLowerCase();
-  const m = s.match(/^(?:round|rev(?:ision)?|r|v)?\s*[-#]?\s*(\d+)$/i);
-  if (m) return `r${Number(m[1])}`;
-  return s.toLowerCase().replace(/\s+/g, ' ');
 }
 
 // Stable artifact id for a review: an explicit Artifact / Doc ID column, else
@@ -173,19 +201,38 @@ export function artifactOf(packet, explicit) {
   return p.replace(/-[0-9a-f]{6,}$/, '').replace(/-(?:r|v|round|rev)\d+(?=-|$)/g, '') || p;
 }
 
+// Packet and subject words that mark a phase. Whole words only (review round
+// 2: /design/ matched "redesign" and "design-system-impl"); an
+// implementation word wins over a design word in the same name.
+const words = (s) => String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+const IMPL_WORDS = ['impl', 'implementation', 'code'];
+function phaseWords(text) {
+  const w = words(text);
+  if (w.some((x) => IMPL_WORDS.includes(x))) return 'implementation';
+  if (w.includes('design') || /\bDSN-/i.test(String(text || ''))) return 'design';
+  return null;
+}
+
 // A review-log row -> snapshot review row. `opts.reviewSeats` lists the seat
 // names that are reviews (no default: an unconfigured seat is unclassified,
 // which marks the count partial rather than silently zero);
 // `opts.componentFor(packet, subject)` maps a row to a component id.
 // Classification:
+//   - a row whose date cannot be read: a review-seat row stays, as
+//     unclassified with reason "unreadable date" (it marks its phase partial
+//     and never makes a later row a retry); any other seat's row is dropped.
+//     Dates are read before any retry is decided (review round 2).
 //   - seat in ownerSeats -> owner; seat in jobSeats -> job
 //   - seat in reviewSeats: verdict pending/error/comment/unclassified per
 //     classifyVerdict; a completed verdict is a review, or a retry when the
-//     same seat already reviewed the same artifact + revision. A row with no
-//     revision is never a retry (it cannot be placed, so it is undated).
+//     same seat already reviewed the same artifact + phase + revision. A row
+//     with no revision is never a retry (it cannot be placed).
 //   - any other seat -> unclassified
-//   - phase design when the design-round column, subject or packet says so,
-//     else implementation when a commit hash is recorded, else unknown.
+//   - phase: the design-round column means design; otherwise the packet and
+//     subject words (an implementation word wins); otherwise implementation
+//     when a commit hash is recorded; otherwise unknown.
+// Revisions keep their full identity (normalizeRevision); a short hash that
+// abbreviates exactly one longer hash in the log takes its identity.
 export function reviewRowsFromLog(rows, opts = {}) {
   const lower = (l) => (l || []).map((s) => String(s).toLowerCase());
   const reviewSeats = lower(opts.reviewSeats);
@@ -193,52 +240,68 @@ export function reviewRowsFromLog(rows, opts = {}) {
   const jobSeats = lower(opts.jobSeats || ['Job']);
   const otherSeats = lower(opts.otherSeats);
   const componentFor = opts.componentFor || (() => null);
-  const seen = new Set();
-  const out = [];
+  // Pass 1: read every row, dates and revisions first.
+  const parsed = [];
   rows.forEach((r, index) => {
     const seat = get(r, 'Seat');
+    const s = seat.toLowerCase();
+    const at = toIso(get(r, 'Date', 'Timestamp'));
+    const isReviewSeat = reviewSeats.includes(s) && !ownerSeats.includes(s) && !jobSeats.includes(s) && !otherSeats.includes(s);
+    if (!at && !isReviewSeat) return;
     const verdict = get(r, 'Verdict');
     const packet = get(r, 'Packet');
     // A commit cell may carry notes after the hash ("abc1234 (part 1 of 2)");
     // the revision is the leading hash. A cell with no hash is not a commit.
     const commitRaw = get(r, 'Commit').replace(/^'/, '');
-    const commit = (commitRaw.match(/^([0-9a-f]{7,40})\b/i) || [])[1] || '';
+    const commit = (commitRaw.match(/^([0-9a-f]{7,64})\b/i) || [])[1] || '';
     const designRound = get(r, 'Design round');
     const subject = get(r, 'Subject');
-    const isDesign = !!designRound || /\bdesign\b|\bDSN-/i.test(subject) || /design/i.test(packet);
+    const named = phaseWords(packet) || phaseWords(subject);
+    const isDesign = !!designRound || named === 'design';
     const phase = isDesign ? 'design' : (commit ? 'implementation' : 'unknown');
     // A design revision is the design round label when present; otherwise the
     // commit; otherwise the packet's hash suffix (packets are named per sent
     // revision, so a new packet hash means a new revision).
     const hash = (packet.match(/-([0-9a-f]{6,})$/i) || [])[1] || '';
     const revision = normalizeRevision(isDesign ? (designRound || commit || hash) : (commit || hash));
-    const artifact = artifactOf(packet, get(r, 'Artifact', 'Artifact ID', 'Doc ID'));
+    const counts = { critical: num(get(r, 'Critical')), high: num(get(r, 'High')), medium: num(get(r, 'Medium')), low: num(get(r, 'Low')) };
+    parsed.push({ r, index, seat, s, at, verdict, packet, subject, phase, revision, counts, isReviewSeat });
+  });
+  const { map: canon } = canonicalHashes(parsed.map((p) => p.revision));
+  const ident = (rev) => (isHashRevision(rev) ? canon.get(rev.toLowerCase()) || rev : rev);
+  // Pass 2: classify, in log order.
+  const seen = new Set();
+  return parsed.map((p) => {
+    const artifact = artifactOf(p.packet, get(p.r, 'Artifact', 'Artifact ID', 'Doc ID'));
+    const revision = p.revision ? ident(p.revision) : null;
     let kind;
-    const s = seat.toLowerCase();
-    if (ownerSeats.includes(s)) kind = 'owner';
-    else if (jobSeats.includes(s)) kind = 'job';
-    else if (otherSeats.includes(s)) kind = 'other';
-    else if (!reviewSeats.includes(s)) kind = 'unclassified';
+    let reason;
+    if (ownerSeats.includes(p.s)) kind = 'owner';
+    else if (jobSeats.includes(p.s)) kind = 'job';
+    else if (otherSeats.includes(p.s)) kind = 'other';
+    else if (!p.isReviewSeat) kind = 'unclassified';
+    else if (!p.at) { kind = 'unclassified'; reason = 'unreadable date'; }
     else {
-      kind = classifyVerdict(verdict);
+      const hasCounts = Object.values(p.counts).some((n) => n !== null);
+      kind = classifyVerdict(p.verdict, { hasCounts });
       if (kind === 'review' && revision) {
-        const key = `${artifact}|${revision}|${s}`;
+        const key = `${artifact}|${p.phase}|${revision}|${p.s}`;
         if (seen.has(key)) kind = 'retry';
         seen.add(key);
       }
     }
-    out.push({
+    return {
       // Row position keeps ids unique when one seat has two rows on one date.
-      id: `${get(r, 'Task ID') || packet || 'row'}|${seat}|${get(r, 'Date', 'Timestamp')}|${index}`,
-      at: toIso(get(r, 'Date', 'Timestamp')),
-      component: componentFor(packet, subject),
-      artifact, packet, revision, seat, model: get(r, 'Model'), phase, kind, verdict,
-      round: get(r, 'Round') || null,
-      counts: { critical: num(get(r, 'Critical')), high: num(get(r, 'High')), medium: num(get(r, 'Medium')), low: num(get(r, 'Low')) },
+      id: `${get(p.r, 'Task ID') || p.packet || 'row'}|${p.seat}|${get(p.r, 'Date', 'Timestamp')}|${p.index}`,
+      at: p.at,
+      component: componentFor(p.packet, p.subject),
+      artifact, packet: p.packet, revision, seat: p.seat, model: get(p.r, 'Model'), phase: p.phase, kind, verdict: p.verdict,
+      ...(reason ? { reason } : {}),
+      round: get(p.r, 'Round') || null,
+      counts: p.counts,
       source: opts.source || 'review-log',
-    });
+    };
   });
-  return out.filter((x) => x.at);
 }
 
 export function findingRowsFromLog(rows, opts = {}) {
@@ -262,7 +325,9 @@ export function findingRowsFromLog(rows, opts = {}) {
 // the row that cleared it. Older rows are never re-read as current.
 // A status cell that says there is nothing to do ("Nothing yet", "None
 // pending", "n/a", "-") is not an ask, even though the cell is filled in.
-const NO_WAIT = /^\s*(?:(?:nothing|none|n\/a|no action)\b|[-–—]+\s*$)/i;
+// "None of the options work; pick C" is a real ask (review round 2), so a
+// placeholder word followed by "of" is not a placeholder.
+const NO_WAIT = /^\s*(?:(?:nothing|none|n\/a|no action)\b(?!\s+of\b)|[-–—]+\s*$)/i;
 // Column names. Defaults are generic; a builder config maps its own sheet's
 // headers with opts.columns ({ time, line, requester, where }). A header
 // matches when it equals the name or starts with it ("Timestamp (UTC)"
@@ -270,12 +335,17 @@ const NO_WAIT = /^\s*(?:(?:nothing|none|n\/a|no action)\b|[-–—]+\s*$)/i;
 // header that starts "Waiting on", so no person's name lives in this code.
 const DEFAULT_COLUMNS = { time: ['Timestamp', 'Time'], line: ['Line'], requester: ['Requester', 'Requested by'], where: ['Where', 'Branch'] };
 const squash = (s) => String(s).toLowerCase().replace(/\s+/g, '');
+// Values are trimmed ("line-a " and "line-a" are one line); a blank or
+// missing configured name is skipped, so it can never match the first column
+// by prefix (review round 2).
 function col(row, names) {
   const keys = Object.keys(row || {});
   for (const n of [].concat(names || [])) {
+    if (typeof n !== 'string' || !n.trim()) continue;
     const want = squash(n);
     const k = keys.find((x) => squash(x) === want) || keys.find((x) => squash(x).startsWith(want));
-    if (k && row[k] !== '') return row[k];
+    const v = k ? String(row[k] ?? '').trim() : '';
+    if (v) return v;
   }
   return '';
 }
@@ -291,7 +361,12 @@ const waitText = (row) => {
 // only its line reference, and the view says the question was not included.
 export function requestsFromStatusLines(rows, opts = {}) {
   const owner = opts.owner || 'me';
-  const cols = { ...DEFAULT_COLUMNS, ...(opts.columns || {}) };
+  const cols = { ...DEFAULT_COLUMNS };
+  // An empty override keeps the default instead of matching nothing.
+  for (const [k, v] of Object.entries(opts.columns || {})) {
+    const list = [].concat(v || []).filter((x) => typeof x === 'string' && x.trim());
+    if (list.length) cols[k] = list;
+  }
   const includeText = opts.includeText === true;
   const when = (r) => toIso(col(r, cols.time));
   const byLine = new Map();
@@ -349,21 +424,31 @@ export function requestsFromStatusLines(rows, opts = {}) {
 // test the board uses for its resolve control); an approved, denied or
 // resolved badge becomes a resolved row, so an imported open copy of the same
 // card clears; any other badge status is not read as an ask.
+// The escalation and the owner tag are two separate asks (review round 2): a
+// card can carry a resolved escalation and still be tagged for a follow-up.
+// Both are emitted, and the tag ask carries thread "owner-tag" so the
+// escalation's resolution never merges with it or closes it (spec "Request").
+// Sources name the card and the signal (`<card>#escalation`,
+// `<card>#owner-tag`) for the same reason.
 const ESC_RESOLVED = ['approved', 'denied', 'resolved'];
+export const OWNER_TAG_THREAD = 'owner-tag';
 export function requestsFromBoard(cards, { ownerTag = 'needs-me', owner = 'me', componentFor = () => null } = {}) {
   const out = [];
   const tag = String(ownerTag || '').toLowerCase();
   for (const c of cards || []) {
-    if (!c || c.deleted_at || c.archived_at != null) continue;
+    if (!c || c.id == null || c.deleted_at || c.archived_at != null) continue;
+    const id = String(c.id);
     const comp = componentFor(c);
-    const base = { card_id: c.id, requester: c.created_by?.agent || c.created_by?.actor || null, assignee: owner, affects: comp ? [comp] : [], sources: [{ source: 'live-board', ref: c.id }] };
+    const base = { card_id: id, requester: c.created_by?.agent || c.created_by?.actor || null, assignee: owner, affects: comp ? [comp] : [] };
     const esc = c.badge && c.badge.kind === 'escalation' ? c.badge : null;
+    const escBase = { ...base, id: `esc:${esc?.id || id}`, kind: 'decision', question: esc?.reason || c.title, title: c.title, sources: [{ source: 'live-board', ref: `${id}#escalation` }] };
     if (esc && esc.status === 'unresolved') {
-      out.push({ ...base, id: `esc:${esc.id || c.id}`, kind: 'decision', question: esc.reason || c.title, options: ['Approve', 'Deny'], status: 'open', created_at: esc.created_at || c.updated_at || null, updated_at: c.updated_at || null, title: c.title });
+      out.push({ ...escBase, options: ['Approve', 'Deny'], status: 'open', created_at: esc.created_at || c.updated_at || null, updated_at: c.updated_at || null });
     } else if (esc && ESC_RESOLVED.includes(esc.status)) {
-      out.push({ ...base, id: `esc:${esc.id || c.id}`, kind: 'decision', question: esc.reason || c.title, status: 'resolved', created_at: esc.created_at || null, resolved_at: esc.resolved_at || c.updated_at || null, title: c.title });
-    } else if (tag && Array.isArray(c.tags) && c.tags.some((t) => String(t).toLowerCase() === tag)) {
-      out.push({ ...base, id: `tag:${c.id}`, kind: 'action', question: c.title, status: 'open', created_at: c.created_at || c.updated_at || null, updated_at: c.updated_at || null, deadline: c.due || c.dueDate || null });
+      out.push({ ...escBase, status: 'resolved', created_at: esc.created_at || null, resolved_at: esc.resolved_at || c.updated_at || null });
+    }
+    if (tag && Array.isArray(c.tags) && c.tags.some((t) => String(t).toLowerCase() === tag)) {
+      out.push({ ...base, id: `tag:${id}`, thread: OWNER_TAG_THREAD, kind: 'action', question: c.title, status: 'open', created_at: c.created_at || c.updated_at || null, updated_at: c.updated_at || null, deadline: c.due || c.dueDate || null, sources: [{ source: 'live-board', ref: `${id}#${OWNER_TAG_THREAD}` }] });
     }
   }
   return out;

@@ -13,22 +13,41 @@
 // public repositories (see docs/DASHBOARD-ADAPTERS.md); --out inside this
 // repository is refused.
 //
-// Every error that leaves the builder (a feed's source.error in the snapshot,
-// a line on stderr) goes through sanitizeError(): one line, home-directory
-// names replaced with <USER> wherever they appear, JSON excerpts dropped
-// (review round 1).
-import { readFileSync, writeFileSync, statSync } from 'node:fs';
-import { dirname, resolve, relative, isAbsolute } from 'node:path';
+// Every error that goes into a snapshot (a feed's source.error) goes through
+// sanitizeError(): one line, home-directory names replaced with <USER>
+// wherever they appear, JSON excerpts dropped (review round 1). The console
+// gets less: a fixed error code from CLI_ERRORS and counts, never input text,
+// paths or ids (review round 2).
+import { readFileSync, writeFileSync, statSync, lstatSync, realpathSync } from 'node:fs';
+import path, { dirname, resolve, basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import {
   csvObjects, parseDriftReport, applyDriftReport, reviewRowsFromLog,
   findingRowsFromLog, requestsFromStatusLines, branchesFromGit,
 } from '../../src/lib/dash-adapters.js';
-import { validateSnapshot, SNAPSHOT_KIND } from '../../src/lib/dash-schema.js';
+import { validateSnapshot, SNAPSHOT_KIND, DATA_CLASSES } from '../../src/lib/dash-schema.js';
 import { redactText, sanitizeError } from '../../src/lib/dash-redact.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// The only error text the CLI prints. Bounded: no input text, no paths.
+export const CLI_ERRORS = {
+  'bad-argument': 'an argument was not recognized (see --help)',
+  'out-inside-repo': '--out is inside the Kanbantt repository; write snapshots to a private location',
+  'out-unresolvable': '--out could not be resolved to a real path; refused',
+  'config-unreadable': 'the config file could not be read',
+  'config-not-json': 'the config file is not valid JSON',
+  'config-data-class': `the config must set data_class to one of ${DATA_CLASSES.join(', ')}`,
+  'snapshot-refused': 'the validator refused the snapshot',
+  'out-write-failed': 'the snapshot file could not be written',
+  internal: 'the build failed',
+};
+
+// An error that carries one of the codes above.
+export class BuildError extends Error {
+  constructor(code) { super(CLI_ERRORS[code] || CLI_ERRORS.internal); this.code = CLI_ERRORS[code] ? code : 'internal'; }
+}
 
 function args(argv) {
   const out = { git: true };
@@ -39,7 +58,7 @@ function args(argv) {
     else if (a === '--no-git') out.git = false;
     else if (a === '--now') out.now = argv[++i];
     else if (a === '--help' || a === '-h') out.help = true;
-    else throw new Error(`unknown argument: ${a}`);
+    else throw new BuildError('bad-argument');
   }
   return out;
 }
@@ -47,10 +66,48 @@ function args(argv) {
 // Home-directory names never leave the machine, wherever they sit in a string.
 export const redactPath = redactText;
 
-// True when `p` is inside `root` (or is root).
-export function isInside(root, p) {
-  const rel = relative(resolve(root), resolve(p));
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+// True when `p` is inside `root` (or is root), compared by whole path
+// segments: a child named "..private" is inside (review round 2: a prefix
+// test on ".." called it outside). On Windows the comparison ignores case.
+// `P` is the path module (path.win32 or path.posix), injectable for tests.
+export function isInside(root, p, P = path) {
+  const fold = (s) => (P === path.win32 ? s.toLowerCase() : s);
+  const rel = P.relative(fold(P.resolve(root)), fold(P.resolve(p)));
+  if (rel === '') return true;
+  if (P.isAbsolute(rel)) return false;
+  return rel !== '..' && !rel.startsWith(`..${P.sep}`);
+}
+
+// The real location a path refers to: the nearest existing ancestor is
+// resolved through symlinks and junctions, and the parts that do not exist
+// yet are appended. Returns null when the real path cannot be determined
+// (for example a dangling link): the caller must then refuse.
+export function realLocation(p, fs = { lstatSync, realpathSync: realpathSync.native }) {
+  let cur = resolve(p);
+  const rest = [];
+  for (;;) {
+    let exists = false;
+    try { fs.lstatSync(cur); exists = true; } catch (e) { if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') return null; }
+    if (exists) {
+      try { return join(fs.realpathSync(cur), ...rest.reverse()); } catch { return null; }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    rest.push(basename(cur));
+    cur = parent;
+  }
+}
+
+// The --out guard (spec "Private data"): refuse a destination inside this
+// repository, by lexical path and by real path (so a symlink or junction
+// outside the checkout that points into it is caught). If either real path
+// cannot be resolved, refuse. Returns null when allowed, else an error code.
+export function outRefusal(root, out, fs) {
+  if (isInside(root, out)) return 'out-inside-repo';
+  const realRoot = realLocation(root, fs);
+  const realOut = realLocation(out, fs);
+  if (!realRoot || !realOut) return 'out-unresolvable';
+  return isInside(realRoot, realOut) ? 'out-inside-repo' : null;
 }
 
 function git(cwd, argv) {
@@ -86,8 +143,13 @@ function exportTime(base, spec) {
 
 // A feed the config marks "partial": true (an excerpt, a time window) shows as
 // partial, so every count built on it is marked partial too.
+// A source's `covers` lists snapshot TOPICS ("governance", "reviews", ...).
+// A config may override them with `topics`; a list of copies or anything else
+// never becomes a topic list (review round 2: the drift feed's configured
+// copies were written here, so the Governance feed read as missing).
 function source(spec, defaults, fetchedAt, extra = {}) {
-  return { id: spec.id || defaults.id, label: spec.label || defaults.label, mode: 'live', status: spec.partial ? 'partial' : 'ok', covers: spec.covers || defaults.covers, fetched_at: fetchedAt ?? null, stale_after_hours: spec.stale_after_hours ?? defaults.stale_after_hours ?? 24, ...extra };
+  const topics = Array.isArray(spec.topics) && spec.topics.length ? spec.topics : defaults.covers;
+  return { id: spec.id || defaults.id, label: spec.label || defaults.label, mode: 'live', status: spec.partial ? 'partial' : 'ok', covers: topics, fetched_at: fetchedAt ?? null, stale_after_hours: spec.stale_after_hours ?? defaults.stale_after_hours ?? 24, ...extra };
 }
 
 function repoFromClone(r, at, forBranch) {
@@ -139,6 +201,9 @@ function repoFromClone(r, at, forBranch) {
 }
 
 export function buildSnapshot(config, { base = '.', now = new Date().toISOString(), useGit = true } = {}) {
+  // Required, no default (spec "Top level"; review round 2): an unlabeled
+  // config could be synthetic data published without its banner.
+  if (!DATA_CLASSES.includes(config?.data_class)) throw new BuildError('config-data-class');
   const rules = compile(config.component_match);
   const forPacket = matcher(rules, 'packet');
   const forLine = matcher(rules, 'line');
@@ -148,7 +213,7 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
   const sources = [];
   const snap = {
     kind: SNAPSHOT_KIND, schema_version: '1.0', generated_at: now,
-    data_class: config.data_class || 'live', title: config.title || 'System',
+    data_class: config.data_class, title: config.title || 'System',
     revision: config.revision ?? null, owner: config.owner || { id: 'me' },
     groups: config.groups || [], components: config.components || [], edges: config.edges || [],
     requests: [...(config.requests || [])], reviews: [], findings: [],
@@ -162,19 +227,28 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
     try { fn(); sources.push(source(spec, defaults, fetchedAt)); }
     catch (e) { sources.push(source(spec, defaults, fetchedAt, { status: 'error', error: sanitizeError(e) })); }
   };
+  // Drift check (review round 2). Three lists stay distinct:
+  //   - enrollment: `enrolled` in the config (the copies the checker is meant
+  //     to check). Shown as "checked N of M"; never marks a copy verified and
+  //     never clears a condition.
+  //   - observed coverage: copies the checker named in this run (report).
+  //   - feed topics: the source's covers, always ["governance"] unless the
+  //     config sets `topics`.
+  // Copies are verified only with the checker's own run time (report.at).
+  // The feed's fetched_at (its freshness) is the checker's run time, else the
+  // config's fetched_at, else the export file's modification time; never the
+  // builder's clock.
   const dr = inputs.drift_report;
-  let driftAt = dr?.fetched_at || null;
+  let driftAt = dr ? exportTime(base, dr) : null;
   attempt(dr, { id: 'drift-check', label: 'Drift check report', covers: ['governance'], stale_after_hours: 24 }, null, () => {
     const report = parseDriftReport(readText(base, dr.path));
-    // The checker's own run time: from the report, else the config. Never the
-    // builder's clock (review round 1).
-    driftAt = report.at || dr.fetched_at || null;
+    if (report.at) driftAt = report.at;
     snap.governance.documents = applyDriftReport(
       snap.governance.documents.map((d) => ({ ...d, copies: d.copies || [] })),
       report,
-      { at: driftAt, covers: Array.isArray(dr.covers) ? dr.covers : [] },
     );
-    snap.governance.drift_report = { exit: report.exit, exit_name: report.exit_name, at: driftAt, conditions: report.conditions, covered: report.covered, clean: report.clean };
+    const enrolled = Array.isArray(dr.enrolled) ? dr.enrolled.filter((x) => typeof x === 'string' && x) : [];
+    snap.governance.drift_report = { exit: report.exit, exit_name: report.exit_name, at: report.at, conditions: report.conditions, covered: report.covered, enrolled, clean: report.clean };
   });
   if (dr) sources[sources.length - 1].fetched_at = driftAt;
   const rl = inputs.review_log;
@@ -192,7 +266,7 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
       includeText: sl.include_text === true, columns: sl.columns,
     }));
   });
-  if (config.requests?.length) sources.push(source({ id: 'hand-entered', label: 'Requests entered in the builder config', covers: ['requests'] }, {}, config.requests_at || null));
+  if (config.requests?.length) sources.push(source({}, { id: 'hand-entered', label: 'Requests entered in the builder config', covers: ['requests'] }, config.requests_at || null));
   if (useGit) {
     for (const r of inputs.repos || []) {
       attempt({ ...r, id: `git:${r.id}`, label: `Git: ${r.name || r.id}` }, { covers: ['repos'], stale_after_hours: 24 }, now, () => {
@@ -210,33 +284,39 @@ export function describeRefusal(result) {
   return [...counts].map(([c, n]) => `${c} x${n}`).join(', ') || 'unspecified';
 }
 
-function main() {
-  const a = args(process.argv);
-  if (a.help || !a.config || !a.out) {
-    process.stdout.write('usage: build-snapshot.mjs --config <builder.json> --out <snapshot.json> [--no-git] [--now <iso>]\n');
-    process.exit(a.help ? 0 : 2);
+// The CLI. Returns the exit code; writes through `io` so tests can run it
+// without a process exit. Every stderr line is "error <code>: <fixed text>"
+// from CLI_ERRORS, or a validator refusal as error-code counts: never input
+// text, a path or an id (review round 2).
+export function runCli(argv, io = { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s) }, { root = REPO_ROOT, fs } = {}) {
+  const fail = (code, exit = 2, detail = '') => { io.err(`error ${code}: ${CLI_ERRORS[code] || CLI_ERRORS.internal}${detail}\n`); return exit; };
+  try {
+    const a = args(argv);
+    if (a.help || !a.config || !a.out) {
+      io.out('usage: build-snapshot.mjs --config <builder.json> --out <snapshot.json> [--no-git] [--now <iso>]\n');
+      return a.help ? 0 : 2;
+    }
+    const outPath = resolve(a.out);
+    const refusal = outRefusal(root, outPath, fs);
+    if (refusal) return fail(refusal);
+    const cfgPath = resolve(a.config);
+    let text;
+    try { text = readFileSync(cfgPath, 'utf8'); } catch { return fail('config-unreadable'); }
+    let config;
+    try { config = JSON.parse(text); } catch { return fail('config-not-json'); }
+    const snap = buildSnapshot(config, { base: dirname(cfgPath), now: a.now || new Date().toISOString(), useGit: a.git });
+    const result = validateSnapshot(snap);
+    if (!result.ok) return fail('snapshot-refused', 1, ` (${describeRefusal(result)})`);
+    try { writeFileSync(outPath, JSON.stringify(snap, null, 2)); } catch { return fail('out-write-failed', 1); }
+    const bad = snap.sources.filter((s) => s.status !== 'ok');
+    // Counts only: no titles, questions or paths in the console output.
+    io.out(`wrote snapshot: ${snap.components.length} components, ${snap.requests.length} requests, ${snap.reviews.length} review rows, ${snap.repos.length} repos, ${snap.sources.length} sources (${bad.length} not ok), ${result.warnings.length} warnings\n`);
+    return 0;
+  } catch (e) {
+    return fail(e instanceof BuildError ? e.code : 'internal', e instanceof BuildError ? 2 : 1);
   }
-  const outPath = resolve(a.out);
-  if (isInside(REPO_ROOT, outPath)) {
-    process.stderr.write('refused: --out is inside the Kanbantt repository; write snapshots to a private location\n');
-    process.exit(2);
-  }
-  const cfgPath = resolve(a.config);
-  let config;
-  try { config = JSON.parse(readFileSync(cfgPath, 'utf8')); }
-  catch (e) { process.stderr.write(`config not read: ${sanitizeError(e)}\n`); process.exit(2); }
-  const snap = buildSnapshot(config, { base: dirname(cfgPath), now: a.now || new Date().toISOString(), useGit: a.git });
-  const result = validateSnapshot(snap);
-  if (!result.ok) {
-    process.stderr.write(`snapshot refused by the validator: ${describeRefusal(result)}\n`);
-    process.exit(1);
-  }
-  writeFileSync(outPath, JSON.stringify(snap, null, 2));
-  const bad = snap.sources.filter((s) => s.status !== 'ok');
-  // Counts only: no titles, questions or paths in the console output.
-  process.stdout.write(`wrote snapshot: ${snap.components.length} components, ${snap.requests.length} requests, ${snap.reviews.length} review rows, ${snap.repos.length} repos, ${snap.sources.length} sources (${bad.length} not ok), ${result.warnings.length} warnings\n`);
 }
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('build-snapshot.mjs')) {
-  try { main(); } catch (e) { process.stderr.write(`build failed: ${sanitizeError(e)}\n`); process.exit(1); }
+  process.exitCode = runCli(process.argv);
 }

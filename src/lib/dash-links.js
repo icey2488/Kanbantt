@@ -27,10 +27,14 @@ const pickEnum = (v, list, d) => (list.includes(v) ? v : d);
 const pickId = (v) => (typeof v === 'string' && ID_RE.test(v) ? v : null);
 const finite = (n) => typeof n === 'number' && Number.isFinite(n);
 
+// A dashboard link is a fragment whose FIRST parameter is dash= (that is how
+// buildDashHash writes it). A fragment that merely contains "&dash=" further
+// on belongs to something else and is left alone (review round 2: an
+// unrelated "#section&dash=overview" was read, then cleared in full).
 export function parseDashHash(hash) {
   const raw = String(hash || '').replace(/^#/, '');
+  if (!raw.startsWith('dash=')) return null;
   const p = new URLSearchParams(raw);
-  if (!p.has('dash')) return null;
   let view = null;
   const z = p.get('z');
   if (z && /^-?\d+(\.\d+)?,-?\d+(\.\d+)?,-?\d+(\.\d+)?$/.test(z)) {

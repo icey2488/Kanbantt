@@ -49,7 +49,8 @@ export default function ReposView({ snap, now, matches, onOpenComponent }) {
                     <span>{p.title}</span>
                     {p.draft && <Pill>draft</Pill>}
                     <Pill tone={CHECK_TONE[p.checks] || 'neutral'}>checks {p.checks || 'unknown'}</Pill>
-                    {p.reviews && <Muted>{p.reviews.approved || 0} approved, {p.reviews.changes_requested || 0} changes requested</Muted>}
+                    {/* A missing count stays unknown, never 0 (review round 2). */}
+                    {p.reviews && <Muted>{p.reviews.approved ?? '?'} approved, {p.reviews.changes_requested ?? '?'} changes requested</Muted>}
                   </div>
                 ))}
               </div>

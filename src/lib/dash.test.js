@@ -21,6 +21,8 @@ import {
   requestsFromBoard, branchesFromGit, toIso, classifyVerdict, normalizeRevision, artifactOf,
 } from './dash-adapters.js';
 import { VIEW_IDS, BOARD_VIEWS, restoreView } from './views.js';
+import { applyLiveOverlay, uniqueIds } from './dash-overlay.js';
+import { edgeKindsFor } from './dash-graph.js';
 
 const NOW = Date.parse('2026-12-17T18:00:00Z');
 const load = (rev = 1) => {
@@ -220,20 +222,48 @@ test('dedupe: two cards with the same question are never merged; the open one st
   assert.equal(w.duplicatesMerged, 0);
 });
 
-test('dedupe: question matching is a fallback only for rows without a card id, and only when unambiguous', () => {
-  const q = 'Pick the retry policy for the worker pool';
-  const one = dedupeRequests([
-    req({ id: 'card', card_id: 'k1', question: q, created_at: '2026-12-10T00:00:00Z' }),
-    req({ id: 'loose', question: q, created_at: '2026-12-09T00:00:00Z' }),
+// Review round 2, must-fix A1: question text is never an identity.
+test('dedupe: identity-free requests never merge on question text, long or short', () => {
+  for (const q of ['Approve?', 'Pick the retry policy for the worker pool']) {
+    const out = dedupeRequests([
+      req({ id: 'card', card_id: 'k1', question: q, created_at: '2026-12-10T00:00:00Z' }),
+      req({ id: 'loose', question: q, status: 'resolved', resolved_at: '2026-12-11T00:00:00Z' }),
+      req({ id: 'loose2', question: q, created_at: '2026-12-09T00:00:00Z' }),
+    ]);
+    assert.equal(out.length, 3, q);
+    assert.equal(out.find((r) => r.id === 'card').status, 'open', `${q}: a resolved row without an identity closes nothing`);
+  }
+  // The round-2 reproduction: a resolved status-line row with no card id and
+  // the same question as an open card hid the card.
+  const s = validateSnapshot(minimal({
+    requests: [
+      req({ id: 'OPEN', card_id: 'card-7', question: 'Approve the release window for Friday?', created_at: '2026-12-10T00:00:00Z' }),
+      req({ id: 'line:L1', question: 'Approve the release window for Friday?', status: 'resolved', resolved_at: '2026-12-12T00:00:00Z', sources: [{ source: 'status-lines', ref: 'L1' }] }),
+    ],
+  })).snapshot;
+  assert.deepEqual(waitingOnMe(s, NOW).mine.map((r) => r.id), ['OPEN']);
+});
+
+test('dedupe: a shared source identity links rows; two card candidates are ambiguous and merge nothing', () => {
+  const src = [{ source: 'status-lines', ref: 'L9' }];
+  const linked = dedupeRequests([
+    req({ id: 'card', card_id: 'k1', question: 'a', created_at: '2026-12-10T00:00:00Z', sources: src }),
+    req({ id: 'line', question: 'b', status: 'resolved', resolved_at: '2026-12-11T00:00:00Z', sources: src }),
   ]);
-  assert.equal(one.length, 1);
-  assert.equal(one[0].created_at, '2026-12-09T00:00:00.000Z');
+  assert.equal(linked.length, 1);
+  assert.equal(linked[0].status, 'resolved', 'the same source row resolved it');
   const ambiguous = dedupeRequests([
-    req({ id: 'k1', card_id: 'k1', question: q }),
-    req({ id: 'k2', card_id: 'k2', question: q }),
-    req({ id: 'loose', question: q }),
+    req({ id: 'k1', card_id: 'k1', sources: src }),
+    req({ id: 'k2', card_id: 'k2', sources: src }),
+    req({ id: 'line', status: 'resolved', resolved_at: '2026-12-11T00:00:00Z', sources: src }),
   ]);
   assert.equal(ambiguous.length, 3);
+  assert.equal(ambiguous.filter((r) => r.status === 'open').length, 2);
+  const loose = dedupeRequests([
+    req({ id: 'a', sources: [{ source: 's', ref: '1' }] }),
+    req({ id: 'b', sources: [{ source: 's', ref: '1' }], status: 'resolved', resolved_at: '2026-12-11T00:00:00Z' }),
+  ]);
+  assert.equal(loose.length, 1, 'rows without a card id merge on a shared source');
 });
 
 test('dedupe: on equal timestamps the resolved copy wins', () => {
@@ -343,7 +373,7 @@ test('review rounds are keyed by artifact plus normalized revision, not revision
   assert.equal(normalizeRevision('R1'), 'r1');
   assert.equal(normalizeRevision('v1'), 'r1');
   assert.equal(normalizeRevision('Round 1'), 'r1');
-  assert.equal(normalizeRevision('ABCDEF1234567'), 'abcdef1');
+  assert.equal(normalizeRevision('ABCDEF1234567'), 'abcdef1234567', 'full commit identity is kept');
   assert.equal(artifactOf('widget-design-r2-a1b2c3'), 'widget-design');
   const csv = [
     'Date,Packet,Subject,Seat,Verdict,Design round',
@@ -705,13 +735,38 @@ test('drift report applied: only covered copies change, every condition is kept,
   assert.ok(flags.includes('drifted') && flags.includes('pin behind'));
 });
 
-test('drift report: a clean run with no coverage evidence verifies nothing; config coverage counts', () => {
-  const docs = [{ id: 'D', copies: [{ repo: 'r', path: 'p', condition: 'DRIFT', last_verified: '2026-11-01T00:00:00Z' }] }];
+// Review round 2, must-fix A7: enrollment is never evidence.
+test('drift report: a clean run with no per-copy result verifies nothing; config enrollment never does', () => {
+  const docs = [{ id: 'D', copies: [{ repo: 'r', path: 'p', condition: 'DRIFT', last_verified: '2026-11-01T00:00:00Z', diff: '-a\n+b' }] }];
   const clean = parseDriftReport('at: 2026-12-17T08:00:00Z\nexit: 0 (CLEAN)');
   assert.deepEqual(applyDriftReport(docs, clean)[0].copies[0], docs[0].copies[0]);
-  const covered = applyDriftReport(docs, clean, { covers: ['r:p'] })[0].copies[0];
-  assert.equal(covered.condition, null);
-  assert.equal(covered.last_verified, '2026-12-17T08:00:00.000Z');
+  // The old opts.covers / enrolled list is ignored: no clearing, no date.
+  assert.deepEqual(applyDriftReport(docs, clean, { covers: ['r:p'], enrolled: ['r:p'] })[0].copies[0], docs[0].copies[0]);
+  // A checker-emitted CHECKED line does cover it, with the checker's time,
+  // and a clean covered copy also drops its stale diff.
+  const checked = applyDriftReport(docs, parseDriftReport('at: 2026-12-17T08:00:00Z\nCHECKED copy=r:p\nexit: 0 (CLEAN)'))[0].copies[0];
+  assert.equal(checked.condition, null);
+  assert.equal(checked.last_verified, '2026-12-17T08:00:00.000Z');
+  assert.equal('diff' in checked, false);
+  const flags = governanceRows(validateSnapshot(minimal({ governance: { documents: [{ id: 'D', copies: [{ ...checked, pinned_revision: 'a1', current_revision: 'a1' }] }] } })).snapshot, Date.parse('2026-12-17T09:00:00Z'))[0].copies[0].flags;
+  assert.ok(!flags.includes('drifted'), 'no drifted badge from a stale diff');
+});
+
+test('drift report: exit must be an integer 0..255 and exit lines must agree, else a feed failure', () => {
+  const docs = [{ id: 'D', copies: [{ repo: 'r', path: 'p' }] }];
+  for (const text of ['CHECKED copy=r:p\nexit: -1 (CLEAN)', 'CHECKED copy=r:p\nexit: 1.5', 'CHECKED copy=r:p\nexit: 300 (X)', 'CHECKED copy=r:p\nexit: zero', 'CHECKED copy=r:p\nexit: 9 (CONFIG_ERROR)\nexit: 0 (CLEAN)', 'CHECKED copy=r:p\nexit: 0 (CLEAN)\nexit: 0 (DRIFT)']) {
+    const rep = parseDriftReport(text);
+    assert.equal(rep.exit, null, text);
+    assert.throws(() => applyDriftReport(docs, rep), /unreadable|did not complete/, text);
+  }
+  assert.equal(parseDriftReport('exit: 0 (CLEAN)\nexit: 0 (CLEAN)').exit, 0, 'a repeated identical exit line is fine');
+  assert.equal(parseDriftReport('exit: 0').exit, 0, 'the name is optional');
+  // The reader applies the same range check to an imported report.
+  const r = validateSnapshot(minimal({ governance: { drift_report: { exit: 4096, covered: ['a:b', 3], enrolled: 'x' } } }));
+  assert.equal(r.snapshot.governance.drift_report.exit, null);
+  assert.deepEqual(r.snapshot.governance.drift_report.covered, ['a:b']);
+  assert.deepEqual(r.snapshot.governance.drift_report.enrolled, []);
+  assert.ok(r.warnings.some((w) => /not an exit code/.test(w)));
 });
 
 test('drift report: no run time leaves last_verified alone (no clock substituted)', () => {
@@ -758,7 +813,9 @@ test('review log: commit cells with notes and pending verdicts count correctly',
     '2026-12-15 22:30 PT,pkt-r4,not a hash,seat-A,Approve,4',
   ].join('\n');
   const rows = reviewRowsFromLog(csvObjects(csv), { reviewSeats: ['seat-A', 'seat-B'], componentFor: () => 'CMP-B' });
-  assert.deepEqual(rows.map((r) => r.kind), ['review', 'review', 'pending', 'pending', 'pending', 'review']);
+  // A bare "No verdict line" with no finding counts is not evidence of a
+  // completed review (review round 2); "(0 critical)" is.
+  assert.deepEqual(rows.map((r) => r.kind), ['review', 'unclassified', 'pending', 'pending', 'pending', 'review']);
   assert.equal(rows[0].revision, '1a2b3c4');
   assert.equal(rows[5].revision, null, 'free text is not a commit identity');
   assert.equal(rows[5].phase, 'unknown');
@@ -903,7 +960,7 @@ test('App source still declares the four board tabs and render branches (static 
 test('dashboard code holds no network calls; only the shell touches device storage', () => {
   const NET = /\bfetch\(|XMLHttpRequest|WebSocket|navigator\.sendBeacon|EventSource|from 'node:(?:http|https|net|tls|dgram)'/;
   const STORE = /localStorage|sessionStorage|indexedDB/;
-  const libs = ['dash-schema.js', 'dash-derive.js', 'dash-graph.js', 'dash-links.js', 'dash-adapters.js', 'dash-demo.js', 'dash-redact.js'];
+  const libs = ['dash-schema.js', 'dash-derive.js', 'dash-graph.js', 'dash-links.js', 'dash-adapters.js', 'dash-demo.js', 'dash-redact.js', 'dash-overlay.js'];
   for (const f of libs) {
     const src = readFileSync(new URL(`./${f}`, import.meta.url), 'utf8');
     assert.ok(!NET.test(src) && !STORE.test(src), `${f} reaches out`);
@@ -926,10 +983,10 @@ test('sources: a fetch time ahead of the clock is flagged, never a negative age'
 });
 
 // ---- snapshot builder (scripts/dashboard/build-snapshot.mjs) ----
-import { buildSnapshot, redactPath, describeRefusal, isInside } from '../../scripts/dashboard/build-snapshot.mjs';
-import { mkdtempSync, writeFileSync as writeTmp, rmSync, utimesSync } from 'node:fs';
+import { buildSnapshot, redactPath, describeRefusal, isInside, outRefusal, runCli } from '../../scripts/dashboard/build-snapshot.mjs';
+import { mkdtempSync, writeFileSync as writeTmp, rmSync, utimesSync, mkdirSync, symlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve as resolvePath } from 'node:path';
+import path, { join, resolve as resolvePath } from 'node:path';
 
 const withTmp = (fn) => {
   const dir = mkdtempSync(join(tmpdir(), 'dash-build-'));
@@ -945,7 +1002,7 @@ test('builder: home-directory names are redacted from paths', () => {
 
 test('builder: a failed feed records a redacted one-line error, never the home directory', () => {
   const home = process.platform === 'win32' ? 'C:\\Users\\someone-private\\exports\\lines.csv' : '/home/someone-private/exports/lines.csv';
-  const snap = buildSnapshot({ components: [], inputs: { status_lines: { path: home } } }, { base: '.', now: '2026-12-17T00:00:00Z', useGit: false });
+  const snap = buildSnapshot({ data_class: 'live', components: [], inputs: { status_lines: { path: home } } }, { base: '.', now: '2026-12-17T00:00:00Z', useGit: false });
   const src = snap.sources.find((s) => s.id === 'status-lines');
   assert.equal(src.status, 'error');
   assert.ok(!src.error.includes('someone-private'), src.error);
@@ -972,7 +1029,7 @@ test('builder: files become a valid snapshot; a broken feed is an error source, 
   const old = new Date('2026-12-01T00:00:00Z');
   utimesSync(join(dir, 'reviews.csv'), old, old);
   const config = {
-    title: 'Test', owner: { id: 'me' },
+    data_class: 'synthetic', title: 'Test', owner: { id: 'me' },
     components: [{ id: 'CMP-A', name: 'A' }],
     cards: [{ id: 'card-9', title: 'A card' }],
     component_match: [{ component: 'CMP-A', packet: '^cmp-a', card: '^card-9$' }],
@@ -1002,10 +1059,429 @@ test('builder: files become a valid snapshot; a broken feed is an error source, 
 test('builder: a drift checker failure is a feed error and leaves copies unchanged', () => withTmp((dir) => {
   writeTmp(join(dir, 'drift.txt'), 'DRIFT copy=r2:docs/P.md\nexit: 9 (CONFIG_ERROR)\n');
   const copy = { repo: 'r2', path: 'docs/P.md', condition: null, last_verified: '2026-11-01T00:00:00Z' };
-  const snap = buildSnapshot({ governance: { documents: [{ id: 'D', copies: [copy] }] }, inputs: { drift_report: { path: 'drift.txt' } } }, { base: dir, now: '2026-12-17T00:00:00Z', useGit: false });
+  const snap = buildSnapshot({ data_class: 'live', governance: { documents: [{ id: 'D', copies: [copy] }] }, inputs: { drift_report: { path: 'drift.txt' } } }, { base: dir, now: '2026-12-17T00:00:00Z', useGit: false });
   const src = snap.sources.find((s) => s.id === 'drift-check');
   assert.equal(src.status, 'error');
   assert.match(src.error, /CONFIG_ERROR/);
   assert.deepEqual(snap.governance.documents[0].copies[0], copy);
   assert.equal(snap.governance.drift_report, undefined);
 }));
+
+// =====================================================================
+// Review round 2 must-fix and follow-up behavior tests. Section names cite
+// the round-3 packet items (A1..A10, B).
+// =====================================================================
+
+// An object String() cannot convert (JSON allows {"toString": 1}).
+const EVIL = { toString: 1 };
+const isoAt = (ms) => new Date(ms).toISOString();
+
+// ---- A2: render safety ----------------------------------------------------
+
+test('A2 render safety: a snapshot that validates cannot throw in a view', () => {
+  const doc = minimal({
+    revision: { r: 1 },
+    sources: [{ id: 's', status: EVIL, covers: ['requests', 'governance', 'reviews', 'findings', 'repos', 'events'], fetched_at: isoAt(NOW) }, 7],
+    components: [{ id: 'A', name: 'A', tests: { status: 'flaky', at: 'soon', source: { x: 1 }, failed: '2' }, evidence: [{ kind: 'built', at: '2026-12-01T00:00:00Z' }, 'junk'] }],
+    edges: [{ from: 'A', to: 'A', kind: EVIL }],
+    requests: [{ id: 'R', status: EVIL, kind: EVIL, assignee: 'me', card_id: 42, question: 'q?', created_at: '2026-12-16T00:00:00Z', sources: [{ source: 's', ref: 'x' }, 'bad'] }],
+    events: [{ at: '2026-12-17T10:00:00Z', summary: 'no kind' }, { at: '2026-12-17T11:00:00Z', kind: { x: 1 } }, 'junk'],
+    repos: [{ id: 'P', prs: [{ number: 1, state: 'open', reviews: { approved: 'two' } }, { number: 2, state: 'open', reviews: {} }] }],
+    governance: {
+      documents: [
+        { id: 'D', canonical: { revision: 'abc1234' }, approval: { status: 'ratified', unbound: { not: 'a list' }, claimed: { x: 1 } }, copies: [] },
+        { id: 'E', approval: { status: 'draft', unbound: { not: 'a list' }, claimed: 'ratified', raw: { x: 1 } }, copies: [] },
+      ],
+      pointers: [{ repo: 'p1' }, { repo: 'p2', outcome: { x: 1 } }, { repo: 'p3', outcome: 42 }, { repo: 'p4', outcome: ' current ' }],
+      drift_report: { exit: '1', covered: [1] },
+    },
+  });
+  let r;
+  assert.doesNotThrow(() => { r = validateSnapshot(doc); });
+  assert.equal(r.ok, true, r.errors.join());
+  const s = r.snapshot;
+  assert.equal(s.revision, null, 'top-level revision is text or null');
+  assert.equal(validateSnapshot(minimal({ revision: 3 })).snapshot.revision, '3');
+  const [rq] = s.requests;
+  assert.equal(rq.status, 'open');
+  assert.equal(rq.kind, 'decision');
+  assert.equal(rq.card_id, '42', 'a numeric card id is kept as text');
+  assert.equal(rq.sources.length, 1);
+  assert.ok(r.warnings.some((w) => /unknown status \(object\)/.test(w)), 'the warning describes, never converts, the value');
+  // Approval diagnostics come from the validator, never from the import.
+  const [dD, dE] = s.governance.documents;
+  assert.equal(dD.approval.status, 'unknown');
+  assert.ok(Array.isArray(dD.approval.unbound));
+  assert.equal(dD.approval.claimed, 'ratified');
+  assert.equal('unbound' in dE.approval, false);
+  assert.equal('claimed' in dE.approval, false);
+  assert.equal('raw' in dE.approval, false);
+  // Pointer outcome is always text.
+  assert.deepEqual(s.governance.pointers.map((p) => p.outcome), ['VERIFICATION_UNAVAILABLE', 'VERIFICATION_UNAVAILABLE', 'VERIFICATION_UNAVAILABLE', 'CURRENT']);
+  assert.equal(s.governance.drift_report.exit, null);
+  assert.deepEqual(s.governance.drift_report.covered, []);
+  // Component test fields.
+  const c = s.components[0];
+  assert.equal(c.tests.status, 'unknown');
+  assert.equal(c.tests.at, null);
+  assert.equal(c.tests.source, null);
+  assert.equal(c.tests.failed, null);
+  assert.equal(c.evidence.length, 1);
+  // PR review counts: missing or malformed stays null, never 0.
+  assert.deepEqual(s.repos[0].prs.map((p) => p.reviews), [{ approved: null, changes_requested: null }, { approved: null, changes_requested: null }]);
+  // Every expression a view evaluates on these fields runs without throwing.
+  assert.doesNotThrow(() => {
+    for (const d of governanceRows(s, NOW)) {
+      d.approval.status.replace('_', ' ');
+      (d.approval.unbound || []).join(', ');
+      for (const cp of d.copies) if (cp.diff) cp.diff.split('\n');
+    }
+    for (const p of pointerRows(s, NOW)) p.flags.filter((f) => f !== p.outcome.toLowerCase().replace(/_/g, ' '));
+    for (const it of changesSince(s, '2026-12-01T00:00:00Z', NOW).items) it.kind.includes('resolved');
+    waitingOnMe(s, NOW);
+    staleWork(s, NOW);
+    repoRows(s, NOW);
+    sourceHealth(s, NOW);
+    layout(s);
+    for (const comp of s.components) componentSummary(s, comp, NOW);
+  });
+  assert.ok(s.events.every((e) => typeof e.kind === 'string' && e.kind));
+  assert.equal(s.events.length, 2);
+});
+
+test('A2 render safety: a deep acyclic group chain lays out without overflowing, with a warning', () => {
+  const N = 20000;
+  const groups = Array.from({ length: N }, (_, i) => (i ? { id: `g${i}`, parent: `g${i - 1}` } : { id: 'g0' }));
+  const r = validateSnapshot(minimal({ groups, components: [{ id: 'C', group: `g${N - 1}` }] }));
+  assert.equal(r.ok, true, r.errors.join());
+  assert.ok(r.warnings.some((w) => /nested deeper than 24 levels/.test(w)));
+  let L;
+  assert.doesNotThrow(() => { L = layout(r.snapshot); });
+  assert.equal(L.nodes.filter((n) => n.kind === 'group').length, N, 'every group is drawn');
+  assert.ok(L.nodes.some((n) => n.id === 'C'));
+  assert.ok(Math.max(...L.nodes.filter((n) => n.kind === 'group').map((n) => n.depth)) <= 25, 'nesting is bounded');
+  assert.equal(groupAncestors(r.snapshot, `g${N - 1}`).length, N, 'the filter still sees every ancestor');
+  assert.ok(Number.isFinite(L.width) && Number.isFinite(L.height));
+});
+
+test('B validator: skipped malformed list entries are reported, and a non-text group parent warns', () => {
+  const r = validateSnapshot(minimal({
+    groups: [{ id: 'g', parent: 5 }],
+    components: [{ id: 'A', evidence: ['x', { kind: 'built' }], docs: [1] }],
+    reviews: [5], findings: ['x'], events: [3],
+    repos: [{ id: 'P', prs: [1], branches: [{}] }],
+    governance: { documents: [{ id: 'D', copies: [2] }], pointers: ['p'] },
+  }));
+  assert.equal(r.ok, true, r.errors.join());
+  for (const where of ['reviews', 'findings', 'events', 'component A.evidence', 'component A.docs', 'repo P.prs', 'repo P.branches', 'document D.copies', 'governance.pointers']) {
+    assert.ok(r.warnings.some((w) => w.startsWith(`${where}: skipped`)), where);
+  }
+  assert.ok(r.warnings.some((w) => /group g: parent is not text/.test(w)));
+  assert.equal(r.snapshot.groups[0].parent, null);
+});
+
+// ---- A3 / A4: live overlay -------------------------------------------------
+
+test('A3 live overlay: the same esc:<id> in the snapshot and on the board merges by card; the resolved badge closes the imported ask', () => {
+  const base = validateSnapshot(minimal({
+    requests: [req({ id: 'esc:e1', card_id: 'k1', question: 'Approve tool use?', created_at: '2026-12-10T00:00:00Z' })],
+    sources: [{ id: 'live-board', status: 'ok', covers: ['requests'], fetched_at: isoAt(NOW) }],
+  })).snapshot;
+  const out = applyLiveOverlay(base, { cards: [{ id: 'k1', badge: { kind: 'escalation', id: 'e1', status: 'approved' }, updated_at: '2026-12-12T00:00:00Z' }], ownerTag: 'needs-me', now: NOW });
+  const live = out.sources.filter((s) => s.id === 'live-board');
+  assert.equal(live.length, 1, 'one live-board source, the imported one replaced');
+  assert.equal(live[0].status, 'ok');
+  assert.equal(new Set(out.requests.map((x) => x.id)).size, out.requests.length);
+  assert.ok(out.requests.some((x) => x.id === 'live:esc:e1'));
+  const w = waitingOnMe(out, NOW);
+  assert.equal(w.mine.length, 0, 'the approved badge closed the imported ask');
+  assert.ok(w.resolved.some((x) => x.card_id === 'k1'));
+  assert.deepEqual(uniqueIds([{ id: 'a' }, { id: 'live:a' }], [{ id: 'a' }, { id: 'a' }]).map((x) => x.id), ['live:a:2', 'live:a:3']);
+});
+
+test('A3 live overlay: reconnecting and error paths keep exactly one live-board source', () => {
+  const base = validateSnapshot(minimal({ requests: [req({ id: 'R1', question: 'q' })], sources: [{ id: 'live-board', status: 'ok', covers: ['requests'] }] })).snapshot;
+  const waiting = applyLiveOverlay(base, { cards: [], active: false, now: NOW });
+  assert.deepEqual(waiting.sources.filter((s) => s.id === 'live-board').map((s) => s.status), ['missing']);
+  const failing = () => ({ ok: false, errors: ['boom at C:\\Users\\someone-private\\x'] });
+  const err = applyLiveOverlay(base, { cards: [{ id: 'k1', tags: ['needs-me'] }], now: NOW }, failing);
+  const src = err.sources.filter((s) => s.id === 'live-board');
+  assert.equal(src.length, 1);
+  assert.equal(src[0].status, 'error');
+  assert.ok(!src[0].error.includes('someone-private'));
+  assert.deepEqual(err.requests.map((x) => x.id), ['R1'], 'the snapshot stays as imported');
+});
+
+test('A4 live board: a resolved escalation and the owner tag on one card are two asks; the resolution never clears the tag ask', () => {
+  const card = { id: 'k9', title: 'Follow up on the rollout', tags: ['needs-me'], badge: { kind: 'escalation', id: 'e9', status: 'approved' }, updated_at: '2026-12-12T00:00:00Z' };
+  assert.deepEqual(requestsFromBoard([card]).map((x) => [x.id, x.status, x.thread || null]), [['esc:e9', 'resolved', null], ['tag:k9', 'open', 'owner-tag']]);
+  const imported = req({ id: 'tag:k9', card_id: 'k9', thread: 'owner-tag', kind: 'action', question: 'Follow up on the rollout', created_at: '2026-12-01T00:00:00Z' });
+  const base = validateSnapshot(minimal({ requests: [imported] })).snapshot;
+  const withTag = waitingOnMe(applyLiveOverlay(base, { cards: [card], now: NOW }), NOW);
+  assert.deepEqual(withTag.mine.map((x) => [x.card_id, x.kind]), [['k9', 'action']]);
+  const noTag = waitingOnMe(applyLiveOverlay(base, { cards: [{ ...card, tags: [] }], now: NOW }), NOW);
+  assert.deepEqual(noTag.mine.map((x) => x.id), ['tag:k9'], 'the resolved escalation did not close the imported owner-tag ask');
+});
+
+// ---- A5: ratification evidence ------------------------------------------
+
+test('A5 ratification needs nonblank evidence and revision and an ISO date-time with a zone', () => {
+  const doc = (approval) => validateSnapshot(minimal({ governance: { documents: [{ id: 'D', canonical: { repo: 'r', path: 'P.md', revision: '2222222' }, approval, copies: [] }] } })).snapshot.governance.documents[0].approval;
+  const full = { status: 'ratified', document_id: 'D', revision: '2222222', at: '2026-12-01T09:30:00Z', evidence: 'record R-1' };
+  for (const at of ['2026-12-01T09:30:00Z', '2026-12-01T09:30Z', '2026-12-01T09:30:00.123+01:00']) assert.equal(doc({ ...full, at }).status, 'ratified', at);
+  const cases = {
+    'whitespace evidence': [{ evidence: '   ' }, 'evidence reference'],
+    'whitespace revision': [{ revision: '  ' }, 'exact revision'],
+    'year only': [{ at: '2026' }, 'decision date'],
+    'date without time': [{ at: '2026-12-01' }, 'decision date'],
+    'time without zone': [{ at: '2026-12-01T09:30' }, 'decision date'],
+    'not a date': [{ at: 'yesterday' }, 'decision date'],
+  };
+  for (const [label, [patch, missing]] of Object.entries(cases)) {
+    const ap = doc({ ...full, ...patch });
+    assert.equal(ap.status, 'unknown', label);
+    assert.ok(ap.unbound.includes(missing), `${label}: ${ap.unbound}`);
+  }
+});
+
+// ---- A6: data_class -----------------------------------------------------
+
+test('A6 builder: data_class must be set explicitly and validly in the config; there is no default', () => {
+  for (const dc of [undefined, '', 'LIVE', 'real', 1]) {
+    assert.throws(() => buildSnapshot({ data_class: dc }, { useGit: false, now: '2026-12-17T00:00:00Z' }), (e) => e.code === 'config-data-class', String(dc));
+  }
+  const snap = buildSnapshot({ data_class: 'synthetic' }, { useGit: false, now: '2026-12-17T00:00:00Z' });
+  assert.equal(snap.data_class, 'synthetic');
+  assert.equal(validateSnapshot(snap).ok, true);
+});
+
+// ---- A7: drift coverage, builder side -----------------------------------
+
+test('A7 builder: enrollment, observed coverage and feed topics stay distinct', () => withTmp((dir) => {
+  writeTmp(join(dir, 'drift.txt'), 'at: 2026-12-16T22:00:00Z\nCHECKED copy=r2:a.md\nexit: 0 (CLEAN)\n');
+  const config = {
+    data_class: 'live',
+    governance: { documents: [{ id: 'D', copies: [
+      { repo: 'r2', path: 'a.md', condition: 'DRIFT', last_verified: '2026-11-01T00:00:00Z' },
+      { repo: 'r3', path: 'b.md', condition: 'DRIFT', last_verified: '2026-11-01T00:00:00Z' },
+    ] }] },
+    inputs: { drift_report: { path: 'drift.txt', enrolled: ['r2:a.md', 'r3:b.md'], covers: ['r2:a.md', 'r3:b.md'] } },
+  };
+  const snap = buildSnapshot(config, { base: dir, now: '2026-12-17T00:00:00Z', useGit: false });
+  const [checked, enrolledOnly] = snap.governance.documents[0].copies;
+  assert.equal(checked.condition, null);
+  assert.equal(checked.last_verified, '2026-12-16T22:00:00.000Z');
+  assert.equal(enrolledOnly.condition, 'DRIFT', 'enrollment does not clear a condition');
+  assert.equal(enrolledOnly.last_verified, '2026-11-01T00:00:00Z', 'enrollment does not verify');
+  assert.deepEqual(snap.sources.find((s) => s.id === 'drift-check').covers, ['governance'], 'copies never become feed topics');
+  const hand = buildSnapshot({ data_class: 'live', requests: [{ id: 'H1' }] }, { useGit: false, now: '2026-12-17T00:00:00Z' });
+  assert.deepEqual(hand.sources.find((s) => s.id === 'hand-entered').covers, ['requests']);
+  const custom = buildSnapshot({ ...config, inputs: { drift_report: { ...config.inputs.drift_report, topics: ['governance', 'events'] } } }, { base: dir, now: '2026-12-17T00:00:00Z', useGit: false });
+  assert.deepEqual(custom.sources.find((s) => s.id === 'drift-check').covers, ['governance', 'events'], 'topics is the only override');
+  assert.deepEqual(snap.governance.drift_report.covered, ['r2:a.md']);
+  assert.deepEqual(snap.governance.drift_report.enrolled, ['r2:a.md', 'r3:b.md']);
+  const v = validateSnapshot(snap);
+  assert.equal(v.ok, true, v.errors.join());
+  assert.notEqual(feedState(v.snapshot, 'governance', Date.parse('2026-12-17T00:00:00Z')).state, 'missing');
+}));
+
+// ---- A8: review rows ----------------------------------------------------
+
+test('A8 review log: dates are read before retries; an unreadable row never turns a later valid row into a retry', () => {
+  const csv = [
+    'Date,Packet,Commit,Seat,Verdict',
+    'not a date,cmp-impl,abc1234,seat-A,Approve',
+    '12/10/2026 10:00:00,cmp-impl,abc1234,seat-A,Approve',
+    'also bad,cmp-impl,abc1234,Job,Done',
+  ].join('\n');
+  const rows = reviewRowsFromLog(csvObjects(csv), { reviewSeats: ['seat-A'], componentFor: () => 'CMP-A' });
+  assert.deepEqual(rows.map((x) => x.kind), ['unclassified', 'review'], 'the review row is a review; the undated job row is dropped');
+  assert.equal(rows[0].reason, 'unreadable date');
+  const snap = validateSnapshot(minimal({ sources: reviewFeed(), components: [{ id: 'CMP-A' }], reviews: rows })).snapshot;
+  const r = reviewRounds(snap, 'CMP-A', NOW);
+  assert.equal(r.implementation, 1);
+  assert.equal(r.partial.implementation, true);
+  assert.ok(r.partial_reasons.implementation.includes('review row with an unreadable date'));
+});
+
+test('A8 review log: the retry key includes the phase', () => {
+  const csv = [
+    'Date,Artifact,Packet,Commit,Subject,Seat,Verdict',
+    '12/1/2026 10:00:00,widget,widget-design,abc1234,Design review,seat-A,Approve',
+    '12/2/2026 10:00:00,widget,widget-impl,abc1234,Implementation review,seat-A,Approve',
+  ].join('\n');
+  const rows = reviewRowsFromLog(csvObjects(csv), { reviewSeats: ['seat-A'] });
+  assert.deepEqual(rows.map((x) => [x.phase, x.kind]), [['design', 'review'], ['implementation', 'review']]);
+});
+
+test('A8 verdicts: "Failed ..." runner or transport failures are errors, not reviews', () => {
+  for (const v of ['Failed (timeout)', 'Failed: runner crashed', 'Failed - 502', 'Failed with a connection error', 'failed']) assert.equal(classifyVerdict(v), 'error', v);
+  assert.equal(classifyVerdict('Fail'), 'review');
+  assert.equal(classifyVerdict('No verdict line'), 'unclassified');
+  assert.equal(classifyVerdict('No verdict line', { hasCounts: true }), 'review');
+});
+
+test('A8 rounds: a review naming a component not in the snapshot marks that phase partial, with a warning', () => {
+  const r = validateSnapshot(minimal({
+    sources: reviewFeed(),
+    components: [{ id: 'A' }],
+    reviews: [{ id: 'x', component: 'GHOST', kind: 'review', phase: 'design', revision: 'r1', artifact: 'w', at: isoAt(NOW - 3600000) }],
+  }));
+  assert.ok(r.warnings.some((w) => /names a component not in this snapshot/.test(w)));
+  const rounds = reviewRounds(r.snapshot, 'A', NOW);
+  assert.deepEqual(rounds.partial, { design: true, implementation: false });
+});
+
+test('A8 rounds: imported rows use the adapter revision rule; full commit identity is kept', () => {
+  const at = (h) => isoAt(NOW - h * 3600000);
+  const row = (extra) => ({ component: 'A', kind: 'review', at: at(5), ...extra });
+  const s = validateSnapshot(minimal({
+    sources: reviewFeed(),
+    components: [{ id: 'A' }],
+    reviews: [
+      row({ id: '1', phase: 'design', artifact: 'w', revision: 'R1', seat: 'a' }),
+      row({ id: '2', phase: 'design', artifact: 'w', revision: 'Round 1', seat: 'b' }),
+      row({ id: '3', phase: 'design', artifact: 'w', revision: '1', seat: 'c', at: null }),
+      row({ id: '4', phase: 'implementation', revision: 'abc1234aaaa0000', seat: 'a' }),
+      row({ id: '5', phase: 'implementation', revision: 'ABC1234AAAA0000', seat: 'b' }),
+      row({ id: '6', phase: 'implementation', revision: 'abc1234bbbb0000', seat: 'a' }),
+      row({ id: '7', phase: 'implementation', revision: 'abc1234a', seat: 'c' }),
+    ],
+  })).snapshot;
+  const r = reviewRounds(s, 'A', NOW);
+  assert.equal(r.design, 1, '"R1", "Round 1" and "1" are one revision');
+  assert.equal(r.design_rounds[0].seats.length, 3);
+  assert.equal(r.implementation, 2, 'two commits that share 7 hex digits are two rounds; a unique short hash joins its commit');
+  assert.equal(r.partial.implementation, false);
+  const withAmbiguous = { ...s, reviews: [...s.reviews, { id: '8', component: 'A', kind: 'review', phase: 'implementation', revision: 'abc1234', seat: 'd', at: at(1) }] };
+  const amb = reviewRounds(withAmbiguous, 'A', NOW);
+  assert.equal(amb.implementation, 2, 'an ambiguous short hash adds no round');
+  assert.equal(amb.partial.implementation, true);
+  // first_at is the earliest readable time even when the first row has none.
+  const late = { ...s, reviews: [row({ id: 'n', phase: 'design', artifact: 'z', revision: 'r1', seat: 'a', at: null }), row({ id: 'm', phase: 'design', artifact: 'z', revision: 'r1', seat: 'b', at: at(2) })] };
+  assert.equal(reviewRounds(late, 'A', NOW).design_rounds[0].first_at, at(2));
+});
+
+test('B review log: phase words are whole words, and an implementation word wins', () => {
+  const csv = [
+    'Date,Packet,Commit,Seat,Verdict',
+    '12/1/2026 10:00:00,redesign-impl,1111111,seat-A,Approve',
+    '12/1/2026 10:00:00,design-system-impl,2222222,seat-A,Approve',
+    '12/1/2026 10:00:00,widget-design,,seat-A,Approve',
+    '12/1/2026 10:00:00,redesigned-widget,3333333,seat-A,Approve',
+  ].join('\n');
+  assert.deepEqual(reviewRowsFromLog(csvObjects(csv), { reviewSeats: ['seat-A'] }).map((x) => x.phase), ['implementation', 'implementation', 'design', 'implementation']);
+});
+
+// ---- A9: redaction and bounded CLI errors --------------------------------
+
+test('A9 redaction: user names with spaces, lowercase /users/, UNC shares in both slash styles, bare CR', () => {
+  const cases = [
+    ["open 'C:\\Users\\Sample Person\\exports\\a.csv'", "open 'C:\\Users\\<USER>\\exports\\a.csv'"],
+    ['C:\\Users\\Sample Person\\x', 'C:\\Users\\<USER>\\x'],
+    ['open "/Users/Sample Person/x"', 'open "/Users/<USER>/x"'],
+    ['/users/someone/x', '/users/<USER>/x'],
+    ['\\\\host\\C$\\Users\\someone\\x', '\\\\host\\C$\\Users\\<USER>\\x'],
+    ['\\\\host\\Users\\someone\\x', '\\\\host\\Users\\<USER>\\x'],
+    ['//host/C$/Users/someone/x', '//host/C$/Users/<USER>/x'],
+    ['//host/Users/someone/x', '//host/Users/<USER>/x'],
+    ['file:///C:/Users/someone/x', 'file:///C:/Users/<USER>/x'],
+  ];
+  for (const [input, want] of cases) assert.equal(redactText(input), want, input);
+  assert.ok(!redactText('cannot open C:\\Users\\Sample Person').includes('Person'), 'unquoted with no separator after the name');
+  assert.equal(sanitizeError('line one\rline two /home/someone/x'), 'line one');
+  assert.equal(sanitizeError('a\u2028b'), 'a');
+  assert.equal(sanitizeError({ message: EVIL }), 'unknown error');
+});
+
+test('A9 builder CLI: errors are fixed codes, never input text, paths or ids', () => withTmp((dir) => {
+  const run = (argv) => {
+    const o = { out: '', err: '' };
+    const code = runCli(['node', 'build-snapshot.mjs', ...argv], { out: (s) => { o.out += s; }, err: (s) => { o.err += s; } });
+    return { code, ...o };
+  };
+  const bad = run(['--private-name-arg']);
+  assert.equal(bad.code, 2);
+  assert.match(bad.err, /^error bad-argument: /);
+  assert.ok(!bad.err.includes('private-name-arg'));
+  const out = join(dir, 'out', 'snap.json');
+  const missing = run(['--config', join(dir, 'someone-private', 'cfg.json'), '--out', out]);
+  assert.match(missing.err, /^error config-unreadable: /);
+  assert.ok(!missing.err.includes('someone-private') && !missing.err.includes(dir));
+  writeTmp(join(dir, 'bad.json'), '{"title": "private-project-name", oops}');
+  const notJson = run(['--config', join(dir, 'bad.json'), '--out', out]);
+  assert.match(notJson.err, /^error config-not-json: /);
+  assert.ok(!notJson.err.includes('private-project-name'));
+  writeTmp(join(dir, 'noclass.json'), JSON.stringify({ title: 'private-project-name' }));
+  const noClass = run(['--config', join(dir, 'noclass.json'), '--out', out]);
+  assert.equal(noClass.code, 2);
+  assert.match(noClass.err, /^error config-data-class: /);
+  assert.equal(existsSync(out), false, 'nothing written');
+  writeTmp(join(dir, 'dup.json'), JSON.stringify({ data_class: 'synthetic', components: [{ id: 'PRIVATE-ID' }, { id: 'PRIVATE-ID' }] }));
+  const refused = run(['--config', join(dir, 'dup.json'), '--out', out, '--no-git']);
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /^error snapshot-refused: .*duplicate-id:component x1/);
+  assert.ok(!refused.err.includes('PRIVATE-ID'));
+  const inside = run(['--config', join(dir, 'dup.json'), '--out', join(resolvePath(new URL('../..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..private', 'x.json')]);
+  assert.match(inside.err, /^error out-inside-repo: /);
+}));
+
+// ---- A10: --out guard ------------------------------------------------------
+
+test('A10 --out guard: whole-segment containment, case-insensitive on Windows', () => {
+  assert.equal(isInside('/r', '/r/..private/x', path.posix), true, 'a child named ..private is inside');
+  assert.equal(isInside('/r', '/r/...', path.posix), true);
+  assert.equal(isInside('/r', '/r/../x', path.posix), false);
+  assert.equal(isInside('/r', '/r', path.posix), true);
+  assert.equal(isInside('/r', '/rx/y', path.posix), false);
+  assert.equal(isInside('C:\\Repo', 'c:\\repo\\snap.json', path.win32), true);
+  assert.equal(isInside('C:\\Repo', 'C:\\Repo2\\x', path.win32), false);
+  assert.equal(isInside('C:\\Repo', 'D:\\Repo\\x', path.win32), false);
+});
+
+test('A10 --out guard: a link outside the repository that points into it is refused; an unresolvable path is refused', (t) => withTmp((dir) => {
+  const root = join(dir, 'root');
+  mkdirSync(join(root, 'sub'), { recursive: true });
+  assert.equal(outRefusal(root, join(dir, 'elsewhere', 'snap.json')), null);
+  assert.equal(outRefusal(root, join(root, 'sub', 'snap.json')), 'out-inside-repo');
+  const fsDenied = { lstatSync: () => ({}), realpathSync: () => { const e = new Error('denied'); e.code = 'EACCES'; throw e; } };
+  assert.equal(outRefusal(root, join(dir, 'elsewhere', 'snap.json'), fsDenied), 'out-unresolvable');
+  const link = join(dir, 'link');
+  try { symlinkSync(join(root, 'sub'), link, 'junction'); } catch { t.skip('cannot create a link in this environment'); return; }
+  assert.equal(outRefusal(root, join(link, 'snap.json')), 'out-inside-repo');
+  assert.equal(outRefusal(root, join(link, 'new-dir', 'snap.json')), 'out-inside-repo');
+}));
+
+// ---- B: links, map, status lines ------------------------------------------
+
+test('B links: only a fragment that starts with dash= is a dashboard link; others are left alone', () => {
+  assert.equal(parseDashHash('#section&dash=overview'), null);
+  const calls = [];
+  assert.equal(clearDashHash({ hash: '#section&dash=overview', pathname: '/', search: '' }, { state: null, replaceState: (...a) => calls.push(a) }), false);
+  assert.equal(calls.length, 0);
+  assert.equal(parseDashHash('#dash=repos').tab, 'repos');
+});
+
+test('B map: the default (All) trace never follows an unknown-kind edge', () => {
+  const s = validateSnapshot(minimal({ components: [{ id: 'A' }, { id: 'B' }, { id: 'C' }], edges: [{ from: 'A', to: 'B', kind: 'telemetry' }, { from: 'A', to: 'C', kind: 'data' }] })).snapshot;
+  const k = edgeKindsFor('all');
+  assert.ok(k.draw.includes('unknown'), 'drawn in All');
+  assert.ok(!k.trace.includes('unknown'), 'never traced');
+  assert.deepEqual(trace(s, 'A', 'downstream', k.trace), ['C']);
+  assert.deepEqual(trace(s, 'A', 'downstream', [...k.trace, 'unknown']), ['C'], 'even when a caller asks for it');
+  assert.deepEqual(edgeKindsFor('data'), { draw: ['data'], trace: ['data'] });
+});
+
+test('B status lines: values are trimmed, blank column names are ignored, and "None of ..." is a real ask', () => {
+  const rows = [
+    { Timestamp: '2026-12-13 10:00', Line: ' line-a ', 'Waiting on owner': 'Pick A or B' },
+    { Timestamp: '2026-12-13 11:00', Line: 'line-a', 'Waiting on owner': '' },
+  ];
+  const r = requestsFromStatusLines(rows, { includeText: true });
+  assert.equal(r.length, 1, '"line-a " and "line-a" are one line');
+  assert.equal(r[0].status, 'resolved');
+  const viaEmpty = requestsFromStatusLines(rows, { includeText: true, columns: { line: '', time: ['  '] } });
+  assert.equal(viaEmpty.length, 1, 'an empty override keeps the default column');
+  const none = requestsFromStatusLines(csvObjects('Timestamp,Line,Waiting on owner\n2026-12-13 10:00,L1,None of the options work; pick C\n2026-12-13 10:00,L2,None pending\n'), { includeText: true });
+  assert.deepEqual(none.map((x) => [x.id, x.status]), [['line:L1', 'open']]);
+});
