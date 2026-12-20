@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import { createMcpConnection, reconcileSpineModel } from './mcp-connection.js';
 import { createMCPProvider } from './spine-mcp-provider.js';
 import { createMcpTestServer } from './spine-mcp-test-server.js';
+import { tagCatalogNotice, visibleBoardCardIds } from './spine-tag-read-status.js';
 
 const COLUMNS = [{ id: 'todo', name: 'To Do', color: 'textDim', order: 'a' }];
 const CARDS = [
@@ -45,34 +46,79 @@ function manualScheduler() {
   };
 }
 
-/** A fake provider whose board_get returns { board, kanbantt_schema_version, ...ref.extras }. */
+const boardResult = (extras) => ({ board: { columns: COLUMNS, tags: [{ id: 'needs-erick' }] }, kanbantt_schema_version: 1, ...extras });
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+/**
+ * A fake provider whose board_get returns { board, kanbantt_schema_version, ...ref.extras }.
+ * Controls (all optional, read per call):
+ *  - ref.gates: an array → each getBoard parks on a new deferred pushed there, so a
+ *    test decides when (and with what) each in-flight poll's board_get resolves;
+ *  - ref.fail: true → getBoard raises an 'unreachable' fatal through onFatal (like
+ *    the real provider's call() choke point) and throws;
+ *  - ref.archivedCards: extra cards card_list returns only for include_archived.
+ */
 function fakeProviderFactory(ref) {
-  return () => ({
+  return (hooks = {}) => ({
     async connect() {
       return { server: { name: 'Fake' }, capabilities: { canWrite: false, escalations: false, artifacts: false, columns: false, tags: false, realtime: false } };
     },
-    async getBoard() { return { board: { columns: COLUMNS, tags: [{ id: 'needs-erick' }] }, kanbantt_schema_version: 1, ...ref.extras }; },
-    async list() { return { cards: CARDS.map((c) => ({ ...c })), sync_token: 't' }; },
+    async getBoard() {
+      if (ref.fail) {
+        const err = Object.assign(new Error('fake unreachable'), { fatalKind: 'unreachable' });
+        if (typeof hooks.onFatal === 'function') hooks.onFatal(err);
+        throw err;
+      }
+      if (Array.isArray(ref.gates)) {
+        const d = deferred();
+        ref.gates.push(d);
+        return d.promise;
+      }
+      return boardResult(ref.extras);
+    },
+    async list({ includeArchived } = {}) {
+      const extra = includeArchived ? (ref.archivedCards || []) : [];
+      return { cards: [...CARDS, ...extra].map((c) => ({ ...c })), sync_token: 't' };
+    },
     disconnect() {},
   });
 }
 
-async function connectFake(extras) {
-  const ref = { extras };
+async function connectFake(extras, { archivedCards, showArchived = false } = {}) {
+  const ref = { extras, archivedCards, showArchived };
   const sched = manualScheduler();
   const models = [];
+  // `held` mirrors App.jsx's spineModel: applyModel is wired as
+  // setSpineModel(prev => reconcileSpineModel(prev, next)).
+  const view = { held: null };
   const conn = createMcpConnection({
     config: { data_source: 'mcp', mcp: { url: 'http://fake.test/mcp' } },
     makeProvider: fakeProviderFactory(ref),
-    applyModel: (m) => { models.push(m); },
+    applyModel: (m) => { models.push(m); view.held = reconcileSpineModel(view.held, m); },
     schedule: sched.schedule,
     cancel: sched.cancel,
+    includeArchived: () => ref.showArchived,
   });
   const st = await conn.connect();
-  return { conn, st, sched, models, ref };
+  return { conn, st, sched, models, ref, view };
 }
 
-const KEYS = ['tag_catalog_incomplete', 'tag_read_skipped', 'tag_read_skipped_unidentified'];
+/**
+ * What App.jsx renders from a held model (KBT-SC-S5): the notice built with the
+ * board's visible card set, and the "tags not read" marker set (the notice's
+ * markIds; empty when there is no notice).
+ */
+function rendered(model, showArchived) {
+  const notice = model ? tagCatalogNotice(model, visibleBoardCardIds(model.cards, showArchived)) : null;
+  return { notice, marked: notice ? [...notice.markIds].sort() : [] };
+}
+
+const KEYS = ['tag_catalog_incomplete', 'tag_read_skipped', 'tag_read_skipped_unidentified', 'tag_read_details_dropped'];
 const pick = (m) => Object.fromEntries(KEYS.filter((k) => k in m).map((k) => [k, m[k]]));
 
 /* ---------------- fake provider: raw keys → validated model ---------------- */
@@ -116,6 +162,111 @@ test('a later complete poll drops the keys (the notice clears on its own)', asyn
   assert.equal(models.length, 2);
   assert.deepEqual(pick(models[1]), {});
   conn.disconnect();
+});
+
+/* ---------------- KBT-SC-S1: only the newest started poll publishes ---------------- */
+
+test('overlapping polls: newer complete poll B finishes first, older incomplete poll A later → A is NOT applied', async () => {
+  const { conn, models, ref, view } = await connectFake({});
+  assert.equal(models.length, 1, 'first paint');
+  ref.gates = [];
+  const pollA = conn.pollNow();   // e.g. the scheduled poll, in flight
+  const pollB = conn.pollNow();   // e.g. the "Show archived" toggle's nudge
+  assert.equal(ref.gates.length, 2, 'both polls are waiting on board_get');
+
+  ref.gates[1].resolve(boardResult({}));   // B (newer) returns a complete catalog, first
+  await pollB;
+  assert.equal(models.length, 2);
+  assert.deepEqual(pick(models[1]), {});
+
+  ref.gates[0].resolve(boardResult({ tag_catalog_incomplete: true, tag_read_skipped: ['c2'] }));  // A (older), last
+  await pollA;
+  assert.equal(models.length, 2, 'the superseded poll A did not call applyModel');
+  assert.deepEqual(pick(view.held), {}, 'the model ends complete');
+  assert.deepEqual(rendered(view.held, false), { notice: null, marked: [] });
+  assert.equal(conn.getState().provider, 'mcp', 'no degrade');
+  conn.disconnect();
+});
+
+test('overlapping polls finishing in start order → A is still superseded, newer B publishes', async () => {
+  const { conn, models, ref, view } = await connectFake({});
+  ref.gates = [];
+  const pollA = conn.pollNow();
+  const pollB = conn.pollNow();
+  ref.gates[0].resolve(boardResult({}));
+  await pollA;
+  assert.equal(models.length, 1, 'A finished first but B had already started, so A does not publish');
+  ref.gates[1].resolve(boardResult({ tag_catalog_incomplete: true, tag_read_skipped: ['c2'] }));
+  await pollB;
+  assert.equal(models.length, 2);
+  assert.deepEqual(pick(view.held), { tag_catalog_incomplete: true, tag_read_skipped: ['c2'] }, 'the newest poll wins');
+  conn.disconnect();
+});
+
+/* ---------------- KBT-SC-S5: what App.jsx renders from, across polls ---------------- */
+
+test('rendered: incomplete poll → notice + marker; later complete poll → no notice, no marked cards', async () => {
+  const { conn, sched, ref, view } = await connectFake({ tag_catalog_incomplete: true, tag_read_skipped: ['c2', 'ghost'] });
+  const before = rendered(view.held, false);
+  assert.ok(before.notice);
+  assert.deepEqual(before.notice.skipped.onBoard.items, ['c2']);
+  assert.deepEqual(before.notice.skipped.notOnBoard.items, ['ghost']);
+  assert.deepEqual(before.marked, ['c2']);
+  ref.extras = {};
+  assert.ok(await sched.fireNext());
+  assert.deepEqual(rendered(view.held, false), { notice: null, marked: [] });
+  conn.disconnect();
+});
+
+test('rendered: a supplied list with every entry malformed → "details could not be shown", not the 2c line', async () => {
+  const { conn, view } = await connectFake({ tag_catalog_incomplete: true, tag_read_skipped_unidentified: [{ rowid: 1, id_repr: 'x' }] });
+  assert.deepEqual(pick(view.held), { tag_catalog_incomplete: true, tag_read_details_dropped: true });
+  const { notice } = rendered(view.held, false);
+  assert.equal(notice.unread, null);
+  assert.ok(notice.dropped);
+  conn.disconnect();
+});
+
+test('rendered: archived skipped card retained by reconcile is "not on the board" once Show archived is off (KBT-SC-S2)', async () => {
+  const ARCH = { id: 'a1', title: 'Old', column_id: 'todo', archived_at: '2026-12-01T00:00:00Z' };
+  const { conn, ref, view } = await connectFake(
+    { tag_catalog_incomplete: true, tag_read_skipped: ['a1', 'c2'] },
+    { archivedCards: [ARCH], showArchived: true },
+  );
+  let r = rendered(view.held, true);
+  assert.deepEqual(r.notice.skipped.onBoard.items, ['a1', 'c2'], 'Show archived on: the archived card is on the board');
+  assert.deepEqual(r.marked, ['a1', 'c2']);
+
+  ref.showArchived = false;          // the toggle, then its nudged poll (default fetch)
+  await conn.pollNow();
+  assert.ok(view.held.cards.some((c) => c.id === 'a1'), 'purge guard keeps the archived card in the model');
+  r = rendered(view.held, false);
+  assert.deepEqual(r.notice.skipped.onBoard.items, ['c2']);
+  assert.deepEqual(r.notice.skipped.notOnBoard.items, ['a1'], 'hidden archived card is not on the board');
+  assert.deepEqual(r.marked, ['c2'], 'and is not marked');
+  conn.disconnect();
+});
+
+test('rendered: through a reconnect — last incomplete model kept while reconnecting, cleared by the first complete poll after', async () => {
+  const { conn, sched, ref, view } = await connectFake({ tag_catalog_incomplete: true, tag_read_skipped: ['c2'] });
+  const warn = console.warn;
+  console.warn = () => {};   // the tolerated strikes log a warning each
+  try {
+    ref.fail = true;
+    for (let i = 0; i < 3 && !conn.isReconnecting(); i += 1) assert.ok(await sched.fireNext());
+    assert.equal(conn.isReconnecting(), true, 'strike limit reached → reconnecting');
+    assert.equal(conn.getState().provider, 'mcp', 'board keeps last-known data');
+    assert.deepEqual(rendered(view.held, false).marked, ['c2'], 'last model still rendered while reconnecting');
+
+    ref.fail = false;
+    ref.extras = {};
+    assert.ok(await sched.fireNext(), 'the backoff reconnect fires');
+    assert.equal(conn.isReconnecting(), false);
+    assert.deepEqual(rendered(view.held, false), { notice: null, marked: [] });
+  } finally {
+    console.warn = warn;
+    conn.disconnect();
+  }
 });
 
 test('reconcileSpineModel: keys follow the NEW model (carried when present, gone when absent)', () => {
