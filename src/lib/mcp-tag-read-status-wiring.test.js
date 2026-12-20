@@ -18,7 +18,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createMcpConnection, reconcileSpineModel } from './mcp-connection.js';
+import { createMcpConnection, reconcileSpineModel, AUTH_REJECTED_INDICATOR } from './mcp-connection.js';
 import { createMCPProvider } from './spine-mcp-provider.js';
 import { createMcpTestServer } from './spine-mcp-test-server.js';
 import { tagCatalogNotice, visibleBoardCardIds } from './spine-tag-read-status.js';
@@ -58,6 +58,8 @@ function deferred() {
 
 /** Resolve a gate with this to make that parked board_get fail as unreachable. */
 const FAIL = Symbol('fail-unreachable');
+/** Resolve a gate with this to make that parked board_get fail with a 401 ('auth' fatal). */
+const FAIL_AUTH = Symbol('fail-auth');
 
 /**
  * A fake provider whose board_get returns { board, kanbantt_schema_version, ...ref.extras }.
@@ -70,15 +72,17 @@ const FAIL = Symbol('fail-unreachable');
  *  - ref.fail: true → getBoard raises an 'unreachable' fatal through onFatal (like
  *    the real provider's call() choke point) and throws;
  *  - ref.archivedCards: extra cards card_list returns only for include_archived.
- * opFatal() simulates a user-initiated op (a write) failing as unreachable.
+ * opFatal() simulates a user-initiated op (a write) failing as unreachable; opAuth()
+ * the same op failing with a 401.
  */
 function fakeProviderFactory(ref) {
   return (hooks = {}) => {
-    const unreachable = () => {
-      const err = Object.assign(new Error('fake unreachable'), { fatalKind: 'unreachable' });
+    const fatal = (kind) => {
+      const err = Object.assign(new Error(`fake ${kind}`), { fatalKind: kind });
       if (typeof hooks.onFatal === 'function') hooks.onFatal(err);
       throw err;
     };
+    const unreachable = () => fatal('unreachable');
     const p = {
       async connect() {
         return { server: { name: 'Fake' }, capabilities: { canWrite: false, escalations: false, artifacts: false, columns: false, tags: false, realtime: false } };
@@ -90,6 +94,7 @@ function fakeProviderFactory(ref) {
           ref.gates.push(d);
           const out = await d.promise;
           if (out === FAIL) unreachable();
+          if (out === FAIL_AUTH) fatal('auth');
           return out;
         }
         return boardResult(ref.extras);
@@ -99,6 +104,7 @@ function fakeProviderFactory(ref) {
         return { cards: [...CARDS, ...extra].map((c) => ({ ...c })), sync_token: 't' };
       },
       async opFatal() { unreachable(); },
+      async opAuth() { fatal('auth'); },
       disconnect() {},
     };
     (ref.providers ||= []).push(p);
@@ -351,6 +357,59 @@ test('KBT-SC2-S2 (kept): a user-op unreachable on the new provider still falls b
   await tickA;
   assert.equal(conn.getState().provider, 'local', 'the late retired poll does not revive anything');
   assert.equal(conn.isPolling(), false);
+  conn.disconnect();
+});
+
+/* ------- KBT-SC3-S2: a retired provider's late 401 never touches the replacement ------- */
+
+test('KBT-SC3-S2: the retired provider\'s poll A fails with a late 401 after the replacement is live → replacement stays connected and polling', async () => {
+  const { conn, sched, models, ref, tickA, gateA } = await reconnectWhileAPending();
+  const before = { st: conn.getState(), models: models.length };
+  gateA.resolve(FAIL_AUTH);
+  await quietly(() => tickA);
+  const st = conn.getState();
+  assert.deepEqual(st, before.st, 'no state change: not auth-rejected, still connected');
+  assert.equal(st.provider, 'mcp');
+  assert.notEqual(st.indicator, AUTH_REJECTED_INDICATOR);
+  assert.equal(conn.getProvider(), ref.providers[1], 'the replacement is still the provider');
+  assert.deepEqual(sched.pendingMs(), [5000], 'its poll timer is still armed');
+  assert.ok(await sched.fireNext(), 'and the replacement keeps polling');
+  assert.equal(models.length, before.models + 1, 'its next snapshot painted');
+  assert.equal(conn.getState().provider, 'mcp');
+  conn.disconnect();
+});
+
+test('KBT-SC3-S2: a late 401 from a user op on the retired provider → ignored; the current provider\'s 401 → auth rejected at once, as before', async () => {
+  const { conn, sched, ref } = await reconnectWhileAPending();
+  const before = conn.getState();
+  await assert.rejects(ref.providers[0].opAuth());
+  assert.deepEqual(conn.getState(), before, 'retired provider\'s 401: no state change');
+  assert.deepEqual(sched.pendingMs(), [5000]);
+
+  await assert.rejects(ref.providers[1].opAuth());
+  const st = conn.getState();
+  assert.equal(st.provider, 'local');
+  assert.equal(st.authRejected, true);
+  assert.equal(st.indicator, AUTH_REJECTED_INDICATOR);
+  assert.equal(st.error.code, 'auth');
+  assert.equal(conn.isPolling(), false, 'poll loop stopped');
+  assert.equal(conn.isReconnecting(), false, 'no retry loop');
+  assert.equal(conn.getProvider(), null);
+  assert.deepEqual(sched.pendingMs(), [], 'no timers at all');
+  conn.disconnect();
+});
+
+test('KBT-SC3-S2: the current provider\'s POLL fails with a 401 → auth rejected at once, as before', async () => {
+  const { conn, sched, ref } = await connectFake({});
+  ref.gates = [];
+  const tick = sched.fireNext();
+  ref.gates[0].resolve(FAIL_AUTH);
+  await quietly(() => tick);
+  const st = conn.getState();
+  assert.equal(st.provider, 'local');
+  assert.equal(st.indicator, AUTH_REJECTED_INDICATOR);
+  assert.equal(conn.isPolling(), false);
+  assert.deepEqual(sched.pendingMs(), []);
   conn.disconnect();
 });
 
