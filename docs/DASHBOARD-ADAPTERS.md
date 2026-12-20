@@ -81,8 +81,8 @@ exit: 1 (DRIFT)
   revision, `recorded_sha` the revision the copy's manifest records (its
   pin), `copy_sha` the copy's own content revision. This is the form the
   drift-check tool is being changed to emit, one line per clean copy; that
-  change is in claunker-ops, not yet merged, and is under review
-  separately. This reader does not depend on the order of the keys. A
+  change is in the drift-check tool's own repository, not yet merged,
+  and is under review separately. This reader does not depend on the order of the keys. A
   `CHECKED copy=repo:path` line without the revision keys (an older export)
   is still accepted: the copy counts as covered and checked, but it can
   never show "in step" (below). A revision value that is not a commit hash
