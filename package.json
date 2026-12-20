@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "spike:server": "node spike/mcp-server.mjs",
     "test": "node --test \"src/lib/*.test.js\"",
-    "probe": "node src/lib/parity-receipt-write.mjs"
+    "probe": "node src/lib/parity-receipt-write.mjs",
+    "build:dashboard-preview": "vite build --config vite.dashboard-preview.config.js && node scripts/dashboard/inline-preview.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

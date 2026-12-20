@@ -38,3 +38,6 @@ dist-ssr
 credentials*.json
 client_secret*.json
 service-account*.json
+
+# dashboard preview build
+dist-dashboard-preview
