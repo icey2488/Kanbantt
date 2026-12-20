@@ -2118,7 +2118,6 @@ test('R5-2 in step is bound to the revisions the checker compared: matching, mis
     'older export: no revision keys': run('CHECKED copy=r:p'),
     'only canonical_sha given': run(checkedLine({ recorded_sha: null, copy_sha: null })),
     'a revision that is not a hash': run(checkedLine({ canonical_sha: 'main' })),
-    'the line names another document': run(checkedLine({ doc: 'src:OTHER.md' })),
     'two CHECKED lines that disagree': run([checkedLine(), checkedLine({ recorded_sha: X40 })]),
     'the snapshot pins another revision now': run(checkedLine(), r5copy({ pinned_revision: X40 })),
     'two full hashes that share a prefix': run(checkedLine(), r5copy(), { ...canon, revision: `${C40.slice(0, 39)}9` }),
@@ -2130,6 +2129,9 @@ test('R5-2 in step is bound to the revisions the checker compared: matching, mis
     assert.ok(flags.every((f) => f === REVISION_UNBOUND || f === 'pin behind'), `${label}: ${flags.join()}`);
   }
   assert.equal(unbound['older export: no revision keys'].copies[0].evidence_revisions, null);
+  // A line naming another document changes nothing on this copy (review
+  // round 6 moved document matching before any change; see R6-3).
+  assert.deepEqual(run(checkedLine({ doc: 'src:OTHER.md' })).copies[0], r5copy());
   // A short hash in the snapshot matches the full hash it abbreviates (and a
   // short pin is not "behind" a longer form of the same hash).
   assert.deepEqual(copyFlags([run(checkedLine(), r5copy({ pinned_revision: P40.slice(0, 7) }), { ...canon, revision: C40.slice(0, 10) })]), []);
@@ -2264,10 +2266,265 @@ test('R5 builder: conflicted and future-dated copies are recorded in drift_repor
   assert.deepEqual([snap.governance.drift_report.conflicted, snap.governance.documents[0].copies[0].conditions], [['r:p'], ['DRIFT']]);
   const v = validateSnapshot(snap);
   assert.equal(v.ok, true, v.errors.join());
-  assert.ok(v.warnings.some((w) => /disagreed with evidence of the same time for 1 copy/.test(w)), v.warnings.join());
+  assert.ok(v.warnings.some((w) => /disagreed with, or could not be ordered against, evidence of the same time for 1 copy/.test(w)), v.warnings.join());
   writeTmp(join(dir, 'ahead.txt'), `at: 2026-12-18T00:00:00Z\n${checkedLine()}\nexit: 0 (CLEAN)\n`);
   const ahead = buildSnapshot(cfg('ahead.txt'), { base: dir, now: '2026-12-17T09:00:00Z', useGit: false });
   assert.deepEqual(ahead.governance.drift_report.future, ['r:p']);
   assert.equal(ahead.governance.documents[0].copies[0].future_verified, '2026-12-18T00:00:00.000Z');
   assert.ok(validateSnapshot(ahead).warnings.some((w) => /dated in the future; it verified none of 1 copy/.test(w)));
 }));
+
+// ---- Round 6 ---------------------------------------------------------------
+
+import { COPY_CONDITIONS, UNRECOGNIZED_CONDITION, conflictNote } from './dash-derive.js';
+import { DRIFT_STATE_FIELDS, carryDriftState } from './dash-adapters.js';
+
+// A copy whose current CHECKED evidence is bound: in step unless something
+// else is wrong.
+const R6_REVS = { doc: 'src:POLICY.md', canonical_sha: C40, recorded_sha: P40, copy_sha: X40 };
+const r6bound = (extra = {}) => r5copy({ last_verified: T0, evidence_at: T0, evidence_revisions: R6_REVS, ...extra });
+const r6rows = (docs, now = R5_NOW) => {
+  const v = validateSnapshot(minimal({ governance: { documents: docs } }));
+  assert.equal(v.ok, true, v.errors.join());
+  return { rows: governanceRows(v.snapshot, now), warnings: v.warnings, snapshot: v.snapshot };
+};
+
+test('R6-1 a condition the reader does not recognize is flagged on the copy and never in step', () => {
+  assert.deepEqual(copyFlags(r5doc([r6bound()])), [], 'the baseline copy is in step');
+  // Sol's reproduction: current, bound evidence and conditions ["NEW_CONDITION"].
+  const { rows } = r6rows(r5doc([r6bound({ conditions: ['NEW_CONDITION'] })]));
+  const c = rows[0].copies[0];
+  assert.deepEqual([c.flags, c.unrecognized_conditions], [[UNRECOGNIZED_CONDITION], ['NEW_CONDITION']]);
+  assert.ok(rows[0].flags.includes(UNRECOGNIZED_CONDITION), 'the document carries the flag too');
+  // The legacy single `condition` field, beside known ones, and lowercase text.
+  assert.ok(copyFlags(r5doc([r6bound({ condition: 'SOMETHING_ELSE' })])).includes(UNRECOGNIZED_CONDITION));
+  const mixed = r6rows(r5doc([r6bound({ conditions: ['DRIFT', 'brand_new'] })])).rows[0].copies[0];
+  assert.ok(mixed.flags.includes('drifted') && mixed.flags.includes(UNRECOGNIZED_CONDITION), mixed.flags.join());
+  assert.deepEqual(mixed.unrecognized_conditions, ['BRAND_NEW']);
+  // Every known copy condition is recognized, in any case.
+  for (const name of COPY_CONDITIONS) {
+    for (const text of [name, name.toLowerCase()]) {
+      const f = copyFlags(r5doc([r6bound({ conditions: [text] })]));
+      assert.ok(!f.includes(UNRECOGNIZED_CONDITION) && f.length > 0, `${text}: ${f.join()}`);
+    }
+  }
+  // Through the adapter: a dated run reports a new condition name for the copy.
+  const applied = applyDriftReport(r5doc([r5copy()]), parseDriftReport(driftText('NEW_CONDITION doc=src:POLICY.md copy=r:p detail=x', T0, 1)), { now: R5_NOW });
+  assert.deepEqual(applied[0].copies[0].conditions, ['NEW_CONDITION']);
+  assert.deepEqual(copyFlags(applied), [UNRECOGNIZED_CONDITION]);
+  // The view tones the flag as bad and names the conditions (static check).
+  const view = readFileSync(new URL('../dashboard/GovernanceView.jsx', import.meta.url), 'utf8');
+  assert.match(view, /\[UNRECOGNIZED_CONDITION\]: 'bad'/);
+  assert.match(view, /unrecognized_conditions\.join/);
+});
+
+test('R6-2 rebuild: the full applied drift state is carried forward, so an ignored older export changes nothing', () => withTmp((dir) => {
+  const now = '2026-12-17T09:00:00Z';
+  writeTmp(join(dir, 'drift1.txt'), `at: ${T0}\nDRIFT doc=src:POLICY.md copy=r:p\nMISSING_COPY doc=src:POLICY.md copy=r:q\nexit: 1 (DRIFT)\n`);
+  writeTmp(join(dir, 'drift2.txt'), `at: ${T0}\n${checkedLine()}\nexit: 0 (CLEAN)\n`);
+  const older = '2026-12-16T08:00:00Z';
+  writeTmp(join(dir, 'older.txt'), `at: ${older}\n${checkedLine()}\n${checkedLine().replace('copy=r:p', 'copy=r:q')}\nexit: 0 (CLEAN)\n`);
+  const base = { data_class: 'live', governance: { documents: r5doc([r5copy({ diff: '-a\n+b' }), r5copy({ path: 'q' })]) } };
+  const build = (inputs, config = base) => buildSnapshot({ ...config, inputs }, { base: dir, now, useGit: false });
+  // Build 1: DRIFT on r:p, MISSING_COPY on r:q.
+  const snap1 = build({ drift_report: { path: 'drift1.txt' } });
+  writeTmp(join(dir, 'snap1.json'), JSON.stringify(snap1));
+  // Build 2 from build 1: a CHECKED at the same instant disagrees with the DRIFT.
+  const snap2 = build({ previous_snapshot: { path: 'snap1.json' }, drift_report: { path: 'drift2.txt' } });
+  writeTmp(join(dir, 'snap2.json'), JSON.stringify(snap2));
+  const state = (snap) => {
+    const v = validateSnapshot(JSON.parse(JSON.stringify(snap)));
+    assert.equal(v.ok, true, v.errors.join());
+    const copies = v.snapshot.governance.documents[0].copies;
+    return {
+      fields: JSON.parse(JSON.stringify(copies.map((c) => Object.fromEntries(DRIFT_STATE_FIELDS.filter((f) => c[f] !== undefined).map((f) => [f, c[f]]))))),
+      flags: governanceRows(v.snapshot, R5_NOW)[0].copies.map((c) => c.flags),
+    };
+  };
+  const before = state(snap2);
+  assert.ok(before.flags[0].includes('drifted') && before.flags[0].includes('evidence conflicted'), before.flags[0].join());
+  assert.ok(before.flags[1].includes('missing'), before.flags[1].join());
+  assert.deepEqual([before.fields[0].diff, before.fields[0].evidence_conflict, before.fields[1].present], ['-a\n+b', 'conflicted', false]);
+  // Build 3 from build 2 with an older export: ignored for both copies, state unchanged.
+  const snap3 = build({ previous_snapshot: { path: 'snap2.json' }, drift_report: { path: 'older.txt' } });
+  assert.deepEqual([...snap3.governance.drift_report.ignored].sort(), ['r:p', 'r:q']);
+  assert.deepEqual(state(snap3), before, 'builder carry: the state and the flags are unchanged');
+  // The documented manual procedure: copy every DRIFT_STATE_FIELDS field of
+  // each copy from the last snapshot into the config. Same result.
+  const manual = { ...base, governance: { documents: r5doc(base.governance.documents[0].copies.map((c, i) => {
+    const next = { ...c };
+    for (const f of DRIFT_STATE_FIELDS) delete next[f];
+    return { ...next, ...before.fields[i] };
+  })) } };
+  const snap4 = build({ drift_report: { path: 'older.txt' } }, manual);
+  assert.deepEqual([...snap4.governance.drift_report.ignored].sort(), ['r:p', 'r:q']);
+  assert.deepEqual(state(snap4), before, 'manual carry: the state and the flags are unchanged');
+  // Without the carried state the older export is applied: the guard above is real.
+  const bare = state(build({ drift_report: { path: 'older.txt' } }));
+  assert.ok(!bare.flags[0].includes('drifted'), bare.flags[0].join());
+  // A previous snapshot that cannot be read or does not validate stops the build.
+  writeTmp(join(dir, 'broken.json'), '{ not json');
+  writeTmp(join(dir, 'wrong-kind.json'), JSON.stringify({ ...snap2, kind: 'something-else' }));
+  for (const p of ['broken.json', 'wrong-kind.json', 'absent.json', '']) {
+    assert.throws(() => build({ previous_snapshot: { path: p }, drift_report: { path: 'older.txt' } }), (e) => e.code === 'previous-unreadable', p);
+  }
+}));
+
+test('R6-2 carryDriftState: every state field is carried or removed; newer config evidence and unmatched copies are kept', () => {
+  const prevCopy = {
+    repo: 'r', path: 'p', pinned_revision: 'old-pin', condition: 'DRIFT', conditions: ['DRIFT'], drift_detail: [{ condition: 'DRIFT', copy: 'r:p' }],
+    diff: '-a\n+b', present: false, last_verified: null, previous_verified: T0, evidence_at: T0, future_verified: '2026-12-18T00:00:00.000Z',
+    evidence_revisions: null, evidence_conflict: 'ambiguous',
+  };
+  const cfgCopy = r5copy({ evidence_revisions: R6_REVS, required: false });
+  const { documents, carried } = carryDriftState(r5doc([cfgCopy, r5copy({ path: 'other' })]), [{ id: 'D', copies: [prevCopy] }, { id: 'E', copies: [{ repo: 'r', path: 'other', condition: 'DRIFT' }] }]);
+  const c = documents[0].copies[0];
+  for (const f of DRIFT_STATE_FIELDS) assert.deepEqual(c[f], prevCopy[f], f);
+  assert.deepEqual([c.pinned_revision, c.required], [P40, false], 'definitions come from the config');
+  assert.deepEqual(documents[0].copies[1], r5copy({ path: 'other' }), 'a copy of another document is not matched');
+  assert.deepEqual(carried, ['D r:p']);
+  // A field the previous copy lacks is removed from the config copy.
+  const dropped = carryDriftState(r5doc([r5copy({ diff: 'stale', evidence_conflict: 'conflicted' })]), r5doc([r5copy({ conditions: [] })])).documents[0].copies[0];
+  assert.deepEqual(['diff' in dropped, 'evidence_conflict' in dropped, dropped.conditions], [false, false, []]);
+  // Config evidence strictly newer than the previous snapshot's is kept.
+  const newer = r5copy({ evidence_at: '2026-12-17T08:30:00Z', last_verified: '2026-12-17T08:30:00Z', conditions: [] });
+  assert.deepEqual(carryDriftState(r5doc([newer]), r5doc([prevCopy])).documents[0].copies[0], newer);
+});
+
+test('R6-3 document matching comes before any change: a CHECKED or condition naming another document changes nothing on this copy', () => {
+  // Sol's reproduction: DRIFT and a diff on the src:POLICY.md copy, then a newer CHECKED for src:OTHER.md.
+  const drifted = r5copy({ condition: 'DRIFT', conditions: ['DRIFT'], diff: '-a\n+b', last_verified: T0, evidence_at: T0 });
+  const later = '2026-12-17T08:30:00Z';
+  const foreign = applyDriftReport(r5doc([drifted]), parseDriftReport(driftText(checkedLine({ doc: 'src:OTHER.md' }), later)), { now: R5_NOW })[0];
+  assert.deepEqual(foreign.copies[0], drifted);
+  assert.ok(copyFlags([foreign]).includes('drifted'));
+  // A condition line for another document does not attach either.
+  const otherDrift = applyDriftReport(r5doc([r6bound()]), parseDriftReport(driftText('DRIFT doc=src:OTHER.md copy=r:p', later, 1)), { now: R5_NOW })[0];
+  assert.deepEqual(otherDrift.copies[0], r6bound());
+  // Two documents with a copy at the same path: only the named document's copy changes.
+  const both = [
+    { id: 'A', canonical: canon, copies: [drifted] },
+    { id: 'B', canonical: { repo: 'src', path: 'OTHER.md', revision: C40 }, copies: [drifted] },
+  ];
+  const [a, b] = applyDriftReport(both, parseDriftReport(driftText(checkedLine({ doc: 'src:OTHER.md' }), later)), { now: R5_NOW });
+  assert.deepEqual(a.copies[0], drifted);
+  assert.deepEqual([b.copies[0].conditions, b.copies[0].last_verified, 'diff' in b.copies[0]], [[], '2026-12-17T08:30:00.000Z', false]);
+  // A doc that is present but blank, or not text in a report object, names no document.
+  const blank = applyDriftReport(r5doc([drifted]), parseDriftReport(driftText(checkedLine({ doc: '' }), later)), { now: R5_NOW })[0];
+  assert.deepEqual(blank.copies[0], drifted);
+  const objectDoc = applyDriftReport(r5doc([drifted]), { exit: 0, at: later, covered: ['r:p'], checked: [{ copy: 'r:p', doc: { id: 'x' }, canonical_sha: C40, recorded_sha: P40 }] }, { now: R5_NOW })[0];
+  assert.deepEqual(objectDoc.copies[0], drifted);
+  // A report object's `covered` list does not stand in for a line naming another document.
+  const listed = applyDriftReport(r5doc([drifted]), { exit: 0, at: later, covered: ['r:p'], checked: [{ copy: 'r:p', doc: 'src:OTHER.md' }] }, { now: R5_NOW })[0];
+  assert.deepEqual(listed.copies[0], drifted);
+  // A line with no doc still applies (older exports), and so does the matching doc.
+  const docless = applyDriftReport(r5doc([drifted]), parseDriftReport(driftText('CHECKED copy=r:p', later)), { now: R5_NOW })[0];
+  assert.deepEqual(docless.copies[0].conditions, []);
+  const mine = applyDriftReport(r5doc([drifted]), parseDriftReport(driftText(checkedLine(), later)), { now: R5_NOW })[0];
+  assert.deepEqual(copyFlags([mine]), []);
+});
+
+test('R6-4 a supplied but malformed evidence document id invalidates the binding, on every reading', () => {
+  for (const doc of [{ id: 'src:POLICY.md' }, '', '   ', 5, ['src:POLICY.md']]) {
+    const { rows, warnings, snapshot } = r6rows(r5doc([r6bound({ evidence_revisions: { ...R6_REVS, doc } })]));
+    assert.deepEqual(rows[0].copies[0].flags, [REVISION_UNBOUND], JSON.stringify(doc));
+    assert.ok(warnings.some((w) => /evidence_revisions\.doc is blank or not text/.test(w)), JSON.stringify(doc));
+    const stored = snapshot.governance.documents[0].copies[0].evidence_revisions;
+    assert.deepEqual([stored.doc, stored.doc_invalid], [null, true]);
+    // A JSON round trip and a second validation keep the marker.
+    const again = validateSnapshot(JSON.parse(JSON.stringify(snapshot)));
+    assert.equal(again.snapshot.governance.documents[0].copies[0].evidence_revisions.doc_invalid, true);
+    assert.deepEqual(governanceRows(again.snapshot, R5_NOW)[0].copies[0].flags, [REVISION_UNBOUND]);
+  }
+  // The reader refuses a malformed doc read directly, without the validator.
+  const d = { canonical: canon };
+  assert.equal(revisionBound(d, { pinned_revision: P40, evidence_revisions: { ...R6_REVS, doc: { id: 'x' } } }), false);
+  assert.equal(revisionBound(d, { pinned_revision: P40, evidence_revisions: { ...R6_REVS, doc: '' } }), false);
+  // An omitted doc, and the matching one, still bind.
+  assert.equal(revisionBound(d, { pinned_revision: P40, evidence_revisions: { ...R6_REVS, doc: undefined } }), true);
+  assert.equal(revisionBound(d, { pinned_revision: P40, evidence_revisions: R6_REVS }), true);
+});
+
+test('R6-5 full revisions that disagree with each other fail the binding even when each matches the short pin', () => {
+  const short = C40.slice(0, 7);
+  const A = short.padEnd(40, 'a');
+  const B = short.padEnd(40, 'b');
+  const doc = (canonRev) => ({ canonical: { ...canon, revision: canonRev } });
+  const copy = (pin, canonical_sha, recorded_sha) => ({ pinned_revision: pin, evidence_revisions: { doc: 'src:POLICY.md', canonical_sha, recorded_sha } });
+  // Sol's reproduction: a short canonical revision and pin, two different full hashes.
+  assert.equal(revisionBound(doc(short), copy(short, A, B)), false);
+  assert.deepEqual(copyFlags(r5doc([r6bound({ pinned_revision: short, evidence_revisions: { ...R6_REVS, canonical_sha: A, recorded_sha: B } })], { ...canon, revision: short })), [REVISION_UNBOUND]);
+  // A full pin that disagrees with the full canonical_sha, both extending the short canonical revision.
+  assert.equal(revisionBound(doc(short), copy(B, A, B)), false);
+  // When the full revisions agree, the short forms still bind.
+  assert.equal(revisionBound(doc(short), copy(short, A, A)), true);
+  assert.deepEqual(copyFlags(r5doc([r6bound({ pinned_revision: short, evidence_revisions: { ...R6_REVS, canonical_sha: A, recorded_sha: A } })], { ...canon, revision: short })), []);
+  // A pin that is really behind: the checker's two revisions differ as the snapshot's do. Bound, and flagged pin behind.
+  assert.equal(revisionBound({ canonical: canon }, copy(X40, C40, X40)), true);
+  assert.deepEqual(copyFlags(r5doc([r6bound({ pinned_revision: X40, evidence_revisions: { ...R6_REVS, recorded_sha: X40 } })])), ['pin behind']);
+});
+
+test('R6-6 the future-time cutoff is compared at full precision in the reader and the adapter', () => {
+  const limitIso = new Date(R5_NOW + FUTURE_TOLERANCE_MS).toISOString(); // 09:05:00.000Z
+  const past = limitIso.replace('.000Z', '.000000001Z'); // one nanosecond past the limit
+  assert.equal(isIsoDateTime(past), true);
+  // The reader: one nanosecond past the limit is a future check time; the limit itself is not.
+  const at = (v) => copyFlags(r5doc([r6bound({ last_verified: v, evidence_at: v })]));
+  assert.ok(at(past).includes('future check time') && at(past).includes('unverified'), at(past).join());
+  assert.deepEqual(at(limitIso), []);
+  const evidenceOnly = copyFlags(r5doc([r6bound({ evidence_at: past })]));
+  assert.ok(evidenceOnly.includes('future check time'), evidenceOnly.join());
+  // The adapter: a stored time one nanosecond past the limit never becomes the cutoff.
+  const stuck = r5copy({ condition: 'DRIFT', conditions: ['DRIFT'], last_verified: past, evidence_at: past });
+  const ignored = [];
+  const fixed = applyDriftReport(r5doc([stuck]), parseDriftReport(driftText(checkedLine(), '2026-12-17T08:30:00Z')), { now: R5_NOW, ignored })[0];
+  assert.deepEqual(ignored, []);
+  assert.deepEqual([fixed.copies[0].conditions, fixed.copies[0].evidence_at], [[], '2026-12-17T08:30:00.000Z']);
+  // A stored time exactly at the limit is still a valid cutoff.
+  const atLimit = r5copy({ condition: 'DRIFT', conditions: ['DRIFT'], last_verified: limitIso, evidence_at: limitIso });
+  const kept = [];
+  applyDriftReport(r5doc([atLimit]), parseDriftReport(driftText(checkedLine(), '2026-12-17T08:30:00Z')), { now: R5_NOW, ignored: kept });
+  assert.deepEqual(kept, ['r:p']);
+});
+
+test('R6-7 the drift card and the reader warning do not call an undecidable order a disagreement', () => {
+  assert.equal(conflictNote(1), 'disagreed with, or could not be ordered against, same-time evidence for 1 copy (problems kept)');
+  assert.match(conflictNote(2), /for 2 copies/);
+  // The ambiguous case end to end: agreeing results in an undecidable order.
+  const fine = '2026-12-17T08:00:00.0009Z';
+  const conflicted = [];
+  const docs = applyDriftReport(r5doc([r6bound({ last_verified: fine, evidence_at: fine })]), parseDriftReport(driftText(checkedLine(), '2026-12-17T08:00:00.000Z')), { now: R5_NOW, conflicted });
+  assert.equal(docs[0].copies[0].evidence_conflict, 'ambiguous');
+  const v = validateSnapshot(minimal({ governance: { documents: docs, drift_report: { exit: 0, at: '2026-12-17T08:00:00.000Z', conflicted } } }));
+  assert.ok(v.warnings.some((w) => /disagreed with, or could not be ordered against, evidence of the same time for 1 copy/.test(w)), v.warnings.join());
+  const view = readFileSync(new URL('../dashboard/GovernanceView.jsx', import.meta.url), 'utf8');
+  assert.match(view, /conflictNote\(rep\.conflicted\.length\)/);
+  assert.doesNotMatch(view, /disagreed with same-time evidence/);
+});
+
+test('R6-8 drift-check outputs: DRIFT reason=pin not on canonical attaches to the copy; REMOTE_MISMATCH repo=<repo> attaches to none', () => {
+  // An unreachable pin is DRIFT with a reason.
+  const pin = parseDriftReport(driftText('DRIFT doc=src:POLICY.md copy=r:p reason=pin not on canonical', T0, 1));
+  assert.deepEqual([pin.conditions[0].condition, pin.conditions[0].reason, pin.conditions[0].copy], ['DRIFT', 'pin not on canonical', 'r:p']);
+  const pinned = applyDriftReport(r5doc([r6bound()]), pin, { now: R5_NOW })[0];
+  const pc = pinned.copies[0];
+  assert.deepEqual([pc.conditions, pc.drift_detail[0].reason], [['DRIFT'], 'pin not on canonical']);
+  const pf = copyFlags([pinned]);
+  assert.ok(pf.includes('drifted') && !pf.includes(UNRECOGNIZED_CONDITION), pf.join());
+  // A copy repo with the wrong origin is REMOTE_MISMATCH repo=<repo>: a report condition on no copy.
+  const remote = parseDriftReport(driftText(['REMOTE_MISMATCH repo=r', checkedLine()], T0, 7));
+  assert.deepEqual([remote.exit, remote.conditions.length, remote.conditions[0].repo, remote.conditions[0].copy], [7, 1, 'r', undefined]);
+  const rdocs = applyDriftReport(r5doc([r5copy()]), remote, { now: R5_NOW });
+  assert.deepEqual([rdocs[0].copies[0].conditions, rdocs[0].copies[0].condition], [[], null]);
+  assert.ok(!copyFlags(rdocs).includes(UNRECOGNIZED_CONDITION));
+  const rep = validateSnapshot(minimal({ governance: { documents: rdocs, drift_report: remote } })).snapshot.governance.drift_report;
+  assert.deepEqual([rep.outcome, driftReportLabel(rep)], ['conditions', 'exit 7: REMOTE_MISMATCH']);
+  // Alone, with no CHECKED line, it changes no copy.
+  const alone = applyDriftReport(r5doc([r6bound()]), parseDriftReport(driftText('REMOTE_MISMATCH repo=r', T0, 7)), { now: R5_NOW });
+  assert.deepEqual(alone[0].copies[0], r6bound());
+  // Both in one run: the exit follows the checker's precedence; the label names both.
+  const both = parseDriftReport(driftText(['DRIFT doc=src:POLICY.md copy=r:p reason=pin not on canonical', 'REMOTE_MISMATCH repo=r'], T0, 1));
+  const bothDocs = applyDriftReport(r5doc([r5copy()]), both, { now: R5_NOW });
+  assert.deepEqual(bothDocs[0].copies[0].conditions, ['DRIFT']);
+  assert.equal(driftReportLabel(validateSnapshot(minimal({ governance: { drift_report: both } })).snapshot.governance.drift_report), 'exit 1: DRIFT, REMOTE_MISMATCH');
+});

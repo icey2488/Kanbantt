@@ -24,9 +24,9 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import {
   csvObjects, parseDriftReport, applyDriftReport, reviewRowsFromLog,
-  findingRowsFromLog, requestsFromStatusLines, branchesFromGit,
+  findingRowsFromLog, requestsFromStatusLines, branchesFromGit, carryDriftState,
 } from '../../src/lib/dash-adapters.js';
-import { validateSnapshot, SNAPSHOT_KIND, DATA_CLASSES } from '../../src/lib/dash-schema.js';
+import { validateSnapshot, parseSnapshotText, SNAPSHOT_KIND, DATA_CLASSES } from '../../src/lib/dash-schema.js';
 import { redactText, sanitizeError } from '../../src/lib/dash-redact.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -41,6 +41,7 @@ export const CLI_ERRORS = {
   'config-data-class': `the config must set data_class to one of ${DATA_CLASSES.join(', ')}`,
   'snapshot-refused': 'the validator refused the snapshot',
   'out-write-failed': 'the snapshot file could not be written',
+  'previous-unreadable': 'the previous snapshot named in the config could not be read, is not JSON, or is not a valid snapshot',
   internal: 'the build failed',
 };
 
@@ -256,6 +257,23 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
   // The feed's fetched_at (its freshness) is the checker's run time, else the
   // config's fetched_at, else the export file's modification time; never the
   // builder's clock.
+  // Rebuilds (review round 6: keeping only the evidence times turned
+  // "drifted" and "evidence conflicted" into "checked, revision unbound"
+  // when an older export was ignored). inputs.previous_snapshot names the
+  // last snapshot; each matching copy's full applied drift state
+  // (DRIFT_STATE_FIELDS) is carried onto the config's copies before the new
+  // report is applied, so an ignored older export leaves the state exactly
+  // as it was. A previous snapshot that cannot be read or does not validate
+  // stops the build: silently starting from the config would lose that
+  // state. It is only read, never written.
+  const prev = inputs.previous_snapshot;
+  if (prev) {
+    if (typeof prev.path !== 'string' || !prev.path) throw new BuildError('previous-unreadable');
+    let parsed;
+    try { parsed = parseSnapshotText(readText(base, prev.path)); } catch { throw new BuildError('previous-unreadable'); }
+    if (!parsed.ok) throw new BuildError('previous-unreadable');
+    snap.governance.documents = carryDriftState(snap.governance.documents, parsed.snapshot.governance.documents).documents;
+  }
   const dr = inputs.drift_report;
   let driftAt = dr ? exportTime(base, dr) : null;
   attempt(dr, { id: 'drift-check', label: 'Drift check report', covers: ['governance'], stale_after_hours: 24 }, null, () => {
@@ -267,9 +285,10 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
     // disagreeing evidence of the same time, and copies this run could not
     // verify because it is dated in the future (against the build clock),
     // are recorded too (review round 5).
-    // Ordering across rebuilds: the builder reads no earlier snapshot, so
-    // the evidence a run is compared with is only what the config carries
-    // (docs/DASHBOARD.md, docs/DASHBOARD-ADAPTERS.md).
+    // Ordering across rebuilds: a run is compared with the evidence the
+    // copies carry, which is the config's, or the previous snapshot's full
+    // applied drift state when inputs.previous_snapshot is set (carried
+    // above; docs/DASHBOARD.md, docs/DASHBOARD-ADAPTERS.md).
     const ignored = [];
     const conflicted = [];
     const future = [];

@@ -101,8 +101,11 @@ export function isDriftTime(v) {
 }
 
 const hashOrNull = (v) => (isHashRevision(v) ? v.toLowerCase() : null);
+// A doc that is supplied but blank (or not text) is kept as given, so
+// document matching can refuse it (review round 6); an absent doc is null.
 function checkedEntry(e) {
-  const out = { copy: e.copy, doc: typeof e.doc === 'string' && e.doc ? e.doc : null };
+  const doc = e.doc === undefined || e.doc === null ? null : (typeof e.doc === 'string' && e.doc.trim() ? e.doc.trim() : e.doc);
+  const out = { copy: e.copy, doc };
   for (const f of REVISION_FIELDS) out[f] = hashOrNull(e[f]);
   return out;
 }
@@ -211,33 +214,104 @@ export function parseDriftReport(text) {
 //     the future is never the cutoff that ignores a later report.
 //   - Revisions (review round 5). A dated run stores, as evidence_revisions,
 //     the revisions from the run's CHECKED line for the copy (report.checked)
-//     whose doc is absent or names the document's canonical repo:path. No
-//     such line, lines that disagree, or a line without revision keys store
-//     null. Whether the copy is in step is decided by the reader
-//     (governanceRows), which compares them with the snapshot's revisions.
+//     that names this document (below). No such line, lines that disagree,
+//     or a line without revision keys store null. Whether the copy is in
+//     step is decided by the reader (governanceRows), which compares them
+//     with the snapshot's revisions.
+//   - Document matching comes first (review round 6: a newer CHECKED for
+//     src:OTHER.md cleared the DRIFT, diff and verification time of the
+//     src:POLICY.md copy at the same path). A condition or CHECKED line
+//     belongs to this document when its doc is absent, or is text naming the
+//     document's canonical repo:path (any doc, when the document has no
+//     canonical location). A doc that is present but blank or not text names
+//     no document. A copy is changed only by lines that belong to its
+//     document; a copy named only by lines for another document is left
+//     exactly as it was. A hand-made report's `covered` list counts only for
+//     a copy that no condition or CHECKED line names.
 // The newest evidence time already applied to a copy, at full precision
-// (preciseInstant), or null. A stored time later than `futureLimit` (epoch
-// milliseconds) is skipped: it never becomes the cutoff.
+// (preciseInstant), or null. A stored time later than `futureLimit` (a
+// preciseInstant, or epoch milliseconds) is skipped: it never becomes the
+// cutoff. The comparison is at full precision (review round 6: evidence one
+// nanosecond past the limit was compared in milliseconds and counted).
 export function copyEvidenceInstant(c, futureLimit = Infinity) {
+  const limit = Array.isArray(futureLimit) ? futureLimit : [futureLimit, 0];
   let best = null;
   for (const v of [c.evidence_at, c.last_verified, c.previous_verified]) {
     const p = preciseInstant(v);
-    if (!p || p[0] > futureLimit) continue;
+    if (!p || compareInstants(p, limit) > 0) continue;
     if (!best || compareInstants(p, best) > 0) best = p;
   }
   return best;
 }
+
+// The applied drift state of one copy (review round 6: a rebuild that kept
+// only the evidence times turned "drifted" and "evidence conflicted" into
+// "checked, revision unbound"). Everything applyDriftReport writes on a copy;
+// carrying all of it forward is what keeps a rebuild from changing a copy's
+// state when the older export is ignored (docs/DASHBOARD-ADAPTERS.md, "Drift
+// check").
+export const DRIFT_STATE_FIELDS = [
+  'condition', 'conditions', 'drift_detail', 'diff', 'present',
+  'last_verified', 'previous_verified', 'evidence_at', 'future_verified',
+  'evidence_revisions', 'evidence_conflict',
+];
+
+// Carry the applied drift state from an earlier snapshot's documents onto the
+// builder config's documents, before a new drift report is applied. Copies
+// are matched by document id and repo:path. For a matched copy the earlier
+// snapshot's state replaces the config's whole drift state (every field in
+// DRIFT_STATE_FIELDS; a field the earlier copy lacks is removed), unless the
+// config's own copy carries strictly newer evidence (copyEvidenceInstant), in
+// which case the config's copy is kept. Definitions (repo, path, pins,
+// required, canonical, approval) always come from the config. Returns
+// { documents, carried: ['<doc id> <repo:path>', ...] }.
+export function carryDriftState(documents, previousDocuments) {
+  const prevCopies = new Map();
+  for (const d of Array.isArray(previousDocuments) ? previousDocuments : []) {
+    if (!d || typeof d !== 'object') continue;
+    for (const c of Array.isArray(d.copies) ? d.copies : []) {
+      if (c && typeof c === 'object') prevCopies.set(JSON.stringify([d.id, `${c.repo}:${c.path}`]), c);
+    }
+  }
+  const carried = [];
+  const out = (documents || []).map((d) => ({
+    ...d,
+    copies: (d.copies || []).map((c) => {
+      const prev = prevCopies.get(JSON.stringify([d.id, `${c.repo}:${c.path}`]));
+      if (!prev) return c;
+      if (compareInstants(copyEvidenceInstant(c), copyEvidenceInstant(prev)) > 0) return c;
+      const next = { ...c };
+      for (const f of DRIFT_STATE_FIELDS) {
+        if (prev[f] !== undefined) next[f] = prev[f];
+        else delete next[f];
+      }
+      carried.push(`${d.id} ${c.repo}:${c.path}`);
+      return next;
+    }),
+  }));
+  return { documents: out, carried };
+}
+const presentDoc = (v) => v !== undefined && v !== null;
+// True when a line's doc names this document (see "Document matching").
+function docMatches(doc, canonKey) {
+  if (!presentDoc(doc)) return true;
+  if (typeof doc !== 'string' || !doc.trim()) return false;
+  return !canonKey || doc.trim() === canonKey;
+}
 const condNames = (c) => [...new Set([c.condition, ...(Array.isArray(c.conditions) ? c.conditions : [])].filter(Boolean))];
 const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 const revKey = (r) => JSON.stringify(r ? [r.doc ?? null, ...REVISION_FIELDS.map((f) => r[f] ?? null)] : null);
+// The CHECKED entries of a report that name one copy of one document.
+function checkedFor(report, key, canonKey) {
+  return (Array.isArray(report.checked) ? report.checked : [])
+    .filter((e) => e && typeof e === 'object' && e.copy === key && docMatches(e.doc, canonKey));
+}
 // The revisions one dated run compared for one copy of one document.
 function checkedRevisions(report, key, canonKey) {
   const sets = new Map();
-  for (const e of Array.isArray(report.checked) ? report.checked : []) {
-    if (!e || typeof e !== 'object' || e.copy !== key) continue;
+  for (const e of checkedFor(report, key, canonKey)) {
     const r = checkedEntry(e);
     delete r.copy;
-    if (r.doc && canonKey && r.doc !== canonKey) continue;
     sets.set(revKey(r), r);
   }
   if (sets.size !== 1) return null;
@@ -247,10 +321,14 @@ function checkedRevisions(report, key, canonKey) {
 function unreadable(code) {
   return new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT[code] || DRIFT_PROBLEM_TEXT.marked}); copies left unchanged`);
 }
-function nowMs(v) {
-  if (typeof v === 'number' && Number.isFinite(v)) return v;
+// opts.now as a preciseInstant: an epoch-millisecond number, an ISO time kept
+// at its full written precision, else the current clock.
+function nowInstant(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return [v, 0];
+  const precise = typeof v === 'string' ? preciseInstant(v) : null;
+  if (precise) return precise;
   const p = typeof v === 'string' ? Date.parse(v) : NaN;
-  return Number.isFinite(p) ? p : Date.now();
+  return [Number.isFinite(p) ? p : Date.now(), 0];
 }
 export function applyDriftReport(documents, report, opts = {}) {
   if (report.exit_problem) throw unreadable(report.exit_problem);
@@ -268,9 +346,13 @@ export function applyDriftReport(documents, report, opts = {}) {
   if (report.at !== undefined && report.at !== null && !isDriftTime(report.at)) throw unreadable('time');
   const at = report.at ? new Date(Date.parse(report.at)).toISOString() : null;
   const atP = at ? preciseInstant(at) : null;
-  const futureLimit = nowMs(opts.now) + FUTURE_TOLERANCE_MS;
-  const future = !!atP && atP[0] > futureLimit;
-  const covered = new Set([...(Array.isArray(report.covered) ? report.covered : []), ...conditions.map((x) => x.copy).filter(Boolean)]);
+  const now = nowInstant(opts.now);
+  const futureLimit = [now[0] + FUTURE_TOLERANCE_MS, now[1]];
+  const future = !!atP && compareInstants(atP, futureLimit) > 0;
+  const listed = new Set(Array.isArray(report.covered) ? report.covered : []);
+  const checkedAll = Array.isArray(report.checked) ? report.checked : [];
+  // Copies some condition or CHECKED line names, for any document.
+  const named = new Set([...conditions, ...checkedAll].filter((x) => x && typeof x === 'object').map((x) => x.copy));
   const record = (name, key) => { if (Array.isArray(opts[name])) opts[name].push(key); };
   const warn = (text) => { if (Array.isArray(opts.warnings)) opts.warnings.push(text); };
   return documents.map((d) => {
@@ -279,8 +361,10 @@ export function applyDriftReport(documents, report, opts = {}) {
       ...d,
       copies: (d.copies || []).map((c) => {
         const key = `${c.repo}:${c.path}`;
-        if (!covered.has(key)) return c;
-        const hits = conditions.filter((x) => x.copy === key);
+        // Document matching before any change (review round 6).
+        const hits = conditions.filter((x) => x.copy === key && docMatches(x.doc, canonKey));
+        const coveredHere = hits.length > 0 || checkedFor(report, key, canonKey).length > 0 || (!named.has(key) && listed.has(key));
+        if (!coveredHere) return c;
         const names = [...new Set(hits.map((h) => h.condition))];
         const missing = names.includes('MISSING_COPY');
         const kept = condNames(c);

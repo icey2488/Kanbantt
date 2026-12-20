@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useTheme, F, useNarrow } from '../theme.js';
-import { governanceRows, pointerRows, feedState, driftReportLabel } from '../lib/dash-derive.js';
+import { governanceRows, pointerRows, feedState, driftReportLabel, conflictNote, UNRECOGNIZED_CONDITION } from '../lib/dash-derive.js';
 import { Section, Pill, Card, Empty, Muted } from './ui.jsx';
 import { fmtDate, ago } from './format.js';
 
@@ -8,6 +8,7 @@ const FLAG_TONE = {
   drifted: 'bad', missing: 'bad', 'pin behind': 'warn', stale: 'warn', unverified: 'warn', superseded: 'neutral',
   'pending amendment': 'plan', 'approval unknown': 'warn', 'header unparseable': 'bad',
   'checked, revision unbound': 'warn', 'evidence conflicted': 'bad', 'evidence order ambiguous': 'warn', 'future check time': 'warn',
+  [UNRECOGNIZED_CONDITION]: 'bad',
 };
 // The revisions the checker compared, shown beside an unbound copy so the
 // reader can see why it is not in step (review round 5).
@@ -38,7 +39,7 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
             {/* Enrollment is not evidence: only copies the checker named in this run are verified. */}
             {rep.enrolled.length > 0 && <Muted> · checked {rep.enrolled.filter((k) => rep.covered.includes(k)).length} of {rep.enrolled.length} enrolled copies</Muted>}
             {rep.ignored.length > 0 && <Muted> · older than newer evidence for {rep.ignored.length} {rep.ignored.length === 1 ? 'copy' : 'copies'} (kept the newer result)</Muted>}
-            {rep.conflicted.length > 0 && <Muted> · disagreed with same-time evidence for {rep.conflicted.length} {rep.conflicted.length === 1 ? 'copy' : 'copies'} (problems kept)</Muted>}
+            {rep.conflicted.length > 0 && <Muted> · {conflictNote(rep.conflicted.length)}</Muted>}
             {rep.future.length > 0 && <Muted> · dated in the future; verified none of {rep.future.length} {rep.future.length === 1 ? 'copy' : 'copies'}</Muted>}</> : <Muted>no report in this snapshot</Muted>}
         </span>
         <Pill tone={feed.state === 'ok' ? 'ok' : 'warn'}>governance feed {feed.state}</Pill>
@@ -93,6 +94,7 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
                               : <Muted>never</Muted>}</td>
                         <td style={tdS(C)}>{c.flags.length ? c.flags.map((f) => <Pill key={f} tone={FLAG_TONE[f] || 'warn'}>{f}</Pill>) : <Pill tone="ok">in step</Pill>}
                           {c.conditions?.length > 1 && <div><Muted>{c.conditions.join(', ')}</Muted></div>}
+                          {c.unrecognized_conditions?.length > 0 && <div><Muted>not recognized by this reader: {c.unrecognized_conditions.join(', ')}</Muted></div>}
                           {c.flags.includes('checked, revision unbound') && <div><Muted>{comparedText(c.evidence_revisions)}</Muted></div>}</td>
                       </tr>
                     ))}

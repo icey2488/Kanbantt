@@ -525,14 +525,42 @@ export function changesSince(snap, since, now = Date.now()) {
 // revision (sameRevision: full hashes compare exactly, a short hash matches
 // the hash it abbreviates), and a doc it names is this document's canonical
 // repo:path. Evidence without revisions never binds.
+// Review round 6:
+//   - a doc that was supplied but is blank or not text (doc_invalid from the
+//     validator, or such a value read directly) never binds;
+//   - when the snapshot says the pin is the canonical revision, all four
+//     revisions (canonical, pin, canonical_sha, recorded_sha) must be one
+//     revision pairwise. Two different full hashes that both extend a short
+//     pin each pass a one-to-one prefix test, but they disagree with each
+//     other, so the binding fails.
 export function revisionBound(d, c) {
   const r = c.evidence_revisions;
   if (!r || typeof r !== 'object') return false;
+  if (r.doc_invalid !== undefined && r.doc_invalid !== null && r.doc_invalid !== false) return false;
+  if (r.doc !== undefined && r.doc !== null && (typeof r.doc !== 'string' || !r.doc.trim())) return false;
   if (!sameRevision(r.canonical_sha, d.canonical?.revision) || !sameRevision(r.recorded_sha, c.pinned_revision)) return false;
+  if (sameRevision(d.canonical?.revision, c.pinned_revision)) {
+    const all = [d.canonical.revision, c.pinned_revision, r.canonical_sha, r.recorded_sha];
+    for (let i = 0; i < all.length; i += 1) for (let j = i + 1; j < all.length; j += 1) if (!sameRevision(all[i], all[j])) return false;
+  }
   const canonKey = d.canonical?.repo && d.canonical?.path ? `${d.canonical.repo}:${d.canonical.path}` : null;
-  return !r.doc || !canonKey || r.doc === canonKey;
+  return !r.doc || !canonKey || r.doc.trim() === canonKey;
 }
 export const REVISION_UNBOUND = 'checked, revision unbound';
+// The copy conditions this reader knows (the drift checker's per-copy
+// names). Any other condition on a copy is flagged UNRECOGNIZED_CONDITION and
+// the copy is never in step (review round 6: conditions ["NEW_CONDITION"]
+// produced no flag and showed green). Report-level names that carry no
+// copy= (REMOTE_MISMATCH, UNMANIFESTED_DUPLICATE, FRESHNESS_ABORT, the
+// manifest-wide PIN_MISMATCH) attach to no copy, so they never reach here.
+export const COPY_CONDITIONS = ['DRIFT', 'MISSING_COPY', 'STALENESS', 'PIN_MISMATCH', 'HEADER_UNPARSEABLE'];
+export const UNRECOGNIZED_CONDITION = 'unrecognized condition';
+// The drift card's note for drift_report.conflicted (review round 6: it
+// said "disagreed" also for copies whose results agreed but whose order
+// could not be decided).
+export function conflictNote(n) {
+  return `disagreed with, or could not be ordered against, same-time evidence for ${n} ${n === 1 ? 'copy' : 'copies'} (problems kept)`;
+}
 
 // Flags per document, using the drift-check and pointer-outcome vocabulary
 // verbatim. Approval is reported exactly as recorded: a document with no
@@ -555,6 +583,8 @@ export function governanceRows(snap, now = Date.now(), { verifyHours = 168 } = {
       // "behind" the full hash it abbreviates.
       if (conds.has('PIN_MISMATCH') || (c.pinned_revision && d.canonical?.revision && !sameRevision(c.pinned_revision, d.canonical.revision))) cf.add('pin behind');
       if (conds.has('HEADER_UNPARSEABLE')) cf.add('header unparseable');
+      const unrecognized = [...conds].filter((x) => !COPY_CONDITIONS.includes(x));
+      if (unrecognized.length) cf.add(UNRECOGNIZED_CONDITION);
       // "In step" needs current evidence (review round 4): a dated check in
       // the window that is not older than the newest evidence applied to the
       // copy, compared at full precision (review round 5). previous_verified
@@ -562,10 +592,16 @@ export function governanceRows(snap, now = Date.now(), { verifyHours = 168 } = {
       // A check time later than now plus FUTURE_TOLERANCE_MS, or a newest
       // result that was future-dated (future_verified), is flagged and never
       // current (review round 5).
+      // The cutoff is compared at full precision (review round 6: a time
+      // one nanosecond past it was read in milliseconds and counted).
       const limit = now + FUTURE_TOLERANCE_MS;
+      const beyond = (v) => {
+        const p = preciseInstant(v);
+        if (p) return compareInstants(p, [limit, 0]) > 0;
+        return ok(t(v)) && t(v) > limit;
+      };
       const ver = t(c.last_verified);
-      const evidence = t(c.evidence_at);
-      const future = (ok(ver) && ver > limit) || (ok(evidence) && evidence > limit) || !!c.future_verified;
+      const future = beyond(c.last_verified) || beyond(c.evidence_at) || !!c.future_verified;
       if (future) cf.add('future check time');
       const behind = compareInstants(preciseInstant(c.evidence_at), preciseInstant(c.last_verified)) > 0;
       if (!ok(ver) || now - ver > verifyHours * HOUR || future || behind) cf.add('unverified');
@@ -576,7 +612,7 @@ export function governanceRows(snap, now = Date.now(), { verifyHours = 168 } = {
       // A current check with no condition is in step only when it is bound
       // to this snapshot's revisions (review round 5).
       if (!cf.has('unverified') && !conds.size && !c.evidence_conflict && !revisionBound(d, c)) cf.add(REVISION_UNBOUND);
-      return { ...c, flags: [...cf] };
+      return { ...c, flags: [...cf], unrecognized_conditions: unrecognized };
     });
     for (const c of copies) if (c.required !== false) for (const f of c.flags) flags.add(f);
     return { ...d, copies, flags: [...flags] };

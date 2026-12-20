@@ -728,12 +728,23 @@ function normApproval(a, doc, w) {
 // docs/DASHBOARD-ADAPTERS.md "Drift check"): `canonical_sha`,
 // `recorded_sha` and `copy_sha` are commit hashes or null, `doc` the
 // document the checker named. A value that is not a commit hash is null
-// with a warning, so it can never match.
+// with a warning, so it can never match. A `doc` that is supplied but blank
+// or not text is null with `doc_invalid: true` and a warning, and never binds
+// (review round 6: it was read as an omitted doc and the copy showed in
+// step). Once set, `doc_invalid` is kept on every later reading.
 export const REVISION_FIELDS = ['canonical_sha', 'recorded_sha', 'copy_sha'];
 function normRevisions(v, where, w) {
   if (v === null) return null;
   if (!isObj(v)) { w.push(`${where}.evidence_revisions is not an object; ignored`); return null; }
-  const out = { ...v, doc: txt(v.doc, `${where}.evidence_revisions.doc`, w) ?? null };
+  const supplied = v.doc !== undefined && v.doc !== null;
+  const goodDoc = isStr(v.doc) && v.doc.trim() !== '';
+  const priorInvalid = v.doc_invalid !== undefined && v.doc_invalid !== null && v.doc_invalid !== false;
+  const out = { ...v, doc: goodDoc ? v.doc.trim() : null };
+  delete out.doc_invalid;
+  if ((supplied && !goodDoc) || priorInvalid) {
+    out.doc_invalid = true;
+    w.push(`${where}.evidence_revisions.doc is ${supplied && !goodDoc ? 'blank or not text' : 'marked invalid'}; the evidence is not bound to this document`);
+  }
   for (const f of REVISION_FIELDS) {
     if (v[f] === undefined || v[f] === null) out[f] = null;
     else if (isHashRevision(v[f])) out[f] = v[f].toLowerCase();
@@ -879,7 +890,9 @@ function normDriftReport(r, w) {
   };
   const n = (k) => `${k} cop${k === 1 ? 'y' : 'ies'}`;
   if (out.ignored.length) w.push(`drift_report: this run is older than evidence already applied for ${n(out.ignored.length)}; the newer result was kept`);
-  if (out.conflicted.length) w.push(`drift_report: this run disagreed with evidence of the same time for ${n(out.conflicted.length)}; their problems were kept and they are marked`);
+  // Review round 6: a same-millisecond result can agree and still not be
+  // orderable, so "disagreed" alone overstated it.
+  if (out.conflicted.length) w.push(`drift_report: this run disagreed with, or could not be ordered against, evidence of the same time for ${n(out.conflicted.length)}; their problems were kept and they are marked`);
   if (out.future.length) w.push(`drift_report: this run is dated in the future; it verified none of ${n(out.future.length)}`);
   return out;
 }
