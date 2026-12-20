@@ -181,6 +181,8 @@ test('2a: skipped list → count, ids split into on-board (marked) and not-on-bo
   assert.deepEqual(n.skipped.onBoard, { items: ['a1', 'b2'], more: 0 });
   assert.deepEqual(n.skipped.notOnBoard, { items: ['ghost'], more: 0 });
   assert.equal(n.skipped.notOnBoardLabel, 'Not on the board:');
+  // KBT-SC2-S4: "on the board" means openable, not necessarily in the current view.
+  assert.equal(n.skipped.onBoardLabel, 'On the board (marked "tags not read"; may be hidden by your filters):');
   assert.deepEqual([...n.markIds], ['a1', 'b2'], 'only on-board ids get the card marker');
   assert.equal(n.unidentified, null);
   assert.equal(n.unread, null);

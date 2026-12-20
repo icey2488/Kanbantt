@@ -201,7 +201,10 @@ export function tagCatalogNotice(model, boardCardIds, cap = NOTICE_LIST_CAP) {
       total: n,
       message: `Tags could not be read for ${n} ${plural(n, 'card', 'cards')}. `
         + `${plural(n, 'Its', 'Their')} free-form tags are missing from the tag list and filters.`,
-      onBoardLabel: 'On the board (marked "tags not read"):',
+      // "On the board" = the card can be opened (it passes the archive/deletion
+      // visibility rule), not that it is in the current view: filters may hide it
+      // (KBT-SC2-S4, owner decision — the split stays, the label says so).
+      onBoardLabel: 'On the board (marked "tags not read"; may be hidden by your filters):',
       onBoard: capped(onBoard, cap),
       notOnBoardLabel: 'Not on the board:',
       notOnBoard: capped(notOnBoard, cap),
