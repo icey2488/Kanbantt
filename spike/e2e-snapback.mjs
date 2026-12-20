@@ -9,7 +9,8 @@
  * the FastMCP/pydantic wire.
  *
  * DEV-ONLY BY CONSTRUCTION: refuses the live service (spine.icehunter.net /
- * the live :8848 default). Run a scratch instance, e.g.:
+ * the live :8848 default). Run a scratch instance, e.g. (the variable names are
+ * the ones the spine server reads, so they are kept as is; risk register C10):
  *
  *   CLAUNKER_SPINE_TOKEN=e2e CLAUNKER_SPINE_DB=C:\tmp\snapback-e2e\spine.db \
  *   CLAUNKER_SPINE_PORT=8899 python -m spine_server.server

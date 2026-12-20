@@ -1,6 +1,6 @@
 /**
  * C4 — THE BUDGET CONSTANTS, one module-level block, sourced from the single
- * authoritative reference: claunker-hermes/spine/entity.py (the reference
+ * authoritative reference: the upstream spine repository's spine/entity.py (the reference
  * spine's write-boundary admission caps — the concrete numbers the Kanbantt
  * MCP spec's prose describes at docs/kanbantt-mcp-spec.md §Card, "Unmodeled /
  * foreign fields"). Loosening any of these is a visible, deliberate edit here,

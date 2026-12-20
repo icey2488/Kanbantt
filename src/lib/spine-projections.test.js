@@ -1,5 +1,5 @@
 /**
- * Spine boundary projections — ingest (Hermes→spine) + render (spine→Kanbantt).
+ * Spine boundary projections — ingest (orchestrator→spine) + render (spine→Kanbantt).
  *
  * Asserts each schema row (both disambiguated branches for ingest), the render
  * map, the LOAD-BEARING render test (an escalated fork with a resolved Escalation
@@ -23,7 +23,7 @@ const artifact = (id, task_id, kind) => ({ id, task_id, kind, ref: 'git:deadbee'
 const blob = (over = {}) => ({ schema_version: 1, seq: 0, projects: [], tasks: [], artifacts: [], escalations: [], ...over });
 
 /* ================================================================== */
-/* PART B — INGEST (Hermes → spine), each row + both disambiguations   */
+/* PART B — INGEST (orchestrator → spine), each row + disambiguations  */
 /* ================================================================== */
 
 test('ingest: running -> dispatched; blocked -> escalated', () => {
@@ -49,7 +49,7 @@ test('ingest disambiguation: done -> delivered IF a kind:delivery Artifact exist
   assert.equal(ingestState('done', t, [{ ...artifact('a2', 'T', 'delivery'), deleted_at: TS }]), 'judged');
 });
 
-test('ingest: an unknown Hermes state is rejected (boundary is total over the known rows)', () => {
+test('ingest: an unknown orchestrator state is rejected (boundary is total over the known rows)', () => {
   assert.throws(() => ingestState('frobnicated', task('T', 'x', '1'), []), (e) => e.code === 'unknown_hermes_state');
 });
 
@@ -106,39 +106,39 @@ test('render: a fully-tombstoned Task is off-board (null), not a column', () => 
 });
 
 /* ================================================================== */
-/* ROUND-TRIP — the two tables compose (Hermes → spine → Kanbantt)     */
+/* ROUND-TRIP — the two tables compose (orchestrator → spine → board)  */
 /* ================================================================== */
 
 test('round-trip: ingest then render lands in the schema-composed column', () => {
-  // Hermes running → spine dispatched → Kanbantt in_progress
+  // orchestrator running → spine dispatched → Kanbantt in_progress
   {
     const s = ingestState('running', task('T', 'x', '1'), []);
     const b = blob({ tasks: [task('T', s, 'v')] });
     assert.equal(s, 'dispatched');
     assert.equal(renderColumn(b, 'T'), 'in_progress');
   }
-  // Hermes ready (tier set) → spine tiered → Kanbantt todo
+  // orchestrator ready (tier set) → spine tiered → Kanbantt todo
   {
     const s = ingestState('ready', task('T', 'x', '1', { tier: 'tier-2' }), []);
     const b = blob({ tasks: [task('T', s, 'v', { tier: 'tier-2' })] });
     assert.equal(s, 'tiered');
     assert.equal(renderColumn(b, 'T'), 'todo');
   }
-  // Hermes done (delivery receipt) → spine delivered → Kanbantt done
+  // orchestrator done (delivery receipt) → spine delivered → Kanbantt done
   {
     const s = ingestState('done', task('T', 'x', '1'), [artifact('a', 'T', 'delivery')]);
     const b = blob({ tasks: [task('T', s, 'v')], artifacts: [artifact('a', 'T', 'delivery')] });
     assert.equal(s, 'delivered');
     assert.equal(renderColumn(b, 'T'), 'done');
   }
-  // Hermes done (no delivery) → spine judged → Kanbantt in_progress
+  // orchestrator done (no delivery) → spine judged → Kanbantt in_progress
   {
     const s = ingestState('done', task('T', 'x', '1'), [artifact('a', 'T', 'verdict')]);
     const b = blob({ tasks: [task('T', s, 'v')] });
     assert.equal(s, 'judged');
     assert.equal(renderColumn(b, 'T'), 'in_progress');
   }
-  // Hermes blocked → spine escalated → Kanbantt blocked (MI-3: needs a live Escalation)
+  // orchestrator blocked → spine escalated → Kanbantt blocked (MI-3: needs a live Escalation)
   {
     const s = ingestState('blocked', task('T', 'x', '1'), []);
     const b = blob({ tasks: [task('T', s, 'v')], escalations: [esc('E', 'T', 'v')] });

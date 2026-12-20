@@ -1,5 +1,5 @@
 /*
- * FROZEN — LOCAL/BYO-SPINE VARIANT (2026-07-31, SPEC-DIVERGENCES Register #13, claunker-ops 23afda1). No production role: the production spine is the Python/SQLite server. This module family (spine-server, spine-drive-persistence, and the spine-* modules they consume) is frozen at its spec version; its tests certify self-consistency at freeze time only. BYO revival hard-gates on contract re-verification against the live production server. Persistence-port work is tracked on board card 1c0c316a.
+ * FROZEN — LOCAL/BYO-SPINE VARIANT (2026-07-31, SPEC-DIVERGENCES Register #13, companion ops repository 23afda1). No production role: the production spine is the Python/SQLite server. This module family (spine-server, spine-drive-persistence, and the spine-* modules they consume) is frozen at its spec version; its tests certify self-consistency at freeze time only. BYO revival hard-gates on contract re-verification against the live production server. Persistence-port work is tracked on board card 1c0c316a.
  */
 
 /**
@@ -20,7 +20,7 @@
  * are the spine's (projects/tasks/artifacts/escalations), passed to the SAME
  * controller so its reconcile policy serves the spine schema unchanged.
  *
- * Separate Drive file, hard: SPINE_FILE_NAME ('claunker_spine_v1') ≠ the card
+ * Separate Drive file, hard: SPINE_FILE_NAME (spine-server.js) ≠ the card
  * board's 'kanbantt_data_v1', with its own marker/safety keys, so spine state and
  * board state are distinct lineages that never co-mingle.
  *
@@ -32,6 +32,8 @@
 import { createDriveSync, makeDriveClient } from './drive-sync.js';
 import { SPINE_FILE_NAME, SPINE_SCHEMA_VERSION } from './spine-server.js';
 
+// Persisted storage keys: existing installs depend on these exact values, so they
+// are kept unchanged (risk register C10).
 export const SPINE_MARKER_KEY = 'claunker_spine_sync_marker';
 export const SPINE_SAFETY_KEY = 'claunker_spine_sync_safety';
 

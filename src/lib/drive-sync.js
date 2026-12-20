@@ -35,8 +35,8 @@ import { STORAGE_KEY } from './card-store.js';
 
 // The Drive file shares the localStorage blob's name, so the two are obviously
 // the same artifact. These are DEFAULTS — createDriveSync accepts overrides so a
-// SECOND instance can be pointed at a distinct file (e.g. the Claunker spine blob,
-// 'claunker_spine_v1') with its own marker/safety keys. The board keeps these.
+// SECOND instance can be pointed at a distinct file (e.g. the local spine blob,
+// SPINE_FILE_NAME in spine-server.js) with its own marker/safety keys. The board keeps these.
 const DEFAULT_FILE_NAME = STORAGE_KEY; // 'kanbantt_data_v1'
 const DEFAULT_MARKER_KEY = 'kanbantt_sync_marker'; // { syncedHash, driveFileId } — NOT the blob
 const DEFAULT_SAFETY_KEY = 'kanbantt_sync_safety'; // pre-action local snapshot before a destructive collision choice

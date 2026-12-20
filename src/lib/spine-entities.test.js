@@ -1,5 +1,5 @@
 /**
- * Claunker spine entity data layer — schema-completeness + write-admission proof.
+ * Upstream spine entity data layer — schema-completeness + write-admission proof.
  *
  * Asserts the OUTCOME of each control and proves the reject branch bites
  * (red-on-violation): R6 durable-ref, MI-1 zombie-append, MI-2 atomic resolution,

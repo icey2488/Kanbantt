@@ -1,5 +1,5 @@
 /**
- * Claunker MCP spine SERVER — the seam, asserted over the proven layers.
+ * Local MCP spine SERVER — the seam, asserted over the proven layers.
  *
  * Proves the method surface ASSEMBLES the proven parts correctly (no new domain
  * logic): writes route through the entity layer, reads through the projections
@@ -26,6 +26,7 @@ const newServer = (seed = null) => createSpineServer({ persistence: createMemory
 
 test('persistence: the spine blob is a SEPARATE Drive file from the Kanbantt board blob', () => {
   assert.equal(STORAGE_KEY, 'kanbantt_data_v1', 'card board file (sanity)');
+  // Pinned literal: the persisted Drive file name is a runtime identifier (C10 exception).
   assert.equal(SPINE_FILE_NAME, 'claunker_spine_v1');
   assert.notEqual(SPINE_FILE_NAME, STORAGE_KEY, 'spine state never co-mingles with the board state');
   assert.equal(createMemoryPersistence().name, SPINE_FILE_NAME);
@@ -52,7 +53,7 @@ test('lifecycle through the METHODS: created → tiered → dispatched → judge
   assert.equal(t.tier, 'tier-2');
   assert.equal(s.getTask(t.id).column, 'todo');
 
-  // a tiered Hermes state confirms the tiered projection (ready + tier set → tiered)
+  // a tiered orchestrator state confirms the tiered projection (ready + tier set → tiered)
   assert.equal(s.ingestTaskState(t.id, 'ready', { expectedVersion: t.version }).state, 'tiered');
   t = s.getTask(t.id);
   assert.equal(t.column, 'todo', 'tiered renders todo');
@@ -247,7 +248,7 @@ test('setState (the added lifecycle-record op) rejects an off-enum state and a t
 
 test('governed-write is INHERITED: the server records writes without a classifier/auth gate of its own', () => {
   // A write the dispatch path already governed is simply recorded — no tier/auth
-  // check is performed here (governance lives on the Hermes dispatch path).
+  // check is performed here (governance lives on the orchestrator's dispatch path).
   const s = newServer();
   const p = s.createProject({ name: 'P' });
   const t = s.createTask({ project_id: p.id, title: 'apex-tool task', acceptance_criteria: 'x' });
