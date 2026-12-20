@@ -43,6 +43,8 @@ function manualScheduler() {
       if (h) await h.fn();
       return !!h;
     },
+    /** Pending (armed, not cancelled) timers, with their delays. */
+    pendingMs: () => items.filter((h) => !h.cancelled).map((h) => h.ms),
   };
 }
 
@@ -54,39 +56,54 @@ function deferred() {
   return { promise, resolve };
 }
 
+/** Resolve a gate with this to make that parked board_get fail as unreachable. */
+const FAIL = Symbol('fail-unreachable');
+
 /**
  * A fake provider whose board_get returns { board, kanbantt_schema_version, ...ref.extras }.
+ * Every makeProvider call builds a NEW provider object (so a reconnect yields a
+ * distinct one), recorded in ref.providers.
  * Controls (all optional, read per call):
  *  - ref.gates: an array → each getBoard parks on a new deferred pushed there, so a
  *    test decides when (and with what) each in-flight poll's board_get resolves;
+ *    resolving a gate with FAIL makes that call fail as unreachable (below);
  *  - ref.fail: true → getBoard raises an 'unreachable' fatal through onFatal (like
  *    the real provider's call() choke point) and throws;
  *  - ref.archivedCards: extra cards card_list returns only for include_archived.
+ * opFatal() simulates a user-initiated op (a write) failing as unreachable.
  */
 function fakeProviderFactory(ref) {
-  return (hooks = {}) => ({
-    async connect() {
-      return { server: { name: 'Fake' }, capabilities: { canWrite: false, escalations: false, artifacts: false, columns: false, tags: false, realtime: false } };
-    },
-    async getBoard() {
-      if (ref.fail) {
-        const err = Object.assign(new Error('fake unreachable'), { fatalKind: 'unreachable' });
-        if (typeof hooks.onFatal === 'function') hooks.onFatal(err);
-        throw err;
-      }
-      if (Array.isArray(ref.gates)) {
-        const d = deferred();
-        ref.gates.push(d);
-        return d.promise;
-      }
-      return boardResult(ref.extras);
-    },
-    async list({ includeArchived } = {}) {
-      const extra = includeArchived ? (ref.archivedCards || []) : [];
-      return { cards: [...CARDS, ...extra].map((c) => ({ ...c })), sync_token: 't' };
-    },
-    disconnect() {},
-  });
+  return (hooks = {}) => {
+    const unreachable = () => {
+      const err = Object.assign(new Error('fake unreachable'), { fatalKind: 'unreachable' });
+      if (typeof hooks.onFatal === 'function') hooks.onFatal(err);
+      throw err;
+    };
+    const p = {
+      async connect() {
+        return { server: { name: 'Fake' }, capabilities: { canWrite: false, escalations: false, artifacts: false, columns: false, tags: false, realtime: false } };
+      },
+      async getBoard() {
+        if (ref.fail) unreachable();
+        if (Array.isArray(ref.gates)) {
+          const d = deferred();
+          ref.gates.push(d);
+          const out = await d.promise;
+          if (out === FAIL) unreachable();
+          return out;
+        }
+        return boardResult(ref.extras);
+      },
+      async list({ includeArchived } = {}) {
+        const extra = includeArchived ? (ref.archivedCards || []) : [];
+        return { cards: [...CARDS, ...extra].map((c) => ({ ...c })), sync_token: 't' };
+      },
+      async opFatal() { unreachable(); },
+      disconnect() {},
+    };
+    (ref.providers ||= []).push(p);
+    return p;
+  };
 }
 
 async function connectFake(extras, { archivedCards, showArchived = false } = {}) {
@@ -200,6 +217,140 @@ test('overlapping polls finishing in start order → A is still superseded, newe
   await pollB;
   assert.equal(models.length, 2);
   assert.deepEqual(pick(view.held), { tag_catalog_incomplete: true, tag_read_skipped: ['c2'] }, 'the newest poll wins');
+  conn.disconnect();
+});
+
+/* ------- KBT-SC2-S2 / S3: late results from superseded and retired polls ------- */
+
+/** Run `fn` with console.warn silenced (tolerated strikes log a warning each). */
+async function quietly(fn) {
+  const warn = console.warn;
+  console.warn = () => {};
+  try { return await fn(); } finally { console.warn = warn; }
+}
+
+/**
+ * Probe the strike count without reaching inside: from here on every poll fails as
+ * unreachable; count the scheduled polls it takes to enter RECONNECTING. The limit is
+ * 3, so 3 means no strike was pending before the probe.
+ */
+async function pollsToReconnect(conn, sched, ref) {
+  ref.gates = null;
+  ref.fail = true;
+  let n = 0;
+  while (!conn.isReconnecting() && n < 5) {
+    assert.ok(await sched.fireNext(), 'a poll timer is armed');
+    n += 1;
+  }
+  return n;
+}
+
+test('KBT-SC2-S2: older poll A fails as unreachable AFTER newer poll B succeeded → still MCP, no strike, B\'s model', async () => {
+  const { conn, sched, models, ref, view } = await connectFake({});
+  ref.gates = [];
+  const pollA = conn.pollNow();   // e.g. the scheduled poll, in flight
+  const pollB = conn.pollNow();   // e.g. the nudge after a write / the archive toggle
+  ref.gates[1].resolve(boardResult({ tag_catalog_incomplete: true, tag_read_skipped: ['c2'] }));
+  await pollB;
+  assert.equal(models.length, 2, 'B published');
+
+  ref.gates[0].resolve(FAIL);     // A, superseded, now fails as unreachable
+  await assert.rejects(pollA);
+  const st = conn.getState();
+  assert.equal(st.provider, 'mcp', 'no fallback to Local');
+  assert.equal(st.fallback, false);
+  assert.equal(st.reconnecting, false);
+  assert.equal(conn.isPolling(), true, 'the poll loop is still armed');
+  assert.equal(models.length, 2, 'A applied nothing');
+  assert.deepEqual(pick(view.held), { tag_catalog_incomplete: true, tag_read_skipped: ['c2'] }, 'the model is B\'s');
+  assert.equal(await quietly(() => pollsToReconnect(conn, sched, ref)), 3, 'A counted no strike');
+  conn.disconnect();
+});
+
+test('KBT-SC2-S2: older poll A fails while newer poll B is in flight, then B fails → one strike (B\'s), not two', async () => {
+  const { conn, sched, ref } = await connectFake({});
+  ref.gates = [];
+  const pollA = conn.pollNow();
+  const pollB = conn.pollNow();
+  ref.gates[0].resolve(FAIL);     // A is superseded by B: no strike
+  await assert.rejects(pollA);
+  assert.equal(conn.getState().provider, 'mcp');
+  ref.gates[1].resolve(FAIL);     // B is the newest: strike 1
+  await assert.rejects(pollB);
+  assert.equal(conn.getState().provider, 'mcp');
+  assert.equal(conn.isReconnecting(), false);
+  assert.equal(await quietly(() => pollsToReconnect(conn, sched, ref)), 2,
+    'only B struck: two more failures reach the limit of 3');
+  conn.disconnect();
+});
+
+/**
+ * Drive: scheduled poll A parks on board_get; three newer polls fail as unreachable
+ * (each the newest → strikes 1..3) → RECONNECTING; the backoff reconnect builds a NEW
+ * provider, paints and arms its poll timer — all while A is still pending.
+ */
+async function reconnectWhileAPending() {
+  const ctx = await connectFake({});
+  const { conn, sched, ref } = ctx;
+  ref.gates = [];
+  const tickA = sched.fireNext();             // the scheduled poll fires and parks
+  const gates = ref.gates;
+  assert.equal(gates.length, 1, 'poll A is waiting on board_get');
+  ref.gates = null;
+  ref.fail = true;
+  await quietly(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      await assert.rejects(conn.pollNow());
+      // KBT-SC2-S2 part (c): the newest poll's failures still count, with A pending.
+      assert.equal(conn.isReconnecting(), i === 3, `strike ${i}: reconnecting only at the limit`);
+      assert.equal(conn.getState().provider, 'mcp', `strike ${i}: never Local`);
+    }
+  });
+  ref.fail = false;
+  assert.ok(await sched.fireNext(), 'the backoff reconnect fires');
+  assert.equal(conn.isReconnecting(), false, 'reconnected');
+  assert.equal(ref.providers.length, 2, 'a new provider replaced the old one');
+  assert.notEqual(conn.getProvider(), ref.providers[0]);
+  assert.deepEqual(sched.pendingMs(), [5000], 'the new connection armed exactly one poll timer');
+  return { ...ctx, tickA, gateA: gates[0] };
+}
+
+test('KBT-SC2-S3: poll A from the retired connection RESOLVES after reconnect → one poll timer, A not applied, no state change', async () => {
+  const { conn, sched, models, view, tickA, gateA } = await reconnectWhileAPending();
+  const before = { st: conn.getState(), models: models.length, held: view.held };
+  gateA.resolve(boardResult({ tag_catalog_incomplete: true, tag_read_skipped: ['c2'] }));
+  await tickA;
+  assert.deepEqual(sched.pendingMs(), [5000], 'still exactly one pending poll timer');
+  assert.equal(models.length, before.models, 'A\'s snapshot not applied');
+  assert.equal(view.held, before.held);
+  assert.deepEqual(conn.getState(), before.st, 'no state change from A');
+  conn.disconnect();
+});
+
+test('KBT-SC2-S3: poll A from the retired connection REJECTS after reconnect → one poll timer, still MCP, no strike', async () => {
+  const { conn, sched, models, ref, tickA, gateA } = await reconnectWhileAPending();
+  const before = { st: conn.getState(), models: models.length };
+  gateA.resolve(FAIL);
+  await quietly(() => tickA);
+  assert.deepEqual(sched.pendingMs(), [5000], 'still exactly one pending poll timer');
+  assert.equal(models.length, before.models);
+  assert.deepEqual(conn.getState(), before.st, 'no state change from A (no fallback to Local)');
+  assert.equal(await quietly(() => pollsToReconnect(conn, sched, ref)), 3, 'A counted no strike');
+  conn.disconnect();
+});
+
+test('KBT-SC2-S2 (kept): a user-op unreachable on the new provider still falls back to Local at once, even with a retired poll pending', async () => {
+  const { conn, ref, tickA, gateA } = await reconnectWhileAPending();
+  await assert.rejects(ref.providers[1].opFatal());
+  const st = conn.getState();
+  assert.equal(st.provider, 'local', 'user op → immediate fallback');
+  assert.equal(st.fallback, true);
+  assert.equal(st.reconnecting, false);
+  assert.equal(conn.isPolling(), false);
+  gateA.resolve(boardResult({}));
+  await tickA;
+  assert.equal(conn.getState().provider, 'local', 'the late retired poll does not revive anything');
+  assert.equal(conn.isPolling(), false);
   conn.disconnect();
 });
 
