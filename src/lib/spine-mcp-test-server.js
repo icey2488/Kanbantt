@@ -204,9 +204,15 @@ function patchTierToInt(value) {
  *        server: project_list serves an empty enumeration and card_create ignores
  *        project targeting entirely. The card_list projection carries NO project field
  *        either way (project is server-side semantics, exactly as the real lens).
- * @returns {{ url, fetchFn, store, server, escalations, createdProjects, close }}
+ * @param {object|null} [opts.boardGetExtras]  extra TOP-LEVEL keys merged into every
+ *        board_get result next to `board` / `kanbantt_schema_version` — e.g. the
+ *        spine's optional tag-catalog keys (tag_catalog_incomplete, tag_read_skipped,
+ *        tag_read_skipped_unidentified). Sent verbatim (wrong types included) so a
+ *        test can prove the client's validation. Change it between polls with the
+ *        returned `setBoardGetExtras(obj|null)`. Default null = a normal response.
+ * @returns {{ url, fetchFn, store, server, escalations, createdProjects, setBoardGetExtras, close }}
  */
-export function createMcpTestServer({ seed, name = 'Claunker', omitTools = [], payloadStyle = 'structured', schemaVersion = 1, errorOn = {}, escalations = [], projects = null, notFoundOnUnknownEscalation = false } = {}) {
+export function createMcpTestServer({ seed, name = 'Claunker', omitTools = [], payloadStyle = 'structured', schemaVersion = 1, errorOn = {}, escalations = [], projects = null, notFoundOnUnknownEscalation = false, boardGetExtras = null } = {}) {
   const store = createStore({ storage: memStorage(), actor: { type: 'agent', id: 'spine' } });
   store.load();
   if (typeof seed === 'function') seed(store);
@@ -281,6 +287,9 @@ export function createMcpTestServer({ seed, name = 'Claunker', omitTools = [], p
     return { card };
   }
 
+  // Extra top-level board_get keys (see opts.boardGetExtras); mutable between polls.
+  let boardExtras = boardGetExtras;
+
   const board = () => {
     const snap = store.getSnapshot();
     return { board: { schema_version: 1, columns: snap.columns.map(toWireColumn), tags: snap.tags }, kanbantt_schema_version: schemaVersion };
@@ -294,7 +303,8 @@ export function createMcpTestServer({ seed, name = 'Claunker', omitTools = [], p
     }
     try {
       switch (toolName) {
-        case 'board_get': return ok(board());
+        // Only board_get carries the extras; the column/tag tools' { board } stays bare.
+        case 'board_get': return ok(boardExtras ? { ...board(), ...boardExtras } : board());
         case 'card_list': {
           const out = store.list({ since: a.updated_since ?? null, includeDeleted: !!a.include_deleted });
           let cards = out.cards;
@@ -595,6 +605,8 @@ export function createMcpTestServer({ seed, name = 'Claunker', omitTools = [], p
     /** card id → the project_id its create targeted (project-aware harness only) —
      *  the test-side analogue of Task.project_id, which the Card lens never emits. */
     createdProjects: () => new Map(createdProjects),
+    /** Replace the extra top-level board_get keys (null → a normal response). */
+    setBoardGetExtras(obj) { boardExtras = obj || null; },
     async close() {
       try { await transport.close(); } catch { /* best effort */ }
       try { await server.close(); } catch { /* best effort */ }
