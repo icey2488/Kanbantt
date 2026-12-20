@@ -30,4 +30,13 @@ export default defineConfig([
       globals: globals.node,
     },
   },
+  {
+    // Node-only test files: the private-name check's tests (C10) exercise a
+    // Node-only script, and the dashboard data-layer tests read
+    // process.platform.
+    files: ['src/lib/check-private-names.test.js', 'src/lib/dash.test.js'],
+    languageOptions: {
+      globals: globals.node,
+    },
+  },
 ])

@@ -18,7 +18,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
  * vacuously (an empty watched set would always digest-match trivially).
  *
  * RESIDUAL (see build report): this watches the BOARD side only. A spine-side
- * wire change (claunker-hermes/spine_server/server.py, spine/entity.py) is
+ * wire change (the upstream spine repository's spine_server/server.py,
+ * spine/entity.py) is
  * NOT covered by this guard — a mirror guard in the spine repo is the later,
  * out-of-scope fix.
  */

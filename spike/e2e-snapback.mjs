@@ -8,15 +8,20 @@
  * proves the same classes against the CONFORMING mock; this proves them against
  * the FastMCP/pydantic wire.
  *
- * DEV-ONLY BY CONSTRUCTION: refuses the live service (spine.icehunter.net /
- * the live :8848 default). Run a scratch instance, e.g.:
+ * DEV-ONLY BY CONSTRUCTION: refuses the live service (the host named by
+ * SPIKE_SPINE_URL and its parent domain / the live :8848 default). The live
+ * URL is not stored in the repo (risk register C10): SPIKE_SPINE_URL must be
+ * set to it, or the spike exits without connecting. Run a scratch instance,
+ * e.g. (the variable names are the ones the spine server reads, so they are
+ * kept as is; risk register C10):
  *
  *   CLAUNKER_SPINE_TOKEN=e2e CLAUNKER_SPINE_DB=C:\tmp\snapback-e2e\spine.db \
  *   CLAUNKER_SPINE_PORT=8899 python -m spine_server.server
  *
  * with one seeded project (spine.Spine.create_project), then:
  *
- *   SPINE_E2E_URL=http://127.0.0.1:8899/mcp SPINE_E2E_TOKEN=e2e node spike/e2e-snapback.mjs
+ *   SPIKE_SPINE_URL=<live spine URL> SPINE_E2E_URL=http://127.0.0.1:8899/mcp \
+ *   SPINE_E2E_TOKEN=e2e node spike/e2e-snapback.mjs
  */
 import { randomUUID } from 'node:crypto';
 
@@ -29,7 +34,30 @@ if (!url || !token) {
   console.error('SPINE_E2E_URL and SPINE_E2E_TOKEN are required (a DEV spine, never the live service).');
   process.exit(2);
 }
-if (/icehunter\.net|:8848\b/.test(url)) {
+const liveUrl = (process.env.SPIKE_SPINE_URL || '').trim();
+if (!liveUrl) {
+  console.error('SPIKE_SPINE_URL is required: set it to the LIVE spine URL so this spike can refuse it (the URL is not stored in the repo).');
+  process.exit(2);
+}
+/** A URL, or a bare host name read as https://<host>. Exits 2 when unparseable. */
+const parseTarget = (value, name) => {
+  try {
+    return new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(value) ? value : `https://${value}`);
+  } catch {
+    console.error(`${name} is not a valid URL or host name.`);
+    return process.exit(2);
+  }
+};
+const live = parseTarget(liveUrl, 'SPIKE_SPINE_URL');
+const target = parseTarget(url, 'SPINE_E2E_URL');
+// A named live host refuses its whole parent domain (sibling subdomains too);
+// an IP or single-label live host (e.g. localhost) refuses that host and port.
+const isNamedHost = (h) => h.includes('.') && !/^[\d.]+$/.test(h) && !h.startsWith('[');
+const liveDomain = isNamedHost(live.hostname) ? live.hostname.split('.').slice(-2).join('.') : null;
+const inLiveDomain = liveDomain !== null
+  && (target.hostname === liveDomain || target.hostname.endsWith(`.${liveDomain}`));
+const isLiveHost = target.host === live.host;
+if (inLiveDomain || isLiveHost || /:8848\b/.test(url)) {
   console.error(`REFUSED: ${url} looks like the LIVE spine. Point SPINE_E2E_URL at a scratch dev instance.`);
   process.exit(2);
 }

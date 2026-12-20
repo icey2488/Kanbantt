@@ -1,5 +1,5 @@
 /**
- * Claunker spine entity data layer — schema-completeness + write-admission proof.
+ * Upstream spine entity data layer — schema-completeness + write-admission proof.
  *
  * Asserts the OUTCOME of each control and proves the reject branch bites
  * (red-on-violation): R6 durable-ref, MI-1 zombie-append, MI-2 atomic resolution,
@@ -94,7 +94,7 @@ test('R6: executor-local / sandbox refs are REJECTED; durable refs are accepted'
     '/workspace/out/diff.patch',
     '/root/.cache/result',
     'sandboxes/docker/abc123/workspace/file.txt',
-    'C:\\Users\\Raide\\sandbox\\x',
+    'C:\\Users\\<USER>\\sandbox\\x',
     'file:///root/x',
     './relative/path.txt',
     '',

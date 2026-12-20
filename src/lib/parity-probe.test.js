@@ -16,7 +16,7 @@ import { assertParity, assertSelfConsistent } from './parity-assertions.js';
 import { MASK_INVENTORY, SERVER_MINTED_TIMESTAMP_KEYS } from './parity-mask.js';
 import { spawnRealSpine, createMockTarget, stopMockTarget } from './parity-lifecycle.js';
 import { sendWireStep, closeSession } from './parity-wire-step.js';
-import { identityBlock } from './parity-identity.js';
+import { identityBlock, defaultSpineRepoPath } from './parity-identity.js';
 import { PARITY_REGISTER, getStaleEntries, printRegisterReport } from './parity-register.js';
 
 const VALID_ID = '11111111-1111-4111-8111-111111111111';
@@ -263,7 +263,7 @@ test('T10d: a genuine mask-format violation on a server-minted key still reds �
  * report) this asserts the engine actually catches. ── */
 
 test('harness smoke: spawn real spine + mock target, board_get parity reds on the current real divergence', async () => {
-  const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH || 'C:\\Users\\Raide\\code\\claunker-hermes';
+  const hermesRepoPath = defaultSpineRepoPath();
   const real = await spawnRealSpine({ hermesRepoPath });
   const mock = createMockTarget();
   try {
@@ -281,7 +281,7 @@ test('harness smoke: spawn real spine + mock target, board_get parity reds on th
 });
 
 test('identityBlock reports a sha + dirty flag for both repos', () => {
-  const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH || 'C:\\Users\\Raide\\code\\claunker-hermes';
+  const hermesRepoPath = defaultSpineRepoPath();
   const block = identityBlock({ hermesRepoPath });
   assert.match(block.board.sha, /^[0-9a-f]{40}$/);
   assert.match(block.spine.sha, /^[0-9a-f]{40}$/);

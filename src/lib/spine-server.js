@@ -1,9 +1,9 @@
 /*
- * FROZEN — LOCAL/BYO-SPINE VARIANT (2026-07-31, SPEC-DIVERGENCES Register #13, claunker-ops 23afda1). No production role: the production spine is the Python/SQLite server. This module family (spine-server, spine-drive-persistence, and the spine-* modules they consume) is frozen at its spec version; its tests certify self-consistency at freeze time only. BYO revival hard-gates on contract re-verification against the live production server. Persistence-port work is tracked on board card 1c0c316a.
+ * FROZEN — LOCAL/BYO-SPINE VARIANT (2026-07-31, SPEC-DIVERGENCES Register #13, companion ops repository 23afda1). No production role: the production spine is the Python/SQLite server. This module family (spine-server, spine-drive-persistence, and the spine-* modules they consume) is frozen at its spec version; its tests certify self-consistency at freeze time only. BYO revival hard-gates on contract re-verification against the live production server. Persistence-port work is tracked on board card 1c0c316a.
  */
 
 /**
- * Claunker MCP spine SERVER — the method surface (Phase 2, Step 3 capstone).
+ * Local MCP spine SERVER — the method surface (Phase 2, Step 3 capstone).
  *
  * This is the SEAM, not new domain logic. It assembles the proven layers:
  *   - WRITES  route through the entity layer (spine-entities.js): MI-1, MI-2,
@@ -19,7 +19,7 @@
  *             SPINE_FILE_NAME below, asserted != card STORAGE_KEY.
  *
  * GOVERNED-WRITE is INHERITED, not performed here: every write the spine records
- * originated on the Hermes dispatch path, already tiered/authorized by the armed
+ * originated on the orchestrator's dispatch path, already tiered/authorized by the armed
  * classifier (Step 2a/2b). The spine server does NOT call the classifier and adds
  * NO tiering/authorization gate — it is a ledger of what the governed dispatch
  * produced. (If a gate ever feels needed here, that is the wrong layer — a finding.)
@@ -38,7 +38,8 @@ import { ingestState, columnForState, KANBANTT_COLUMNS } from './spine-projectio
 
 /** The spine's Drive file — a SEPARATE file from the Kanbantt board blob
  *  (card-store STORAGE_KEY === 'kanbantt_data_v1'). Distinct schema_version
- *  lineage; spine state never co-mingles with the board state. */
+ *  lineage; spine state never co-mingles with the board state. The value is a
+ *  persisted file name existing data depends on, so it is kept (risk register C10). */
 export const SPINE_FILE_NAME = 'claunker_spine_v1';
 export const SPINE_SCHEMA_VERSION = 1;
 
@@ -312,7 +313,7 @@ export function createSpineServer({ persistence = createMemoryPersistence(), dep
       persist();
       return renderTaskView(taskId);
     },
-    // EXTENSION (not in Foundation 02): record a Hermes orchestration state through
+    // EXTENSION (not in Foundation 02): record an orchestrator state through
     // the ingest projection. The board spec has no ingest — this is the deliberate
     // orchestration-domain method the user pre-authorized. Reads tier (ready/claimed
     // disambig) + delivery-Artifact presence (done disambig) via ingestState, then

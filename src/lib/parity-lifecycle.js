@@ -118,6 +118,8 @@ export async function spawnRealSpine({
 
   const child = spawn(resolvedPython, ['-m', 'spine_server.server'], {
     cwd: hermesRepoPath,
+    // These variable names are read by the spine server (a separate repository),
+    // so they are kept exactly as it expects them (risk register C10).
     env: {
       ...process.env,
       CLAUNKER_SPINE_TOKEN: token,

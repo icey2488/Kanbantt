@@ -1,10 +1,10 @@
 /**
- * Claunker spine — four-entity DATA LAYER (entities + write-admission invariants).
+ * Upstream spine — four-entity DATA LAYER (entities + write-admission invariants).
  *
- * Per claunker-spine-schema-ratified.md. This is the data layer ONLY: the
+ * Per the ratified spine schema document. This is the data layer ONLY: the
  * in-memory representation, constructors, and write operations that produce a
  * blob the existing sync-merge.js consumes. NO MCP server, NO method surface, NO
- * Hermes-ingest / Kanbantt-render projections (next steps).
+ * orchestrator-ingest / Kanbantt-render projections (next steps).
  *
  * Two layers of correctness, both at the CREATE/WRITE boundary (never in the
  * merge — the merge stays schema-dumb per R3):
@@ -249,7 +249,7 @@ export function createSpineStore(deps = {}) {
     },
 
     /**
-     * Record a lifecycle-state transition (the value the Hermes→spine ingest
+     * Record a lifecycle-state transition (the value the orchestrator→spine ingest
      * projection computed, e.g. running→dispatched, done→delivered). Validates
      * the lifecycle ENUM only — there is deliberately NO transition state-machine:
      * the spine is a LEDGER of an already-governed dispatch, it does not re-govern

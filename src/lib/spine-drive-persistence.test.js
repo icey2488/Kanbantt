@@ -66,8 +66,9 @@ function makePort(drive, storage = mkStorage()) {
 /* Separate Drive file — hard                                          */
 /* ================================================================== */
 
-test('separate file: the spine port targets "claunker_spine_v1", never the board key', () => {
+test('separate file: the spine port targets the pinned spine file name, never the board key', () => {
   const port = makePort(makeStubDrive());
+  // Pinned literal: the persisted Drive file name is a runtime identifier (C10 exception).
   assert.equal(port.fileName, 'claunker_spine_v1');
   assert.notEqual(port.fileName, STORAGE_KEY);
   assert.equal(STORAGE_KEY, 'kanbantt_data_v1', 'board key (sanity)');

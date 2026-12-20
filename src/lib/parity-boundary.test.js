@@ -2,7 +2,7 @@
  * C3 — BOUNDARY PAIRS (seam-audit card 9aeca184, build 2). Every limit from
  * parity-budget.js, both assertion classes, at the documented write-boundary
  * caps (docs/kanbantt-mcp-spec.md §Card "Unmodeled / foreign fields";
- * concrete numbers in claunker-hermes/spine/entity.py).
+ * concrete numbers in the upstream spine repository's spine/entity.py).
  *
  * AT-LIMIT: accepted by BOTH targets AND self-consistent (byte-exact
  * read-back) on BOTH — the case C3 itself motivates: "a parity probe cannot
@@ -43,8 +43,9 @@ import {
   MAX_DESCRIPTION_LEN, MAX_METADATA_KEYS, MAX_METADATA_VALUE_LEN,
   MAX_METADATA_DEPTH, MAX_METADATA_BYTES,
 } from './parity-budget.js';
+import { defaultSpineRepoPath } from './parity-identity.js';
 
-const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH || 'C:\\Users\\Raide\\code\\claunker-hermes';
+const hermesRepoPath = defaultSpineRepoPath();
 const MOCK_PROJECT = { id: '22222222-2222-4222-8222-222222222222', name: 'probe-fixture', created_at: '2026-01-01T00:00:00.000Z' };
 
 const real = await spawnRealSpine({ hermesRepoPath, seedProjects: ['probe-fixture'] });
