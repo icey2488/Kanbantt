@@ -94,7 +94,7 @@ test('R6: executor-local / sandbox refs are REJECTED; durable refs are accepted'
     '/workspace/out/diff.patch',
     '/root/.cache/result',
     'sandboxes/docker/abc123/workspace/file.txt',
-    'C:\\Users\\Raide\\sandbox\\x',
+    'C:\\Users\\<USER>\\sandbox\\x',
     'file:///root/x',
     './relative/path.txt',
     '',

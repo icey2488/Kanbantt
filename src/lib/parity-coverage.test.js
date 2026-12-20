@@ -36,8 +36,9 @@ import assert from 'node:assert/strict';
 import { spawnRealSpine, createMockTarget, stopMockTarget } from './parity-lifecycle.js';
 import { sendWireStep, closeSession } from './parity-wire-step.js';
 import { assertParity, assertSelfConsistent } from './parity-assertions.js';
+import { defaultSpineRepoPath } from './parity-identity.js';
 
-const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH || 'C:\\Users\\Raide\\code\\claunker-hermes';
+const hermesRepoPath = defaultSpineRepoPath();
 const MOCK_PROJECT = { id: '22222222-2222-4222-8222-222222222222', name: 'probe-fixture', created_at: '2026-01-01T00:00:00.000Z' };
 
 const real = await spawnRealSpine({ hermesRepoPath, seedProjects: ['probe-fixture'] });

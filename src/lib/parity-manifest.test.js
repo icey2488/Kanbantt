@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { diffToolManifest, REAL_TOOL_COUNT_FLOOR } from './parity-manifest.js';
 import { listTools, closeSession } from './parity-wire-step.js';
 import { spawnRealSpine, createMockTarget, stopMockTarget } from './parity-lifecycle.js';
+import { defaultSpineRepoPath } from './parity-identity.js';
 
 /* ── PURE-LOGIC PROOFS: no wire call, so these can never flake and always
  * stay green regardless of either target's live state. ── */
@@ -80,7 +81,7 @@ test('M4: a live target advertising zero tools REDS on the floor', async () => {
  * a finding rather than resolving it here. ── */
 
 test('M5: live manifest union — pins the CURRENT real(11)-vs-mock(20) gap (Finding 1, unresolved)', async () => {
-  const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH || 'C:\\Users\\Raide\\code\\claunker-hermes';
+  const hermesRepoPath = defaultSpineRepoPath();
   const real = await spawnRealSpine({ hermesRepoPath });
   const mock = createMockTarget();
   try {
@@ -136,7 +137,7 @@ const OPTIONAL_CAPABILITY_TOOLS = [
 ].sort();
 
 test('M6: live manifest union — harness real-deployment-equivalent surface (11) matches real spine (11); Finding 1 resolved as probe-config', async () => {
-  const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH || 'C:\\Users\\Raide\\code\\claunker-hermes';
+  const hermesRepoPath = defaultSpineRepoPath();
   const real = await spawnRealSpine({ hermesRepoPath });
   const equivalentMock = createMockTarget({ omitTools: OPTIONAL_CAPABILITY_TOOLS });
   try {
