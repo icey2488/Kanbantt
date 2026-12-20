@@ -96,6 +96,18 @@ exit: 1 (DRIFT)
   drift card shows `exit N: PIN_MISMATCH`) and attaches to no copy. A copy's
   own pin state comes from its `CHECKED` revisions and from the snapshot's
   `pinned_revision` against the canonical revision ("pin behind").
+- A pin that is not reachable on the canonical branch is reported as
+  `DRIFT doc=... copy=... reason=pin not on canonical`: an ordinary `DRIFT`
+  on that copy, with the reason kept in `drift_detail`.
+- `REMOTE_MISMATCH repo=<repo>` (a repository whose origin is not the
+  manifest's) is repo-level, like `UNMANIFESTED_DUPLICATE repo=... path=...`
+  and `FRESHNESS_ABORT repo=...`: no `copy=`, so it is a condition of the
+  report (`exit 7: REMOTE_MISMATCH` on the drift card) and attaches to no
+  copy.
+- The reader knows these copy conditions: `DRIFT`, `MISSING_COPY`,
+  `STALENESS`, `PIN_MISMATCH`, `HEADER_UNPARSEABLE`. Any other name that
+  reaches a copy is kept and flagged "unrecognized condition", and the
+  copy is never shown in step.
 - `at:` (also `ran_at:` or `generated_at:`) is when the checker ran. Every
   such line is validated. Its whole value must be a full ISO 8601 date and
   time with a zone whose day exists, with at most millisecond precision
@@ -168,7 +180,9 @@ which derives the result and its label again from the validated fields
   copy's key goes to `opts.future` (the builder writes
   `drift_report.future`). A stored evidence time more than 5 minutes in the
   future is skipped when deciding whether a run is older, so it never
-  blocks a correctly dated report. The reader flags a copy whose
+  blocks a correctly dated report. These comparisons are made at full
+  precision: a stored time one nanosecond past the limit is past it. The
+  reader flags a copy whose
   `last_verified` or `evidence_at` is more than 5 minutes after its own
   clock, or that has a `future_verified`, as "future check time" and
   unverified.
@@ -197,12 +211,21 @@ which derives the result and its label again from the validated fields
   builder's clock nor a config date is used as a check time. The feed's
   `fetched_at` (its freshness) may still come from the config or the export
   file's modification time; that never verifies a copy.
+- **Document matching comes first.** A condition or `CHECKED` line belongs
+  to a document when its `doc` is absent, or is text naming the document's
+  canonical `repo:path` (any `doc`, when the document has no canonical
+  location). A `doc` that is present but blank or not text names no
+  document. Only lines that belong to a copy's document change that copy;
+  a copy named only by lines for another document is left exactly as it
+  was (review round 6: a newer `CHECKED` for `src:OTHER.md` cleared the
+  `DRIFT`, diff and verification time of the `src:POLICY.md` copy at the
+  same path). A report object's `covered` list counts only for a copy that
+  no condition or `CHECKED` line names.
 - **Revisions.** When a dated run is applied, the copy's
   `evidence_revisions` is set from the run's `CHECKED` line for that copy:
-  `{ doc, canonical_sha, recorded_sha, copy_sha }`. Only lines whose `doc` is
-  absent or names the document's canonical `repo:path` are used. No such
-  line, two lines that disagree, or a line with no revision keys gives
-  `null`. The adapter does not decide whether the copy is in step; the
+  `{ doc, canonical_sha, recorded_sha, copy_sha }`. Only lines that belong
+  to the document (above) are used. No such line, two lines that disagree,
+  or a line with no revision keys gives `null`. The adapter does not decide whether the copy is in step; the
   reader does (`governanceRows`, `docs/DASHBOARD-SNAPSHOT-SPEC.md`
   "Governance"): only evidence whose `canonical_sha` is the document's
   canonical revision and whose `recorded_sha` is the copy's pinned revision
@@ -210,17 +233,33 @@ which derives the result and its label again from the validated fields
   revision keys, shows "checked, revision unbound".
 - The drift source's `covers` (its feed topics) is always `["governance"]`
   unless the config sets `topics`. Copy names never become topics.
-- **Ordering across rebuilds depends on the config.** The builder reads no
-  earlier snapshot. Each build starts from the copies in the builder config,
-  so "evidence never goes backwards" holds only against the evidence those
-  copies carry (`evidence_at`, `last_verified`, `previous_verified`,
-  `evidence_revisions`). Rebuilding from a config that does not carry the
-  newer result can apply an older export, and the new snapshot replaces the
-  old one on import. To keep ordering across builds, carry each copy's
-  evidence fields from the last snapshot into the config before rebuilding,
-  or build only from the newest export. Reading the previous snapshot in
-  the builder was not added: it would mean reading the `--out` path, which
-  is guarded only by a check before the build.
+- **Ordering across rebuilds: carry the whole drift state.** Each build
+  starts from the copies in the builder config, so "evidence never goes
+  backwards" holds only against the drift state those copies carry. That
+  state is every field `applyDriftReport` writes on a copy
+  (`DRIFT_STATE_FIELDS`): `condition`, `conditions`, `drift_detail`,
+  `diff`, `present`, `last_verified`, `previous_verified`, `evidence_at`,
+  `future_verified`, `evidence_revisions` and `evidence_conflict`. Carrying
+  only the times keeps the cutoff but loses the conditions, the diff and
+  the markers, so an ignored older export would still turn "drifted" or
+  "evidence conflicted" into "checked, revision unbound" (review round 6).
+  Two ways to carry it:
+  - `inputs.previous_snapshot: { "path": ... }` names the last snapshot.
+    The builder reads and validates it (it never writes it) and, before
+    applying the new report, `carryDriftState` replaces each matching
+    copy's drift state (matched by document id and `repo:path`) with the
+    snapshot's, field for field (a field the snapshot's copy lacks is
+    removed), unless the config's own copy carries strictly newer
+    evidence. Definitions (pins, `required`, canonical, approval) always
+    come from the config. A previous snapshot that cannot be read, is not
+    JSON or does not validate stops the build (`previous-unreadable`),
+    because silently starting from the config would lose the state. It may
+    be the same file as `--out`; it is read before the build writes.
+  - By hand: copy all of the fields above for each copy from the last
+    snapshot into the config.
+  Without either, rebuilding from a config that does not carry the newer
+  result can apply an older export, and the new snapshot replaces the old
+  one on import; build only from the newest export.
 
 The canonical documents, their required copies, pins and **approval records**
 come from the builder config, never from the report. The report says whether
@@ -389,6 +428,7 @@ them out and they show as unknown.
   "governance": { "documents": [], "pointers": [] },
   "requests": [],
   "inputs": {
+    "previous_snapshot": { "path": "snapshot.json" },
     "drift_report": { "path": "exports/drift.txt", "fetched_at": "2026-12-17T08:00:00Z", "enrolled": ["repo-b:docs/SPEC.md"] },
     "review_log":   { "path": "exports/review-log.csv", "seats": { "reviewSeats": ["seat-A", "seat-B"], "jobSeats": ["Job"] } },
     "findings":     { "path": "exports/findings.csv", "include_text": false },
@@ -409,6 +449,9 @@ snapshot in a private location, never in this repository.
   `governance`; review log: `reviews`; findings: `findings`; status lines:
   `requests`; repos: `repos`). An older config's `drift_report.covers` list
   of copies is ignored: it is neither topics nor coverage.
+- `previous_snapshot` (optional) is the last snapshot, read only to carry
+  each copy's drift state forward ("Drift check", ordering across
+  rebuilds). It is not a feed and adds no source.
 
 ## Writing a new adapter
 

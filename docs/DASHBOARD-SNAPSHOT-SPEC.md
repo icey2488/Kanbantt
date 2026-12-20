@@ -355,7 +355,10 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   - Copy: `{ repo, path, required, present, pinned_revision, current_revision, last_verified, previous_verified, evidence_at, future_verified, evidence_revisions, evidence_conflict, condition, conditions[], diff }`.
     `condition` is the first drift-check condition for the copy and
     `conditions` lists all of them (drift-check names: `DRIFT`,
-    `MISSING_COPY`, `STALENESS`, `PIN_MISMATCH`, `HEADER_UNPARSEABLE`, ...).
+    `MISSING_COPY`, `STALENESS`, `PIN_MISMATCH`, `HEADER_UNPARSEABLE`;
+    compared without regard to case). Any other condition name on a copy
+    is kept, flagged "unrecognized condition" and listed as not
+    recognized, and the copy is never in step.
     `diff` is text or absent; a copy the checker reports clean has its old
     `diff` removed, so a stale diff never shows as drifted.
     `last_verified` is the current dated check, or `null` when the newest
@@ -372,7 +375,9 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
     this copy in the newest applied run (`null` when the line carried none).
     Each sha is a commit hash (7 to 64 hex digits, kept lowercase); any other
     value is `null` with a warning. `doc` is the document the checker named
-    (`repo:path`). `evidence_conflict` is `conflicted` (a result at the same
+    (`repo:path`). A `doc` that is present but blank or not text is `null`
+    with `doc_invalid: true` and a warning; such evidence never binds, and
+    the marker is kept on every later reading. `evidence_conflict` is `conflicted` (a result at the same
     instant as the stored evidence disagreed with it) or `ambiguous` (a
     result in the same millisecond as finer-grained stored evidence, whose
     order cannot be decided); any other present value is read as
@@ -384,8 +389,9 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
     verification in the last 7 days, a `last_verified` older than
     `evidence_at` at full precision, or a future check time), future check
     time (`last_verified` or `evidence_at` more than 5 minutes after the
-    reader's clock, or a `future_verified`), evidence conflicted, evidence
-    order ambiguous, and checked, revision unbound. "Pin behind" uses the
+    reader's clock, compared at full precision, or a `future_verified`),
+    evidence conflicted, evidence order ambiguous, unrecognized condition,
+    and checked, revision unbound. "Pin behind" uses the
     revision rule below, so a short pin is not behind the full hash it
     abbreviates.
   - **In step** is shown only with no flag. Besides a current dated check,
@@ -396,7 +402,11 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
     canonical `repo:path`. Revisions compare by one rule: two full hashes
     (40 or more hex digits) must be equal; otherwise a hash is the same
     revision as a longer hash it abbreviates; non-hash text must be equal
-    after normalization. A copy with a current check and no condition whose
+    after normalization. When the snapshot's pin is the canonical revision
+    by that rule, all four revisions (canonical, pin, `canonical_sha`,
+    `recorded_sha`) must also be the same revision pairwise, so two
+    different full hashes that each extend a short pin do not bind. A
+    `doc_invalid` marker never binds. A copy with a current check and no condition whose
     evidence has no revisions, other revisions, or none at all (a copy
     written before this field existed) is flagged "checked, revision
     unbound" and is never green. The comparison is made when the snapshot
@@ -417,8 +427,10 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   and, when present, text `copy` and `doc`. An omitted `conditions` is an
   empty list (so exit 0 with no `conditions` is clean). `conditions: null`
   is malformed, like a non-list. A condition with no `copy` (for example
-  the real checker's manifest-wide `PIN_MISMATCH declared=... actual=...`)
-  belongs to the report and attaches to no copy.
+  the real checker's manifest-wide `PIN_MISMATCH declared=... actual=...`,
+  or the repo-level `REMOTE_MISMATCH repo=...`) belongs to the report and
+  attaches to no copy. A condition or `CHECKED` line whose `doc` names
+  another document attaches to no copy of this one.
   `exit_problem` is the failure marker: `null`, or one of `invalid`, `time`,
   `conflict` (set by the parser), `conditions` (set by the reader when
   `conditions` is null, not a list or has a malformed entry; the malformed
@@ -447,7 +459,8 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   that already had newer evidence, so this run was not applied to them (a
   warning); `conflicted` lists covered copies where this run disagreed with
   evidence of the same time or could not be ordered against it (a
-  warning); `future` lists covered copies this run did not verify because
+  warning; the drift card and the warning name both cases, so an
+  undecidable order is not reported as a disagreement); `future` lists covered copies this run did not verify because
   it is dated in the future (a warning); none is a feed topic.
 - A copy's `last_verified` comes only from a checker-emitted result for that
   copy in a run, dated with the checker's own run time, and never moves
@@ -455,11 +468,16 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   copy. A run with no run time, or one dated more than 5 minutes after the
   builder's clock, verifies nothing (see `docs/DASHBOARD-ADAPTERS.md`).
   "In step" is also bound to the revisions the checker compared (above).
-- Ordering across rebuilds depends on the builder config: the builder does
-  not read an earlier snapshot, so a drift report is compared only with the
-  evidence the config's copies carry. Rebuilding from a config that does not
-  carry the newer evidence can apply an older export (see
-  `docs/DASHBOARD.md` and `docs/DASHBOARD-ADAPTERS.md`).
+- Ordering across rebuilds: a drift report is compared with the drift
+  state the copies carry when the builder starts. The builder carries a
+  copy's whole applied drift state (`condition`, `conditions`,
+  `drift_detail`, `diff`, `present`, `last_verified`, `previous_verified`,
+  `evidence_at`, `future_verified`, `evidence_revisions`,
+  `evidence_conflict`) from the previous snapshot named in its config, or
+  the owner copies those fields into the config; an older export is then
+  ignored and the copy's state is unchanged. Without either, a rebuild can
+  apply an older export (see `docs/DASHBOARD.md` and
+  `docs/DASHBOARD-ADAPTERS.md`).
 
 The dashboard never syncs, advances a pin or marks anything ratified.
 

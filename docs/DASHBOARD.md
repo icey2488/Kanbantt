@@ -131,13 +131,22 @@ left alone.
 2. In the Dashboard tab, choose **Import snapshot** and pick the file.
 3. To update, build again and choose **Import newer**. Requests resolved since
    the last import drop off, and the change list shows what moved.
-   The builder does not read your previous snapshot. Drift results are
-   ordered only against the evidence the builder config's copies carry, so
-   rebuilding from an unchanged config with an older drift export can
-   replace a newer result. Build from the newest export, or copy each
-   copy's evidence fields (`evidence_at`, `last_verified`,
-   `previous_verified`, `evidence_revisions`) from the last snapshot into
-   the config first (`docs/DASHBOARD-ADAPTERS.md`, "Drift check").
+   Drift results are ordered against the drift state the copies carry. To
+   keep that state across builds, name the last snapshot in the config as
+   `inputs.previous_snapshot` (`{ "path": "snapshot.json" }`): the builder
+   reads it (it never writes it), and carries each copy's whole applied
+   drift state onto the config's copies before applying the new export, so
+   an older export is ignored and nothing about the copy changes ("drifted"
+   stays drifted, "evidence conflicted" stays conflicted). If that file
+   cannot be read or does not validate, the build stops
+   (`error previous-unreadable`). Without it, either build only from the
+   newest export, or copy every drift state field of each copy from the
+   last snapshot into the config: `condition`, `conditions`,
+   `drift_detail`, `diff`, `present`, `last_verified`,
+   `previous_verified`, `evidence_at`, `future_verified`,
+   `evidence_revisions` and `evidence_conflict` (copying only the times
+   loses the conditions and markers). See `docs/DASHBOARD-ADAPTERS.md`,
+   "Drift check".
 
 Format: `docs/DASHBOARD-SNAPSHOT-SPEC.md`.
 
