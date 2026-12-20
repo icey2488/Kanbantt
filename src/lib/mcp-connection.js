@@ -148,6 +148,11 @@ export function createMcpConnection({
   // originated fatal (count a strike) from a user-op fatal (degrade instantly).
   let pollInFlight = false;
   let unreachableStrikes = 0;
+  // Poll generation (KBT-SC-S1): bumped each time a poll STARTS. Polls can overlap
+  // (pollNow from the "Show archived" toggle while a scheduled poll is in flight),
+  // and whichever finishes last would otherwise publish — an older poll could
+  // restore state a newer one already cleared. Only the newest started poll publishes.
+  let pollGeneration = 0;
 
   // Reconnect state: the controller cycles through a backoff retry loop on both
   // mid-session poll failures and initial-load failures. wasConnected distinguishes
@@ -427,6 +432,7 @@ export function createMcpConnection({
     // Capture the active provider: a mid-poll teardown/degrade nulls the closure `provider`,
     // and the captured `active` keeps the in-flight calls from crashing on it.
     const active = provider;
+    const generation = ++pollGeneration;
     // Full snapshot each tick (sync_token incremental sync is a later
     // optimization): board_get for columns + tags, card_list for the live cards. The
     // server's `column_id` is authoritative — never recomputed here.
@@ -443,6 +449,11 @@ export function createMcpConnection({
       // successor-clobber the disposed guard closes.
       if (disposed || state.provider !== 'mcp' || state.reconnecting) return;
       unreachableStrikes = 0; // a clean poll cycle heals the background-strike counter (FIX C)
+      // Superseded (KBT-SC-S1): a newer poll started while this one was in flight,
+      // so its result (or its failure) is the current one — this older snapshot must
+      // not publish over it. The strike reset above is unchanged: a clean round trip
+      // is still evidence the spine is reachable.
+      if (generation !== pollGeneration) return;
       applyModel(buildModel(board, cards, incArch, boardOut));
     } finally {
       pollInFlight = false;
