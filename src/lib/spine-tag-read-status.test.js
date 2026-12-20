@@ -15,6 +15,8 @@ import {
   tagCatalogNotice,
   moreLabel,
   unidentifiedLabel,
+  isCardArchiveVisible,
+  visibleBoardCardIds,
   NOTICE_LIST_CAP,
 } from './spine-tag-read-status.js';
 
@@ -59,7 +61,8 @@ test('tag_read_skipped wrong type → absent', () => {
 
 test('tag_read_skipped drops non-string/empty/duplicate entries; all-bad or empty list → absent', () => {
   assert.deepEqual(readTagCatalogKeys({ tag_read_skipped: ['a1', 3, '', null, 'a1', { id: 'x' }, 'b2'] }).tag_read_skipped, ['a1', 'b2']);
-  assert.deepEqual(readTagCatalogKeys({ tag_read_skipped: [1, null, ''] }), {});
+  // A supplied list that loses every entry is absent, but recorded as dropped (KBT-SC-S3).
+  assert.deepEqual(readTagCatalogKeys({ tag_read_skipped: [1, null, ''] }), { tag_read_details_dropped: true });
   assert.deepEqual(readTagCatalogKeys({ tag_read_skipped: [] }), {});
 });
 
@@ -74,22 +77,38 @@ test('tag_read_skipped_unidentified wrong type → absent', () => {
   }
 });
 
-test('tag_read_skipped_unidentified drops malformed entries; data_id_repr of a wrong type → null', () => {
+test('tag_read_skipped_unidentified drops malformed entries; data_id_repr is never coerced (KBT-SC-S3)', () => {
   const out = readTagCatalogKeys({
     tag_read_skipped_unidentified: [
       null, 'str', [1],
-      { rowid: '7', id_repr: 'a' },      // rowid not a number
-      { rowid: 1.5, id_repr: 'a' },      // rowid not an integer
-      { rowid: 2, id_repr: 42 },         // id_repr not a string
-      { rowid: 3, id_repr: 'ok', data_id_repr: 9 },   // data_id_repr wrong type → null
-      { rowid: 4, id_repr: 'ok2' },                    // data_id_repr missing → null
+      { rowid: '7', id_repr: 'a', data_id_repr: null },   // rowid not a number
+      { rowid: 1.5, id_repr: 'a', data_id_repr: null },   // rowid not an integer
+      { rowid: 2, id_repr: 42, data_id_repr: null },      // id_repr not a string
+      { rowid: 3, id_repr: 'num', data_id_repr: 9 },      // data_id_repr numeric → dropped
+      { rowid: 4, id_repr: 'missing' },                   // data_id_repr missing → dropped
+      { rowid: 5, id_repr: 'undef', data_id_repr: undefined }, // not explicitly null → dropped
+      { rowid: 6, id_repr: 'obj', data_id_repr: {} },     // object → dropped
+      { rowid: 7, id_repr: 'bool', data_id_repr: false }, // boolean → dropped
+      { rowid: 8, id_repr: 'ok-null', data_id_repr: null }, // explicit null → kept
+      { rowid: 9, id_repr: 'ok-str', data_id_repr: "'c-9'" }, // string → kept
     ],
   });
   assert.deepEqual(out.tag_read_skipped_unidentified, [
-    { rowid: 3, id_repr: 'ok', data_id_repr: null },
-    { rowid: 4, id_repr: 'ok2', data_id_repr: null },
+    { rowid: 8, id_repr: 'ok-null', data_id_repr: null },
+    { rowid: 9, id_repr: 'ok-str', data_id_repr: "'c-9'" },
   ]);
-  assert.deepEqual(readTagCatalogKeys({ tag_read_skipped_unidentified: [null, { rowid: 'x' }] }), {});
+  assert.equal(out.tag_read_details_dropped, undefined, 'some entries survived → not "all dropped"');
+});
+
+test('tag_read_skipped_unidentified: every entry malformed → list absent, recorded as dropped (KBT-SC-S3)', () => {
+  assert.deepEqual(readTagCatalogKeys({ tag_read_skipped_unidentified: [null, { rowid: 'x' }] }), { tag_read_details_dropped: true });
+  assert.deepEqual(
+    readTagCatalogKeys({ tag_catalog_incomplete: true, tag_read_skipped_unidentified: [{ rowid: 1, id_repr: 'a' }, { rowid: 2, id_repr: 'b', data_id_repr: 3 }] }),
+    { tag_catalog_incomplete: true, tag_read_details_dropped: true },
+  );
+  // An empty list or a non-list is plain absence, not "dropped".
+  assert.deepEqual(readTagCatalogKeys({ tag_read_skipped_unidentified: [] }), {});
+  assert.deepEqual(readTagCatalogKeys({ tag_read_skipped_unidentified: { rowid: 1 } }), {});
 });
 
 test('both lists present → both kept', () => {
@@ -100,6 +119,8 @@ test('both lists present → both kept', () => {
 test('validation is idempotent (validating a validated object gives the same keys)', () => {
   const once = readTagCatalogKeys({ tag_catalog_incomplete: true, tag_read_skipped: ['a1', 2], tag_read_skipped_unidentified: [U1, null] });
   assert.deepEqual(readTagCatalogKeys(once), once);
+  const dropped = readTagCatalogKeys({ tag_catalog_incomplete: true, tag_read_skipped_unidentified: [{ rowid: 1, id_repr: 'a' }] });
+  assert.deepEqual(readTagCatalogKeys(dropped), dropped, 'the dropped marker survives re-validation');
 });
 
 /* ---------------- withTagCatalogKeys: the provider seam ---------------- */
@@ -115,6 +136,19 @@ test('withTagCatalogKeys: valid keys kept, invalid keys removed, other keys unto
     tag_catalog_incomplete: 'yes', tag_read_skipped: ['a1'], tag_read_skipped_unidentified: 'nope',
   });
   assert.deepEqual(out, { board: { tags: [] }, kanbantt_schema_version: 1, tag_read_skipped: ['a1'] });
+});
+
+test('withTagCatalogKeys: an all-malformed list becomes the dropped marker; a server-sent marker is ignored', () => {
+  const out = withTagCatalogKeys({
+    board: {}, kanbantt_schema_version: 1,
+    tag_catalog_incomplete: true, tag_read_skipped_unidentified: [{ rowid: 1, id_repr: 'a', data_id_repr: 2 }],
+  });
+  assert.deepEqual(out, { board: {}, kanbantt_schema_version: 1, tag_catalog_incomplete: true, tag_read_details_dropped: true });
+  // The internal key is Kanbantt's own: a server cannot set it.
+  assert.deepEqual(
+    withTagCatalogKeys({ board: {}, kanbantt_schema_version: 1, tag_read_details_dropped: true }),
+    { board: {}, kanbantt_schema_version: 1 },
+  );
 });
 
 test('withTagCatalogKeys: non-object passes through', () => {
@@ -183,6 +217,34 @@ test('2c: flag only → catalog-unread message, no lists', () => {
   assert.equal(n.markIds.size, 0);
 });
 
+test('supplied list with every entry dropped → distinct "details could not be shown" line, not 2c (KBT-SC-S3)', () => {
+  const raw = { tag_catalog_incomplete: true, tag_read_skipped_unidentified: [{ rowid: 1, id_repr: 'a' }, { rowid: 2, id_repr: 'b', data_id_repr: 7 }] };
+  const n = tagCatalogNotice(readTagCatalogKeys(raw), ['a1']);
+  assert.ok(n, 'the incomplete notice still shows');
+  assert.equal(n.unread, null, 'not presented as the whole-catalog failure');
+  assert.equal(n.dropped.message, 'Spine reported rows whose tags could not be read, but their details could not be shown.');
+  assert.equal(n.skipped, null);
+  assert.equal(n.unidentified, null);
+  assert.equal(n.markIds.size, 0);
+  // Same for an all-malformed tag_read_skipped list, and with the raw model too.
+  const n2 = tagCatalogNotice({ tag_catalog_incomplete: true, tag_read_skipped: [1, ''] }, []);
+  assert.equal(n2.unread, null);
+  assert.ok(n2.dropped);
+});
+
+test('one valid list plus one all-dropped list → the valid section and the dropped line', () => {
+  const n = tagCatalogNotice({ tag_catalog_incomplete: true, tag_read_skipped: ['a1'], tag_read_skipped_unidentified: [{ rowid: 1, id_repr: 'x' }] }, ['a1']);
+  assert.equal(n.skipped.total, 1);
+  assert.ok(n.dropped);
+  assert.equal(n.unread, null);
+});
+
+test('2c still applies when no list was supplied at all (flag only)', () => {
+  const n = tagCatalogNotice({ tag_catalog_incomplete: true }, []);
+  assert.equal(n.dropped, null);
+  assert.ok(n.unread);
+});
+
 test('both lists → both sections, no catalog-unread message', () => {
   const n = tagCatalogNotice({ tag_catalog_incomplete: true, tag_read_skipped: ['a1'], tag_read_skipped_unidentified: [U1] }, ['a1']);
   assert.ok(n.skipped);
@@ -218,6 +280,51 @@ test(`each visible list is capped at ${NOTICE_LIST_CAP} with "and N more"`, () =
   assert.equal(n.unidentified.more, 10);
   assert.equal(moreLabel(5), 'and 5 more');
   assert.equal(moreLabel(0), null);
+});
+
+/* ---------------- archive visibility: the board's rule drives the split (KBT-SC-S2) ---------------- */
+
+const LIVE = { id: 'live', column_id: 'todo', archived_at: null };
+const ARCH = { id: 'arch', column_id: 'done', archived_at: '2026-12-01T00:00:00Z' };
+const GONE = { id: 'gone', column_id: 'todo', archived_at: null, deleted_at: '2026-12-02T00:00:00Z' };
+const LOCAL = { id: 'local', status: 'todo' }; // local-mode task: no archived_at at all
+
+test('isCardArchiveVisible: archived shown only with Show archived on; deleted never; no archived_at → visible', () => {
+  assert.equal(isCardArchiveVisible(LIVE, false), true);
+  assert.equal(isCardArchiveVisible(ARCH, false), false);
+  assert.equal(isCardArchiveVisible(ARCH, true), true);
+  assert.equal(isCardArchiveVisible(GONE, true), false);
+  assert.equal(isCardArchiveVisible(LOCAL, false), true);
+  assert.equal(isCardArchiveVisible(null, true), false);
+});
+
+test('visibleBoardCardIds applies the same rule', () => {
+  assert.deepEqual(visibleBoardCardIds([LIVE, ARCH, GONE, LOCAL], false), ['live', 'local']);
+  assert.deepEqual(visibleBoardCardIds([LIVE, ARCH, GONE, LOCAL], true), ['live', 'arch', 'local']);
+  assert.deepEqual(visibleBoardCardIds(undefined, true), []);
+});
+
+test('skipped archived card, Show archived OFF → not on the board, not marked', () => {
+  const model = { cards: [LIVE, ARCH], tag_catalog_incomplete: true, tag_read_skipped: ['arch', 'live'] };
+  const n = tagCatalogNotice(model, visibleBoardCardIds(model.cards, false));
+  assert.deepEqual(n.skipped.onBoard.items, ['live']);
+  assert.deepEqual(n.skipped.notOnBoard.items, ['arch'], 'hidden archived card is listed as not on the board');
+  assert.deepEqual([...n.markIds], ['live'], 'and gets no "tags not read" marker');
+});
+
+test('skipped archived card, Show archived ON → on the board and marked', () => {
+  const model = { cards: [LIVE, ARCH], tag_catalog_incomplete: true, tag_read_skipped: ['arch', 'live'] };
+  const n = tagCatalogNotice(model, visibleBoardCardIds(model.cards, true));
+  assert.deepEqual(n.skipped.onBoard.items, ['arch', 'live']);
+  assert.deepEqual(n.skipped.notOnBoard.items, []);
+  assert.deepEqual([...n.markIds].sort(), ['arch', 'live']);
+});
+
+test('skipped deleted card → not on the board regardless of Show archived', () => {
+  const model = { cards: [GONE], tag_catalog_incomplete: true, tag_read_skipped: ['gone'] };
+  const n = tagCatalogNotice(model, visibleBoardCardIds(model.cards, true));
+  assert.deepEqual(n.skipped.notOnBoard.items, ['gone']);
+  assert.equal(n.markIds.size, 0);
 });
 
 test('server strings pass through verbatim as plain text (React renders them as text)', () => {

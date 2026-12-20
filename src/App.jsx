@@ -39,7 +39,7 @@ import { snapBackCards, failureTruth } from './lib/spine-snapback.js';
 import { createdAtLabel, isOverdue } from './lib/date-chip.js';
 import { readProvenance } from './lib/provenance.js';
 import { formatModelLabel, provenanceChipTreatment } from './lib/model-label.js';
-import { tagCatalogNotice, tagsNotReadIds, moreLabel } from './lib/spine-tag-read-status.js';
+import { tagCatalogNotice, visibleBoardCardIds, isCardArchiveVisible, moreLabel } from './lib/spine-tag-read-status.js';
 
 /* global __APP_VERSION__, __GIT_COMMIT__ */
 // Injected by Vite's define() as string literals (see vite.config.js). In dev the
@@ -265,6 +265,8 @@ const cardToTask = (card) => ({ ...card, status: card.column_id });
 // Stable empty-tags fallback for a live-spine model that carries no `tags`
 // catalog; a fresh [] each render would needlessly bust the filter memo.
 const NO_TAGS = [];
+// Stable empty "tags not read" marker set for a model with a complete catalog.
+const NO_MARKS = new Set();
 // Shown when a board edit is attempted against the read-only live-spine mirror.
 const READONLY_MSG = 'Live spine view is read-only';
 
@@ -5657,12 +5659,26 @@ export default function App() {
   // independent of canWrite. On such a spine a board create MUST name a live
   // project; the enumeration below feeds the QuickAdd picker.
   const mcpCanTargetProjects = !!(spineState && spineState.capabilities && spineState.capabilities.canTargetProjects);
+  // Tag-catalog read-status notice (MCP mode, owner condition 2026-12-18): built
+  // from board_get's optional keys on the polled model; null when the catalog is
+  // complete, so it clears on its own after a later complete poll. The on-board /
+  // not-on-board split uses the board's OWN archive visibility rule
+  // (isCardArchiveVisible, also used by filteredTasks below — KBT-SC-S2), so an
+  // archived card hidden by "Show archived" off is listed as not on the board.
+  const tagNotice = useMemo(
+    () => (mcpActive
+      ? tagCatalogNotice(spineModel, visibleBoardCardIds(spineModel.cards, showArchived))
+      : null),
+    [mcpActive, spineModel, showArchived],
+  );
+  const [tagNoticeCollapsed, setTagNoticeCollapsed] = useState(false);
   const spineTasks = useMemo(() => {
     if (!spineModel) return null;
     const today = iso(new Date());
     // board_get tag_read_skipped (validated in mcp-connection buildModel): these
-    // cards' tags were not read into the catalog → TaskCard shows a marker.
-    const tagsNotRead = tagsNotReadIds(spineModel);
+    // cards' tags were not read into the catalog → TaskCard shows a marker. The
+    // marker set is the notice's markIds, i.e. visible skipped cards only.
+    const tagsNotRead = (tagNotice && tagNotice.markIds) || NO_MARKS;
     return spineModel.cards
       .filter((c) => !c.deleted_at)
       .map((c) => ({
@@ -5696,21 +5712,13 @@ export default function App() {
         badge: c.badge || null,
         tagsNotRead: tagsNotRead.has(c.id),
       }));
-  }, [spineModel]);
+  }, [spineModel, tagNotice]);
   const activeColumns = mcpActive ? spineModel.columns : columns;
   // MCP mode: the polled board_get tag catalog (mcp-connection buildModel →
   // spine-tag-catalog toBoardTags: { id, name: id, color }, tier:N left out).
   // A card tag missing from it is dropped from display, as for local mode.
   const activeTags = mcpActive ? (spineModel.tags || NO_TAGS) : tags;
   const baseTasks = mcpActive ? spineTasks : tasks;
-  // Tag-catalog read-status notice (MCP mode, owner condition 2026-12-18): built
-  // from board_get's optional keys on the polled model; null when the catalog is
-  // complete, so it clears on its own after a later complete poll.
-  const tagNotice = useMemo(
-    () => (mcpActive ? tagCatalogNotice(spineModel, (spineTasks || []).map((t) => t.id)) : null),
-    [mcpActive, spineModel, spineTasks],
-  );
-  const [tagNoticeCollapsed, setTagNoticeCollapsed] = useState(false);
 
   // Theme + sync toggle are device-local; load them on mount (and purge the
   // retired session key). Board data does NOT come from here — the store owns it.
@@ -6719,8 +6727,9 @@ export default function App() {
       // Show Archived (default OFF): archived cards are held in the model (the
       // purge guard retains them; an include_archived poll refreshes them) but
       // enter the views only when the toggle admits them. Local-mode tasks carry
-      // no archived_at, so this gate is a no-op off the spine.
-      if (t.archived_at != null && !showArchived) return false;
+      // no archived_at, so this gate is a no-op off the spine. Same rule the
+      // tag-catalog notice uses for "on the board" (KBT-SC-S2).
+      if (!isCardArchiveVisible(t, showArchived)) return false;
       if (filters.search) {
         const q = filters.search.toLowerCase();
         const tagNames = (t.tags || [])
@@ -6875,6 +6884,7 @@ export default function App() {
               {!tagNoticeCollapsed && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
                   {tagNotice.unread && <div>{tagNotice.unread.message}</div>}
+                  {tagNotice.dropped && <div>{tagNotice.dropped.message}</div>}
                   {tagNotice.skipped && (
                     <div>
                       <div>{tagNotice.skipped.message}</div>

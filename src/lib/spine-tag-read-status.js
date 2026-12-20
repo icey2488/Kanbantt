@@ -18,9 +18,13 @@
  *    holds only the tier tags.
  *
  * Validation rule: a wrong type becomes ABSENT, never a throw. Entries inside a
- * list that have the wrong shape are dropped; a list left empty is absent.
- * Validated output carries the SAME key names, so it is idempotent (validating
- * an already-validated object gives the same keys back).
+ * list that have the wrong shape are dropped (an unidentified entry needs an
+ * integer rowid, a string id_repr, and data_id_repr present as a string or null);
+ * a list left empty is absent. When a supplied non-empty list loses EVERY entry,
+ * the internal key tag_read_details_dropped: true records it, so the notice does
+ * not mistake it for the whole-catalog failure. Validated output carries the SAME
+ * key names, so it is idempotent (validating an already-validated object gives
+ * the same keys back).
  *
  * Pure and dependency-free (no SDK import), so it loads under plain `node --test`.
  */
@@ -46,27 +50,48 @@ function validSkipped(v) {
   return out.length ? out : null;
 }
 
+/**
+ * KBT-SC-S3: an entry is valid only when rowid is an integer, id_repr is a
+ * string, and data_id_repr is a string or EXPLICITLY null (key present, value
+ * null). A missing or wrong-typed data_id_repr drops the entry — never coerced.
+ */
+function isValidUnidentified(e) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
+  if (!Number.isSafeInteger(e.rowid) || typeof e.id_repr !== 'string') return false;
+  if (!Object.prototype.hasOwnProperty.call(e, 'data_id_repr')) return false;
+  return typeof e.data_id_repr === 'string' || e.data_id_repr === null;
+}
+
 function validUnidentified(v) {
   if (!Array.isArray(v)) return null;
   const out = [];
   for (const e of v) {
-    if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
-    if (!Number.isSafeInteger(e.rowid) || typeof e.id_repr !== 'string') continue;
-    out.push({
-      rowid: e.rowid,
-      id_repr: e.id_repr,
-      data_id_repr: typeof e.data_id_repr === 'string' ? e.data_id_repr : null,
-    });
+    if (!isValidUnidentified(e)) continue;
+    out.push({ rowid: e.rowid, id_repr: e.id_repr, data_id_repr: e.data_id_repr });
   }
   return out.length ? out : null;
 }
 
 /**
+ * Kanbantt-internal key (NOT a wire key): true when the server sent a non-empty
+ * tag_read_skipped or tag_read_skipped_unidentified list and validation dropped
+ * EVERY entry. The notice then says unreadable rows were reported but their
+ * details could not be shown, instead of the whole-catalog-failure line (KBT-SC-S3).
+ * Carried on the validated output so re-validating the polled model keeps it.
+ */
+export const TAG_READ_DETAILS_DROPPED = 'tag_read_details_dropped';
+
+const allDropped = (raw, valid) => Array.isArray(raw) && raw.length > 0 && !valid;
+
+/**
  * Read the three keys off a board_get result (or a polled model) and return ONLY
- * the valid ones — `{}` when none is present or valid (a complete catalog).
+ * the valid ones — `{}` when none is present or valid (a complete catalog) —
+ * plus the internal `tag_read_details_dropped: true` when a supplied list lost
+ * every entry to validation.
  * @param {unknown} src
  * @returns {{ tag_catalog_incomplete?: true, tag_read_skipped?: string[],
- *   tag_read_skipped_unidentified?: { rowid: number, id_repr: string, data_id_repr: string|null }[] }}
+ *   tag_read_skipped_unidentified?: { rowid: number, id_repr: string, data_id_repr: string|null }[],
+ *   tag_read_details_dropped?: true }}
  */
 export function readTagCatalogKeys(src) {
   if (!src || typeof src !== 'object') return {};
@@ -76,23 +101,49 @@ export function readTagCatalogKeys(src) {
   if (skipped) out.tag_read_skipped = skipped;
   const unidentified = validUnidentified(src.tag_read_skipped_unidentified);
   if (unidentified) out.tag_read_skipped_unidentified = unidentified;
+  if (src[TAG_READ_DETAILS_DROPPED] === true
+    || allDropped(src.tag_read_skipped, skipped)
+    || allDropped(src.tag_read_skipped_unidentified, unidentified)) {
+    out[TAG_READ_DETAILS_DROPPED] = true;
+  }
   return out;
 }
 
 /**
  * Provider seam: return the board_get result with the three keys replaced by
  * their validated form (invalid ones removed). A result carrying none of the
- * keys is returned AS-IS (same object) — normal responses are unchanged.
+ * keys is returned AS-IS (same object) — normal responses are unchanged. The
+ * internal tag_read_details_dropped key is never accepted from the server: it is
+ * stripped before validation and only set by validation itself.
  */
 export function withTagCatalogKeys(out) {
   if (!out || typeof out !== 'object') return out;
-  if (!TAG_CATALOG_KEYS.some((k) => k in out)) return out;
+  const owned = [...TAG_CATALOG_KEYS, TAG_READ_DETAILS_DROPPED];
+  if (!owned.some((k) => k in out)) return out;
   const rest = { ...out };
-  for (const k of TAG_CATALOG_KEYS) delete rest[k];
-  return { ...rest, ...readTagCatalogKeys(out) };
+  for (const k of owned) delete rest[k];
+  const wire = {};
+  for (const k of TAG_CATALOG_KEYS) if (k in out) wire[k] = out[k];
+  return { ...rest, ...readTagCatalogKeys(wire) };
 }
 
-/** The card ids whose tags were not read (for the per-card marker). */
+/**
+ * The board's archive visibility rule (KBT-SC-S2) — the ONE rule both the board
+ * filter (App.jsx filteredTasks) and the notice's on-board split use: a deleted
+ * card is never shown, and an archived card (non-null archived_at) is shown only
+ * while "Show archived" is on. Cards without archived_at (local mode) are visible.
+ */
+export function isCardArchiveVisible(card, showArchived) {
+  if (!card || card.deleted_at) return false;
+  return card.archived_at == null || !!showArchived;
+}
+
+/** Ids of the cards the board shows under the archive visibility rule. */
+export function visibleBoardCardIds(cards, showArchived) {
+  return (cards || []).filter((c) => isCardArchiveVisible(c, showArchived)).map((c) => c.id);
+}
+
+/** The card ids whose tags were not read (every skipped id, visibility not applied). */
 export function tagsNotReadIds(model) {
   return new Set(readTagCatalogKeys(model).tag_read_skipped || []);
 }
@@ -122,18 +173,24 @@ export function unidentifiedLabel(e) {
  * when a skipped list arrives without the flag (the list alone already means
  * some tags were not read — showing it is the safer reading).
  *
+ * `boardCardIds` must be the cards the board actually SHOWS (KBT-SC-S2) — build
+ * it with visibleBoardCardIds so an archived card hidden by "Show archived" off
+ * is listed as not on the board and gets no marker. `markIds` is the set the
+ * board uses for the per-card "tags not read" marker.
+ *
  * @param {object|null} model        the polled spine model
- * @param {Iterable<string>} boardCardIds  ids of the cards on the board
+ * @param {Iterable<string>} boardCardIds  ids of the cards visible on the board
  * @param {number} [cap]             visible entries per list
  */
 export function tagCatalogNotice(model, boardCardIds, cap = NOTICE_LIST_CAP) {
   const keys = readTagCatalogKeys(model);
   const skipped = keys.tag_read_skipped || null;
   const unidentified = keys.tag_read_skipped_unidentified || null;
-  if (!keys.tag_catalog_incomplete && !skipped && !unidentified) return null;
+  const detailsDropped = !!keys[TAG_READ_DETAILS_DROPPED];
+  if (!keys.tag_catalog_incomplete && !skipped && !unidentified && !detailsDropped) return null;
 
   const onBoardSet = new Set(boardCardIds || []);
-  const notice = { skipped: null, unidentified: null, unread: null, markIds: new Set() };
+  const notice = { skipped: null, unidentified: null, dropped: null, unread: null, markIds: new Set() };
 
   if (skipped) {
     const onBoard = skipped.filter((id) => onBoardSet.has(id));
@@ -164,7 +221,14 @@ export function tagCatalogNotice(model, boardCardIds, cap = NOTICE_LIST_CAP) {
     };
   }
 
-  if (!skipped && !unidentified) {
+  if (detailsDropped) {
+    // A list WAS supplied, so this is not the whole-catalog failure (2c).
+    notice.dropped = {
+      message: 'Spine reported rows whose tags could not be read, but their details could not be shown.',
+    };
+  }
+
+  if (!skipped && !unidentified && !detailsDropped) {
     notice.unread = {
       message: 'The tag catalog could not be read, so only tier tags are shown. Kanbantt will retry on the next poll.',
     };
