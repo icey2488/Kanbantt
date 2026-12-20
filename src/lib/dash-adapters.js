@@ -226,8 +226,9 @@ export function parseDriftReport(text) {
 //     canonical location). A doc that is present but blank or not text names
 //     no document. A copy is changed only by lines that belong to its
 //     document; a copy named only by lines for another document is left
-//     exactly as it was. A hand-made report's `covered` list counts only for
-//     a copy that no condition or CHECKED line names.
+//     exactly as it was, and its key is recorded in opts.unmatched (when
+//     given) with a warning. A hand-made report's `covered` list counts only
+//     for a copy that no condition or CHECKED line names.
 // The newest evidence time already applied to a copy, at full precision
 // (preciseInstant), or null. A stored time later than `futureLimit` (a
 // preciseInstant, or epoch milliseconds) is skipped: it never becomes the
@@ -355,16 +356,21 @@ export function applyDriftReport(documents, report, opts = {}) {
   const named = new Set([...conditions, ...checkedAll].filter((x) => x && typeof x === 'object').map((x) => x.copy));
   const record = (name, key) => { if (Array.isArray(opts[name])) opts[name].push(key); };
   const warn = (text) => { if (Array.isArray(opts.warnings)) opts.warnings.push(text); };
-  return documents.map((d) => {
+  // Copies of these documents, and those this run changed or could change.
+  const copyKeys = new Set();
+  const matched = new Set();
+  const out = documents.map((d) => {
     const canonKey = d.canonical?.repo && d.canonical?.path ? `${d.canonical.repo}:${d.canonical.path}` : null;
     return {
       ...d,
       copies: (d.copies || []).map((c) => {
         const key = `${c.repo}:${c.path}`;
+        copyKeys.add(key);
         // Document matching before any change (review round 6).
         const hits = conditions.filter((x) => x.copy === key && docMatches(x.doc, canonKey));
         const coveredHere = hits.length > 0 || checkedFor(report, key, canonKey).length > 0 || (!named.has(key) && listed.has(key));
         if (!coveredHere) return c;
+        matched.add(key);
         const names = [...new Set(hits.map((h) => h.condition))];
         const missing = names.includes('MISSING_COPY');
         const kept = condNames(c);
@@ -436,6 +442,16 @@ export function applyDriftReport(documents, report, opts = {}) {
       }),
     };
   });
+  // A copy this run named only under a document other than its own changed
+  // nothing. That is recorded (opts.unmatched, a warning), so a checker that
+  // spells the document differently from the config's canonical repo:path
+  // shows up instead of silently leaving copies as they were.
+  for (const key of named) {
+    if (typeof key !== 'string' || !copyKeys.has(key) || matched.has(key)) continue;
+    record('unmatched', key);
+    warn(`copy ${key}: this run named it only under another document; not applied`);
+  }
+  return out;
 }
 
 // ------------------------------------------------------------- reviews -----

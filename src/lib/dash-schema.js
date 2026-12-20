@@ -882,6 +882,9 @@ function normDriftReport(r, w) {
     // verified nothing (review round 5).
     conflicted: strListWarn(r.conflicted, 'drift_report.conflicted', w),
     future: strListWarn(r.future, 'drift_report.future', w),
+    // Copies this run named only under another document, so it changed
+    // nothing on them (review round 6).
+    unmatched: strListWarn(r.unmatched, 'drift_report.unmatched', w),
     // Kept on every reading, so the outcome cannot become clean later.
     exit_problem: code,
     clean,
@@ -894,6 +897,7 @@ function normDriftReport(r, w) {
   // orderable, so "disagreed" alone overstated it.
   if (out.conflicted.length) w.push(`drift_report: this run disagreed with, or could not be ordered against, evidence of the same time for ${n(out.conflicted.length)}; their problems were kept and they are marked`);
   if (out.future.length) w.push(`drift_report: this run is dated in the future; it verified none of ${n(out.future.length)}`);
+  if (out.unmatched.length) w.push(`drift_report: this run named ${n(out.unmatched.length)} only under another document than the copy's own; not applied (check the document's canonical repo:path against the checker's doc=)`);
   return out;
 }
 

@@ -2359,6 +2359,11 @@ test('R6-2 rebuild: the full applied drift state is carried forward, so an ignor
   const snap4 = build({ drift_report: { path: 'older.txt' } }, manual);
   assert.deepEqual([...snap4.governance.drift_report.ignored].sort(), ['r:p', 'r:q']);
   assert.deepEqual(state(snap4), before, 'manual carry: the state and the flags are unchanged');
+  // A newer export that names r:p only under another document changes nothing and is recorded.
+  writeTmp(join(dir, 'foreign.txt'), `at: 2026-12-17T08:30:00Z\n${checkedLine({ doc: 'src:OTHER.md' })}\nexit: 0 (CLEAN)\n`);
+  const snap5 = build({ previous_snapshot: { path: 'snap2.json' }, drift_report: { path: 'foreign.txt' } });
+  assert.deepEqual(snap5.governance.drift_report.unmatched, ['r:p']);
+  assert.deepEqual(state(snap5), before, 'a foreign-document export leaves the state unchanged');
   // Without the carried state the older export is applied: the guard above is real.
   const bare = state(build({ drift_report: { path: 'older.txt' } }));
   assert.ok(!bare.flags[0].includes('drifted'), bare.flags[0].join());
@@ -2395,9 +2400,22 @@ test('R6-3 document matching comes before any change: a CHECKED or condition nam
   // Sol's reproduction: DRIFT and a diff on the src:POLICY.md copy, then a newer CHECKED for src:OTHER.md.
   const drifted = r5copy({ condition: 'DRIFT', conditions: ['DRIFT'], diff: '-a\n+b', last_verified: T0, evidence_at: T0 });
   const later = '2026-12-17T08:30:00Z';
-  const foreign = applyDriftReport(r5doc([drifted]), parseDriftReport(driftText(checkedLine({ doc: 'src:OTHER.md' }), later)), { now: R5_NOW })[0];
+  const unmatched = [];
+  const warnings = [];
+  const foreign = applyDriftReport(r5doc([drifted]), parseDriftReport(driftText(checkedLine({ doc: 'src:OTHER.md' }), later)), { now: R5_NOW, unmatched, warnings })[0];
   assert.deepEqual(foreign.copies[0], drifted);
   assert.ok(copyFlags([foreign]).includes('drifted'));
+  // The copy left unchanged is recorded, so a checker that spells the
+  // document differently from the config shows up instead of going quiet.
+  assert.deepEqual(unmatched, ['r:p']);
+  assert.ok(warnings.some((w) => /named it only under another document; not applied/.test(w)), warnings.join());
+  const rep = validateSnapshot(minimal({ governance: { documents: [foreign], drift_report: { exit: 0, at: later, unmatched } } }));
+  assert.deepEqual(rep.snapshot.governance.drift_report.unmatched, ['r:p']);
+  assert.ok(rep.warnings.some((w) => /named 1 copy only under another document/.test(w)), rep.warnings.join());
+  // A copy the run matched for its own document is not unmatched.
+  const none = [];
+  applyDriftReport(r5doc([drifted]), parseDriftReport(driftText(checkedLine(), later)), { now: R5_NOW, unmatched: none });
+  assert.deepEqual(none, []);
   // A condition line for another document does not attach either.
   const otherDrift = applyDriftReport(r5doc([r6bound()]), parseDriftReport(driftText('DRIFT doc=src:OTHER.md copy=r:p', later, 1)), { now: R5_NOW })[0];
   assert.deepEqual(otherDrift.copies[0], r6bound());
@@ -2406,8 +2424,10 @@ test('R6-3 document matching comes before any change: a CHECKED or condition nam
     { id: 'A', canonical: canon, copies: [drifted] },
     { id: 'B', canonical: { repo: 'src', path: 'OTHER.md', revision: C40 }, copies: [drifted] },
   ];
-  const [a, b] = applyDriftReport(both, parseDriftReport(driftText(checkedLine({ doc: 'src:OTHER.md' }), later)), { now: R5_NOW });
+  const bothUnmatched = [];
+  const [a, b] = applyDriftReport(both, parseDriftReport(driftText(checkedLine({ doc: 'src:OTHER.md' }), later)), { now: R5_NOW, unmatched: bothUnmatched });
   assert.deepEqual(a.copies[0], drifted);
+  assert.deepEqual(bothUnmatched, [], 'applied to the other document\'s copy, so not unmatched');
   assert.deepEqual([b.copies[0].conditions, b.copies[0].last_verified, 'diff' in b.copies[0]], [[], '2026-12-17T08:30:00.000Z', false]);
   // A doc that is present but blank, or not text in a report object, names no document.
   const blank = applyDriftReport(r5doc([drifted]), parseDriftReport(driftText(checkedLine({ doc: '' }), later)), { now: R5_NOW })[0];

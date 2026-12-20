@@ -419,7 +419,7 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   `FETCH_FAILURE`). An absent or non-text `outcome` is
   `VERIFICATION_UNAVAILABLE`. A pointer not verified in the last 7 days is
   flagged `unverified`, including a `CURRENT` one.
-- `drift_report`: `{ exit, exit_name, at, conditions[], covered[], enrolled[], ignored[], conflicted[], future[], exit_problem, clean, outcome, problem }` —
+- `drift_report`: `{ exit, exit_name, at, conditions[], covered[], enrolled[], ignored[], conflicted[], future[], unmatched[], exit_problem, clean, outcome, problem }` —
   the parsed drift-check run (wire contract in `docs/DASHBOARD-ADAPTERS.md`).
   `exit` is an integer 0..255 or `null` (anything else is `null` with a
   warning). `at` is the checker's own run time, or `null` when unknown.
@@ -430,7 +430,8 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   the real checker's manifest-wide `PIN_MISMATCH declared=... actual=...`,
   or the repo-level `REMOTE_MISMATCH repo=...`) belongs to the report and
   attaches to no copy. A condition or `CHECKED` line whose `doc` names
-  another document attaches to no copy of this one.
+  another document attaches to no copy of this one (the copy is listed in
+  `unmatched` when no document's copy took the line).
   `exit_problem` is the failure marker: `null`, or one of `invalid`, `time`,
   `conflict` (set by the parser), `conditions` (set by the reader when
   `conditions` is null, not a list or has a malformed entry; the malformed
@@ -460,8 +461,11 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   warning); `conflicted` lists covered copies where this run disagreed with
   evidence of the same time or could not be ordered against it (a
   warning; the drift card and the warning name both cases, so an
-  undecidable order is not reported as a disagreement); `future` lists covered copies this run did not verify because
-  it is dated in the future (a warning); none is a feed topic.
+  undecidable order is not reported as a disagreement); `future` lists
+  covered copies this run did not verify because it is dated in the future
+  (a warning); `unmatched` lists copies this run named only under a
+  document other than their own, so it changed nothing on them (a
+  warning); none is a feed topic.
 - A copy's `last_verified` comes only from a checker-emitted result for that
   copy in a run, dated with the checker's own run time, and never moves
   backwards: a run older than the copy's `evidence_at` is ignored for that

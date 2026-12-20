@@ -292,13 +292,15 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
     const ignored = [];
     const conflicted = [];
     const future = [];
+    // Copies this run named only under another document (review round 6).
+    const unmatched = [];
     snap.governance.documents = applyDriftReport(
       snap.governance.documents.map((d) => ({ ...d, copies: d.copies || [] })),
       report,
-      { ignored, conflicted, future, now },
+      { ignored, conflicted, future, unmatched, now },
     );
     const enrolled = Array.isArray(dr.enrolled) ? dr.enrolled.filter((x) => typeof x === 'string' && x) : [];
-    snap.governance.drift_report = { exit: report.exit, exit_name: report.exit_name, at: report.at, conditions: report.conditions, covered: report.covered, enrolled, ignored, conflicted, future, clean: report.clean };
+    snap.governance.drift_report = { exit: report.exit, exit_name: report.exit_name, at: report.at, conditions: report.conditions, covered: report.covered, enrolled, ignored, conflicted, future, unmatched, clean: report.clean };
   });
   if (dr) sources[sources.length - 1].fetched_at = driftAt;
   const rl = inputs.review_log;

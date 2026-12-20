@@ -219,8 +219,12 @@ which derives the result and its label again from the validated fields
   a copy named only by lines for another document is left exactly as it
   was (review round 6: a newer `CHECKED` for `src:OTHER.md` cleared the
   `DRIFT`, diff and verification time of the `src:POLICY.md` copy at the
-  same path). A report object's `covered` list counts only for a copy that
-  no condition or `CHECKED` line names.
+  same path). Such a copy's key goes to `opts.unmatched` (the builder writes
+  `drift_report.unmatched`) with a warning, so a checker that spells the
+  document differently from the config's canonical `repo:path` is visible
+  on the drift card instead of silently leaving copies as they were. A
+  report object's `covered` list counts only for a copy that no condition
+  or `CHECKED` line names.
 - **Revisions.** When a dated run is applied, the copy's
   `evidence_revisions` is set from the run's `CHECKED` line for that copy:
   `{ doc, canonical_sha, recorded_sha, copy_sha }`. Only lines that belong

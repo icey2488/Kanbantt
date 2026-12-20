@@ -40,7 +40,8 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
             {rep.enrolled.length > 0 && <Muted> · checked {rep.enrolled.filter((k) => rep.covered.includes(k)).length} of {rep.enrolled.length} enrolled copies</Muted>}
             {rep.ignored.length > 0 && <Muted> · older than newer evidence for {rep.ignored.length} {rep.ignored.length === 1 ? 'copy' : 'copies'} (kept the newer result)</Muted>}
             {rep.conflicted.length > 0 && <Muted> · {conflictNote(rep.conflicted.length)}</Muted>}
-            {rep.future.length > 0 && <Muted> · dated in the future; verified none of {rep.future.length} {rep.future.length === 1 ? 'copy' : 'copies'}</Muted>}</> : <Muted>no report in this snapshot</Muted>}
+            {rep.future.length > 0 && <Muted> · dated in the future; verified none of {rep.future.length} {rep.future.length === 1 ? 'copy' : 'copies'}</Muted>}
+            {rep.unmatched.length > 0 && <Muted> · named {rep.unmatched.length} {rep.unmatched.length === 1 ? 'copy' : 'copies'} only under another document (not applied)</Muted>}</> : <Muted>no report in this snapshot</Muted>}
         </span>
         <Pill tone={feed.state === 'ok' ? 'ok' : 'warn'}>governance feed {feed.state}</Pill>
         <Muted>Copies are never synced from here. Approval shows only what was recorded.</Muted>
