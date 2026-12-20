@@ -134,7 +134,9 @@ export function createMcpConnection({
   const wantsMcp = !!mcpUrl && config.data_source !== 'local';
 
   let state = localState(false, null);
-  let provider = null; // active MCPProvider while state.provider === 'mcp' AND !state.reconnecting
+  // active MCPProvider while state.provider === 'mcp' AND !state.reconnecting — and, after
+  // a mid-session reconnect, the new provider while its first poll is in flight (KBT-SC3-S1)
+  let provider = null;
   let pollHandle = null;
   const listeners = new Set();
   // Teardown guard (FIX A): once disposed, EVERY async continuation — a late-resolving
@@ -304,12 +306,14 @@ export function createMcpConnection({
       if (disposed) { try { p.disconnect(); } catch { /* best effort */ } return; }
 
       const caps = res.capabilities;
-      reconnecting = false;
-      reconnectAttempt = 0;
-      reconnectHandle = null;
 
       if (wasConnected) {
-        // Mid-session recovery: resume MCP with fresh provider.
+        // Mid-session recovery: resume MCP with fresh provider. Recovery stays active
+        // (`reconnecting`, the backoff attempt count) until p's FIRST snapshot lands
+        // (KBT-SC3-S1): the connected state is set so that poll can run, but it is emitted
+        // only once the poll succeeds. If the poll fails, the catch below restores the
+        // reconnecting state and the backoff loop carries on — never "connected" with no
+        // poll timer and no retry.
         savedServer = res.server;
         savedCaps = caps;
         savedFlags = { escalations: !!caps.escalations, artifacts: !!caps.artifacts, columns: !!caps.columns, tags: !!caps.tags, realtime: !!caps.realtime };
@@ -328,9 +332,18 @@ export function createMcpConnection({
           featureFlags: savedFlags,
           error: null,
         };
-        emit();
         await startPolling();
+        // An explicit failure transition (auth rejection) or a teardown took over while
+        // the first poll was in flight: it owns the state now.
+        if (disposed || !reconnecting || provider !== p) return;
+        reconnecting = false;
+        reconnectAttempt = 0;
+        reconnectHandle = null;
+        emit();
       } else {
+        reconnecting = false;
+        reconnectAttempt = 0;
+        reconnectHandle = null;
         // Initial-load recovery: emit serverReachable so App.jsx decides whether to
         // auto-switch (no local edits) or surface the "switch?" affordance (local edits made).
         pendingMcpProvider = p;
@@ -350,6 +363,14 @@ export function createMcpConnection({
       }
     } catch (e) {
       if (p) { try { p.disconnect(); } catch { /* best effort */ } }
+      // The first poll after a successful handshake failed (KBT-SC3-S1): p never went
+      // live. Put the reconnecting state back so the backoff loop retries.
+      if (!disposed && reconnecting && provider === p) {
+        stopPolling();
+        provider = null;
+        state = reconnectingMcpState();
+        emit();
+      }
       throw e; // let scheduleReconnect's catch increment the attempt counter
     }
   }
