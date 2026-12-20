@@ -6,7 +6,8 @@
 
 import {
   normalizeRevision, canonicalHashes, isHashRevision, MAX_EXIT_CODE, isIsoDateTime, isCalendarDate, OWNER_TAG_THREAD,
-  DRIFT_FAILURE_EXIT,
+  DRIFT_FAILURE_EXIT, DRIFT_PROBLEM_TEXT, readConditions, preciseInstant, compareInstants, FUTURE_TOLERANCE_MS,
+  REVISION_FIELDS,
 } from './dash-schema.js';
 
 // One revision rule for the adapter and the reader (review round 2).
@@ -61,12 +62,18 @@ const get = (row, ...names) => {
 // check"). Plain text, one item per line:
 //   NAME key=value ...        a condition; values may contain spaces (a value
 //                             runs until the next " key=" token)
-//   CHECKED copy=repo:path    a copy the run covered with no condition
+//   CHECKED copy=repo:path doc=repo:path canonical_sha=<hex> recorded_sha=<hex> copy_sha=<hex>
+//                             a copy the run covered with no condition, and
+//                             the revisions it compared (review round 5; the
+//                             revision keys are optional, for older exports)
 //   at: <ISO 8601>            when the checker ran (also ran_at:/generated_at:)
 //   exit: N (NAME)            the checker's exit code and name (name optional)
 // Output: { exit, exit_name, at, conditions: [{ condition, copy, ... }],
-// covered: ['repo:path', ...], clean, exit_problem }. One field-name set, used
+// covered: ['repo:path', ...], checked: [{ copy, doc, canonical_sha,
+// recorded_sha, copy_sha }], clean, exit_problem }. One field-name set, used
 // by the builder, the snapshot and the Governance view (review round 1).
+// A revision value that is not a commit hash (7..64 hex digits) is null, so
+// it never binds a copy.
 // `covered` is observed coverage only: copies the checker itself named in
 // this run. A config's enrolled copies are a separate list and never count as
 // covered (review round 2).
@@ -93,8 +100,16 @@ export function isDriftTime(v) {
   return isIsoDateTime(v) && !/\.\d{4,}/.test(String(v));
 }
 
+const hashOrNull = (v) => (isHashRevision(v) ? v.toLowerCase() : null);
+function checkedEntry(e) {
+  const out = { copy: e.copy, doc: typeof e.doc === 'string' && e.doc ? e.doc : null };
+  for (const f of REVISION_FIELDS) out[f] = hashOrNull(e[f]);
+  return out;
+}
+
 export function parseDriftReport(text) {
   const conditions = [];
+  const checked = [];
   const covered = new Set();
   const exits = [];
   const times = new Set();
@@ -123,7 +138,10 @@ export function parseDriftReport(text) {
     let kv;
     while ((kv = re.exec(c[2]))) detail[kv[1]] = kv[2].trim();
     if (detail.copy) covered.add(detail.copy);
-    if (c[1] === 'CHECKED') continue;
+    if (c[1] === 'CHECKED') {
+      if (detail.copy) checked.push(checkedEntry(detail));
+      continue;
+    }
     conditions.push({ ...detail, condition: c[1] });
   }
   let exit = null;
@@ -142,7 +160,7 @@ export function parseDriftReport(text) {
   if (!problem && exit === 0 && conditions.length) problem = 'conflict';
   if (problem) { exit = null; exitName = null; }
   const at = !badTime && times.size === 1 ? [...times][0] : null;
-  return { exit, exit_name: exitName, at, conditions, covered: [...covered], clean: !problem && exit === 0 && conditions.length === 0, exit_problem: problem };
+  return { exit, exit_name: exitName, at, conditions, covered: [...covered], checked, clean: !problem && exit === 0 && conditions.length === 0, exit_problem: problem };
 }
 
 // Attach a drift-check run to the copies of governance documents.
@@ -173,85 +191,167 @@ export function parseDriftReport(text) {
 //     cleared a December 18 DRIFT, its diff and its last_verified). Each copy
 //     keeps evidence_at, the time of the newest dated evidence applied to it
 //     (else its last_verified or previous_verified, for a copy written before
-//     evidence_at existed). A dated run older than that is ignored for that
-//     copy: nothing on the copy changes, and the copy key is recorded in
-//     opts.ignored (when given) and a warning in opts.warnings (when given).
-//     A run at the same instant is applied.
-const DRIFT_PROBLEM_TEXT = {
-  conflict: 'contradictory result: exit lines or run times disagree, or exit 0 with condition lines',
-  invalid: 'exit is not an integer 0..255',
-  time: 'a run-time line is not a full ISO 8601 date-time with a zone, to at most milliseconds',
-};
-const ms = (v) => (isIsoDateTime(v) ? Date.parse(v) : NaN);
-// The newest evidence time already applied to a copy, or NaN when none.
-export function copyEvidenceTime(c) {
-  const times = [c.evidence_at, c.last_verified, c.previous_verified].map(ms).filter(Number.isFinite);
-  return times.length ? Math.max(...times) : NaN;
+//     evidence_at existed). Times are compared at their full written
+//     precision (review round 5: a .000Z report overwrote .0009Z evidence).
+//     A dated run older than that is ignored for that copy: nothing on the
+//     copy changes, and the copy key is recorded in opts.ignored (when
+//     given) and a warning in opts.warnings (when given).
+//   - Equal times (review round 5). A run at the same instant whose result
+//     for the copy is identical (same condition names, same compared
+//     revisions) is a replay and changes nothing. One that disagrees keeps
+//     every condition from both, drops the compared revisions, and marks the
+//     copy evidence_conflict 'conflicted'. A run in the same millisecond as
+//     a stored time with finer digits cannot be ordered: it is handled the
+//     same way, even when the results agree, and marked 'ambiguous'. Both
+//     record the copy key in opts.conflicted (when given).
+//   - Future times (review round 5). A run dated later than opts.now (default
+//     the current clock) plus FUTURE_TOLERANCE_MS verifies nothing: it is
+//     applied like an undated run, its time is kept as future_verified, and
+//     the copy key is recorded in opts.future (when given). A stored time in
+//     the future is never the cutoff that ignores a later report.
+//   - Revisions (review round 5). A dated run stores, as evidence_revisions,
+//     the revisions from the run's CHECKED line for the copy (report.checked)
+//     whose doc is absent or names the document's canonical repo:path. No
+//     such line, lines that disagree, or a line without revision keys store
+//     null. Whether the copy is in step is decided by the reader
+//     (governanceRows), which compares them with the snapshot's revisions.
+// The newest evidence time already applied to a copy, at full precision
+// (preciseInstant), or null. A stored time later than `futureLimit` (epoch
+// milliseconds) is skipped: it never becomes the cutoff.
+export function copyEvidenceInstant(c, futureLimit = Infinity) {
+  let best = null;
+  for (const v of [c.evidence_at, c.last_verified, c.previous_verified]) {
+    const p = preciseInstant(v);
+    if (!p || p[0] > futureLimit) continue;
+    if (!best || compareInstants(p, best) > 0) best = p;
+  }
+  return best;
+}
+const condNames = (c) => [...new Set([c.condition, ...(Array.isArray(c.conditions) ? c.conditions : [])].filter(Boolean))];
+const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+const revKey = (r) => JSON.stringify(r ? [r.doc ?? null, ...REVISION_FIELDS.map((f) => r[f] ?? null)] : null);
+// The revisions one dated run compared for one copy of one document.
+function checkedRevisions(report, key, canonKey) {
+  const sets = new Map();
+  for (const e of Array.isArray(report.checked) ? report.checked : []) {
+    if (!e || typeof e !== 'object' || e.copy !== key) continue;
+    const r = checkedEntry(e);
+    delete r.copy;
+    if (r.doc && canonKey && r.doc !== canonKey) continue;
+    sets.set(revKey(r), r);
+  }
+  if (sets.size !== 1) return null;
+  const r = [...sets.values()][0];
+  return REVISION_FIELDS.some((f) => r[f]) ? r : null;
+}
+function unreadable(code) {
+  return new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT[code] || DRIFT_PROBLEM_TEXT.marked}); copies left unchanged`);
+}
+function nowMs(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  const p = typeof v === 'string' ? Date.parse(v) : NaN;
+  return Number.isFinite(p) ? p : Date.now();
 }
 export function applyDriftReport(documents, report, opts = {}) {
-  if (report.exit_problem) {
-    throw new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT[report.exit_problem] || 'unreadable'}); copies left unchanged`);
-  }
+  if (report.exit_problem) throw unreadable(report.exit_problem);
   if (!Number.isInteger(report.exit) || report.exit < 0 || report.exit >= DRIFT_FAILURE_EXIT) {
     throw new Error(`drift check did not complete (${report.exit === null || report.exit === undefined ? 'no exit line' : `exit ${report.exit} ${report.exit_name || ''}`.trim()}); copies left unchanged`);
   }
-  const conditions = Array.isArray(report.conditions) ? report.conditions : [];
-  if (report.exit === 0 && conditions.length) {
-    throw new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT.conflict}); copies left unchanged`);
-  }
+  // Omitted conditions are an empty list; null, a non-list or a malformed
+  // entry is unreadable (review round 5: the reader's rule, spec
+  // "Governance").
+  const read = readConditions(report.conditions);
+  if (read.problem) throw unreadable(read.problem);
+  const conditions = read.list;
+  if (report.exit === 0 && conditions.length) throw unreadable('conflict');
   // A hand-made report object follows the same time rule as the text.
-  if (report.at !== undefined && report.at !== null && !isDriftTime(report.at)) {
-    throw new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT.time}); copies left unchanged`);
-  }
+  if (report.at !== undefined && report.at !== null && !isDriftTime(report.at)) throw unreadable('time');
   const at = report.at ? new Date(Date.parse(report.at)).toISOString() : null;
-  const atMs = at ? Date.parse(at) : NaN;
-  const covered = new Set([...(report.covered || []), ...conditions.map((x) => x.copy).filter(Boolean)]);
-  const ignored = Array.isArray(opts.ignored) ? opts.ignored : null;
-  const warnings = Array.isArray(opts.warnings) ? opts.warnings : null;
-  return documents.map((d) => ({
-    ...d,
-    copies: (d.copies || []).map((c) => {
-      const key = `${c.repo}:${c.path}`;
-      if (!covered.has(key)) return c;
-      const hits = conditions.filter((x) => x.copy === key);
-      const names = [...new Set(hits.map((h) => h.condition))];
-      const missing = names.includes('MISSING_COPY');
-      if (!at) {
-        const kept = [...new Set([c.condition, ...(Array.isArray(c.conditions) ? c.conditions : [])].filter(Boolean))];
-        const all = [...new Set([...kept, ...names])];
-        const previous = isIsoDateTime(c.last_verified) ? c.last_verified : (isIsoDateTime(c.previous_verified) ? c.previous_verified : null);
+  const atP = at ? preciseInstant(at) : null;
+  const futureLimit = nowMs(opts.now) + FUTURE_TOLERANCE_MS;
+  const future = !!atP && atP[0] > futureLimit;
+  const covered = new Set([...(Array.isArray(report.covered) ? report.covered : []), ...conditions.map((x) => x.copy).filter(Boolean)]);
+  const record = (name, key) => { if (Array.isArray(opts[name])) opts[name].push(key); };
+  const warn = (text) => { if (Array.isArray(opts.warnings)) opts.warnings.push(text); };
+  return documents.map((d) => {
+    const canonKey = d.canonical?.repo && d.canonical?.path ? `${d.canonical.repo}:${d.canonical.path}` : null;
+    return {
+      ...d,
+      copies: (d.copies || []).map((c) => {
+        const key = `${c.repo}:${c.path}`;
+        if (!covered.has(key)) return c;
+        const hits = conditions.filter((x) => x.copy === key);
+        const names = [...new Set(hits.map((h) => h.condition))];
+        const missing = names.includes('MISSING_COPY');
+        const kept = condNames(c);
+        if (!at || future) {
+          // Undated or future-dated: verifies nothing, drops no problem.
+          const all = [...new Set([...kept, ...names])];
+          const previous = isIsoDateTime(c.last_verified) ? c.last_verified : (isIsoDateTime(c.previous_verified) ? c.previous_verified : null);
+          const out = {
+            ...c,
+            condition: all[0] || null,
+            conditions: all,
+            drift_detail: hits.length ? hits : (c.drift_detail ?? null),
+            last_verified: null,
+          };
+          if (previous) out.previous_verified = previous; else delete out.previous_verified;
+          if (future) {
+            out.future_verified = at;
+            record('future', key);
+            warn(`copy ${key}: drift result from ${at} is dated in the future; it verifies nothing`);
+          } else delete out.future_verified;
+          if (missing) out.present = false;
+          return out;
+        }
+        const revs = checkedRevisions(report, key, canonKey);
+        const prior = copyEvidenceInstant(c, futureLimit);
+        const cmp = compareInstants(atP, prior);
+        if (cmp < 0 && atP[0] !== prior[0]) {
+          record('ignored', key);
+          warn(`copy ${key}: drift result from ${at} is older than the evidence already applied (${new Date(prior[0]).toISOString()}); ignored`);
+          return c;
+        }
+        if (cmp <= 0) {
+          // Same instant (cmp 0), or the same millisecond as a stored time
+          // with finer digits (cmp < 0): the order cannot be decided.
+          const kind = cmp === 0 ? 'conflicted' : 'ambiguous';
+          const sameResult = sameSet(kept, names) && revKey(c.evidence_revisions ?? null) === revKey(revs);
+          if (kind === 'conflicted' && sameResult) return c; // an identical replay
+          const all = [...new Set([...kept, ...names])];
+          const detail = [...(Array.isArray(c.drift_detail) ? c.drift_detail : []), ...hits];
+          const out = {
+            ...c,
+            condition: all[0] || null,
+            conditions: all,
+            drift_detail: detail.length ? detail : null,
+            evidence_revisions: sameResult ? (c.evidence_revisions ?? null) : null,
+            evidence_conflict: kind === 'conflicted' || c.evidence_conflict === 'conflicted' ? 'conflicted' : 'ambiguous',
+          };
+          if (missing) out.present = false;
+          record('conflicted', key);
+          warn(`copy ${key}: drift result from ${at} ${kind === 'conflicted' ? 'disagrees with evidence of the same time' : 'falls in the same millisecond as finer-grained evidence'}; problems kept, marked ${out.evidence_conflict}`);
+          return out;
+        }
         const out = {
           ...c,
-          condition: all[0] || null,
-          conditions: all,
-          drift_detail: hits.length ? hits : (c.drift_detail ?? null),
-          last_verified: null,
+          condition: names[0] || null,
+          conditions: names,
+          drift_detail: hits.length ? hits : null,
+          last_verified: at,
+          evidence_at: at,
+          evidence_revisions: revs,
         };
-        if (previous) out.previous_verified = previous; else delete out.previous_verified;
+        delete out.previous_verified; // current evidence replaces the history
+        delete out.future_verified;
+        delete out.evidence_conflict;
+        if (!names.length) delete out.diff; // clean now: an old diff is stale
         if (missing) out.present = false;
+        else if (c.present === false) delete out.present; // the run saw it
         return out;
-      }
-      const prior = copyEvidenceTime(c);
-      if (Number.isFinite(prior) && atMs < prior) {
-        if (ignored) ignored.push(key);
-        if (warnings) warnings.push(`copy ${key}: drift result from ${at} is older than the evidence already applied (${new Date(prior).toISOString()}); ignored`);
-        return c;
-      }
-      const out = {
-        ...c,
-        condition: names[0] || null,
-        conditions: names,
-        drift_detail: hits.length ? hits : null,
-        last_verified: at,
-        evidence_at: at,
-      };
-      delete out.previous_verified; // current evidence replaces the history
-      if (!names.length) delete out.diff; // clean now: an old diff is stale
-      if (missing) out.present = false;
-      else if (c.present === false) delete out.present; // the run saw it
-      return out;
-    }),
-  }));
+      }),
+    };
+  });
 }
 
 // ------------------------------------------------------------- reviews -----

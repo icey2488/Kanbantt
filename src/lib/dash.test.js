@@ -1828,16 +1828,20 @@ test('R4-1 drift: an older report never overwrites newer evidence; Dec 18 DRIFT 
   // A copy written before evidence_at existed: its last_verified is the bar.
   const legacy = [{ id: 'D', copies: [{ repo: 'r', path: 'p', condition: 'DRIFT', last_verified: '2026-12-18T08:00:00Z', diff: 'x' }] }];
   assert.deepEqual(applyDriftReport(legacy, parseDriftReport('at: 2026-12-16T08:00:00Z\nCHECKED copy=r:p\nexit: 0'))[0].copies[0], legacy[0].copies[0]);
-  // Newer evidence still applies and clears; the same instant applies too.
+  // Newer evidence still applies and clears. The same instant with a
+  // different result keeps every problem and is marked conflicted (round 5).
   const dec19 = applyDriftReport(dec18, parseDriftReport('at: 2026-12-19T08:00:00Z\nCHECKED copy=r:p\nexit: 0 (CLEAN)'))[0].copies[0];
   assert.deepEqual([dec19.condition, dec19.last_verified, dec19.evidence_at, 'diff' in dec19], [null, '2026-12-19T08:00:00.000Z', '2026-12-19T08:00:00.000Z', false]);
   const same = applyDriftReport(dec18, parseDriftReport('at: 2026-12-18T09:00:00+01:00\nDRIFT copy=r:p\nPIN_MISMATCH copy=r:p\nexit: 1'))[0].copies[0];
-  assert.deepEqual(same.conditions, ['DRIFT', 'PIN_MISMATCH']);
-  // "In step" needs current evidence: a check older than the newest evidence is unverified.
-  const behind = { repo: 'r', path: 'p', pinned_revision: 'a1', current_revision: 'a1', last_verified: '2026-12-18T00:00:00Z', evidence_at: '2026-12-18T08:00:00Z' };
-  const flags = (c) => governanceRows(validateSnapshot(minimal({ governance: { documents: [{ id: 'D', copies: [c] }] } })).snapshot, now)[0].copies[0].flags;
+  assert.deepEqual([same.conditions, same.evidence_conflict], [['DRIFT', 'PIN_MISMATCH'], 'conflicted']);
+  // "In step" needs current evidence: a check older than the newest evidence
+  // is unverified. Since round 5 it also needs revision evidence that binds.
+  const H40 = 'a1'.padEnd(40, '0');
+  const bound = { doc: null, canonical_sha: H40, recorded_sha: H40, copy_sha: H40 };
+  const behind = { repo: 'r', path: 'p', pinned_revision: H40, current_revision: H40, last_verified: '2026-12-18T00:00:00Z', evidence_at: '2026-12-18T08:00:00Z', evidence_revisions: bound };
+  const flags = (c) => governanceRows(validateSnapshot(minimal({ governance: { documents: [{ id: 'D', canonical: { repo: 'c', path: 'D.md', revision: H40 }, copies: [c] }] } })).snapshot, now)[0].copies[0].flags;
   assert.deepEqual(flags(behind), ['unverified']);
-  assert.deepEqual(flags({ ...behind, last_verified: '2026-12-18T08:00:00Z' }), [], 'current evidence: in step');
+  assert.deepEqual(flags({ ...behind, last_verified: '2026-12-18T08:00:00Z' }), [], 'current, bound evidence: in step');
 });
 
 test('R4-1 builder: a drift export older than the evidence in the config leaves that copy unchanged and is recorded', () => withTmp((dir) => {
@@ -2004,3 +2008,266 @@ test('R4-7 phase: the packet name decides before the subject; with a blank Commi
   const rows = reviewRowsFromLog(csvObjects(csv), { reviewSeats: ['seat-A'], componentFor: () => 'CMP-A' });
   assert.deepEqual(rows.map((x) => x.phase), ['design', 'implementation', 'implementation', 'design', 'implementation']);
 });
+
+// ---- Round 5 ---------------------------------------------------------------
+
+import { DRIFT_PROBLEMS, sameRevision, preciseInstant, compareInstants, FUTURE_TOLERANCE_MS } from './dash-schema.js';
+import { revisionBound, REVISION_UNBOUND } from './dash-derive.js';
+
+// Invented full hashes: canonical, pinned (recorded; a copy in step pins
+// the canonical revision), copy content.
+const C40 = 'c0ffee'.padEnd(40, '1');
+const P40 = C40;
+const X40 = 'face00'.padEnd(40, '3');
+const T0 = '2026-12-17T08:00:00Z';
+const R5_NOW = Date.parse('2026-12-17T09:00:00Z');
+const canon = { repo: 'src', path: 'POLICY.md', revision: C40 };
+const r5doc = (copies, canonical = canon) => [{ id: 'D', canonical, copies }];
+const r5copy = (extra = {}) => ({ repo: 'r', path: 'p', pinned_revision: P40, current_revision: P40, ...extra });
+const checkedLine = (keys = {}) => ['CHECKED copy=r:p', ...Object.entries({ doc: 'src:POLICY.md', canonical_sha: C40, recorded_sha: P40, copy_sha: X40, ...keys }).filter(([, v]) => v != null).map(([k, v]) => `${k}=${v}`)].join(' ');
+const driftText = (lines, at = T0, exit = 0) => [`at: ${at}`, ...[].concat(lines), `exit: ${exit}`].join('\n');
+// Flags for documents after validation, read at R5_NOW.
+const copyFlags = (docs, now = R5_NOW) => {
+  const v = validateSnapshot(minimal({ governance: { documents: docs } }));
+  assert.equal(v.ok, true, v.errors.join());
+  return governanceRows(v.snapshot, now)[0].copies[0].flags;
+};
+
+test('R5-1 an unreadable drift report stays unreadable after a JSON round trip, a second validation and the live overlay', () => {
+  const unreadableCases = {
+    // Sol's two reproductions:
+    'exit 0 with a malformed condition entry': { exit: 0, clean: true, exit_name: 'CLEAN', conditions: [{ copy: 'r:p' }] },
+    'exit 0 with a parser exit_problem': { exit: 0, clean: true, conditions: [], exit_problem: 'conflict' },
+    'conditions null': { exit: 0, clean: true, conditions: null },
+    'conditions not a list': { exit: 0, conditions: { condition: 'DRIFT' } },
+    'an unknown exit_problem value': { exit: 0, conditions: [], exit_problem: { why: 'x' } },
+    'the parser output for two disagreeing run times': parseDriftReport('at: 2026-12-17T08:00:00Z\nat: 2026-12-17T09:00:00Z\nCHECKED copy=r:p\nexit: 0'),
+    'the parser output for a bad time line': parseDriftReport('at: 2026-12-17\nCHECKED copy=r:p\nexit: 0'),
+  };
+  const card = { id: 'k1', title: 'Needs a look', tags: ['needs-me'], updated_at: '2026-12-17T08:00:00Z' };
+  for (const [label, rep] of Object.entries(unreadableCases)) {
+    const check = (snap, path) => {
+      const r = snap.governance.drift_report;
+      assert.deepEqual([r.outcome, r.clean], ['unreadable', false], `${label}: ${path}`);
+      assert.ok(DRIFT_PROBLEMS.includes(r.exit_problem), `${label}: ${path}: marker ${r.exit_problem}`);
+      assert.match(driftReportLabel(r), /^result unreadable \(/, `${label}: ${path}`);
+    };
+    const first = validateSnapshot(minimal({ governance: { drift_report: rep } }));
+    assert.equal(first.ok, true, label);
+    check(first.snapshot, 'first reading');
+    // A remembered snapshot is stored as JSON and validated again on load
+    // (DashboardView); a third reading must not change it either.
+    const again = validateSnapshot(JSON.parse(JSON.stringify(first.snapshot)));
+    check(again.snapshot, 'JSON round trip and second validation');
+    assert.ok(again.warnings.some((w) => /result unreadable, not clean/.test(w)), `${label}: the second reading still warns`);
+    check(validateSnapshot(again.snapshot).snapshot, 'third validation');
+    // The live overlay validates the merged snapshot once more.
+    const overlaid = applyLiveOverlay(again.snapshot, { cards: [card], now: NOW });
+    assert.ok(overlaid.requests.some((x) => x.card_id === 'k1'), `${label}: the overlay ran`);
+    check(overlaid, 'live overlay');
+    check(validateSnapshot(JSON.parse(JSON.stringify(overlaid))).snapshot, 'overlay, then a round trip');
+  }
+  // The marker is the code, kept as written; the problem text follows it.
+  const kept = validateSnapshot(minimal({ governance: { drift_report: { exit: 0, conditions: [{ copy: 'r:p' }, { condition: 'DRIFT', copy: 'r:p' }] } } }));
+  const r = kept.snapshot.governance.drift_report;
+  assert.deepEqual([r.exit_problem, r.conditions.length], ['conditions', 1]);
+  assert.ok(kept.warnings.some((w) => /1 malformed condition entry/.test(w)));
+  const back = validateSnapshot(JSON.parse(JSON.stringify(kept.snapshot))).snapshot.governance.drift_report;
+  assert.deepEqual([back.exit_problem, back.problem, back.outcome], ['conditions', r.problem, 'unreadable']);
+  // exit_problem false is no problem; a readable report stays readable on every pass.
+  const fine = validateSnapshot(minimal({ governance: { drift_report: { exit: 0, conditions: [], exit_problem: false } } })).snapshot;
+  const fineAgain = applyLiveOverlay(validateSnapshot(JSON.parse(JSON.stringify(fine))).snapshot, { cards: [card], now: NOW });
+  assert.deepEqual([fineAgain.governance.drift_report.outcome, fineAgain.governance.drift_report.exit_problem], ['clean', null]);
+});
+
+test('R5-7 conditions: omitted with exit 0 is an empty list; null is malformed (unreadable) in the reader and the adapter', () => {
+  const rep = (x) => validateSnapshot(minimal({ governance: { drift_report: x } }));
+  const omitted = rep({ exit: 0, at: T0 });
+  assert.deepEqual([omitted.snapshot.governance.drift_report.outcome, omitted.snapshot.governance.drift_report.conditions], ['clean', []]);
+  const omittedFailing = rep({ exit: 1 }).snapshot.governance.drift_report;
+  assert.deepEqual([omittedFailing.outcome, driftReportLabel(omittedFailing)], ['conditions', 'exit 1 (no condition lines)']);
+  const nul = rep({ exit: 0, conditions: null });
+  assert.equal(nul.snapshot.governance.drift_report.outcome, 'unreadable');
+  assert.ok(nul.warnings.some((w) => /conditions is null/.test(w)), nul.warnings.join());
+  // The adapter follows the same rule for a report object.
+  const docs = r5doc([r5copy()]);
+  const applied = applyDriftReport(docs, { exit: 0, at: T0, covered: ['r:p'] }, { now: R5_NOW })[0].copies[0];
+  assert.equal(applied.last_verified, '2026-12-17T08:00:00.000Z', 'omitted conditions: a clean run');
+  for (const conditions of [null, 'DRIFT', [{ copy: 'r:p' }], [null]]) {
+    assert.throws(() => applyDriftReport(docs, { exit: 1, at: T0, covered: ['r:p'], conditions }, { now: R5_NOW }), /unreadable/, JSON.stringify(conditions));
+  }
+});
+
+test('R5-2 in step is bound to the revisions the checker compared: matching, mismatched and missing revisions', () => {
+  // The parser reads the CHECKED revision keys, lowercased.
+  const parsed = parseDriftReport(driftText(checkedLine({ canonical_sha: C40.toUpperCase() })));
+  assert.deepEqual(parsed.checked, [{ copy: 'r:p', doc: 'src:POLICY.md', canonical_sha: C40, recorded_sha: P40, copy_sha: X40 }]);
+  assert.deepEqual(parsed.covered, ['r:p']);
+  const run = (line, copy = r5copy(), canonical = canon) => applyDriftReport(r5doc([copy], canonical), parseDriftReport(driftText(line)), { now: R5_NOW })[0];
+  // Matching: in step, with the compared revisions stored on the copy.
+  const match = run(checkedLine());
+  assert.deepEqual(match.copies[0].evidence_revisions, { doc: 'src:POLICY.md', canonical_sha: C40, recorded_sha: P40, copy_sha: X40 });
+  assert.deepEqual(copyFlags([match]), [], 'matching revisions: in step');
+  // The evidence survives a JSON round trip and a second validation.
+  const twice = validateSnapshot(JSON.parse(JSON.stringify(validateSnapshot(minimal({ governance: { documents: [match] } })).snapshot)));
+  assert.deepEqual(governanceRows(twice.snapshot, R5_NOW)[0].copies[0].flags, []);
+  // Mismatched, missing or unusable revisions: checked, never green.
+  const unbound = {
+    'canonical revision differs': run(checkedLine({ canonical_sha: 'dead00'.padEnd(40, '4') })),
+    'recorded (pinned) revision differs': run(checkedLine({ recorded_sha: 'dead00'.padEnd(40, '4') })),
+    'older export: no revision keys': run('CHECKED copy=r:p'),
+    'only canonical_sha given': run(checkedLine({ recorded_sha: null, copy_sha: null })),
+    'a revision that is not a hash': run(checkedLine({ canonical_sha: 'main' })),
+    'the line names another document': run(checkedLine({ doc: 'src:OTHER.md' })),
+    'two CHECKED lines that disagree': run([checkedLine(), checkedLine({ recorded_sha: X40 })]),
+    'the snapshot pins another revision now': run(checkedLine(), r5copy({ pinned_revision: X40 })),
+    'two full hashes that share a prefix': run(checkedLine(), r5copy(), { ...canon, revision: `${C40.slice(0, 39)}9` }),
+    'a short canonical revision that is not a prefix': run(checkedLine(), r5copy(), { ...canon, revision: 'c0ffee2' }),
+  };
+  for (const [label, d] of Object.entries(unbound)) {
+    const flags = copyFlags([d]);
+    assert.ok(flags.includes(REVISION_UNBOUND), `${label}: ${flags.join()}`);
+    assert.ok(flags.every((f) => f === REVISION_UNBOUND || f === 'pin behind'), `${label}: ${flags.join()}`);
+  }
+  assert.equal(unbound['older export: no revision keys'].copies[0].evidence_revisions, null);
+  // A short hash in the snapshot matches the full hash it abbreviates (and a
+  // short pin is not "behind" a longer form of the same hash).
+  assert.deepEqual(copyFlags([run(checkedLine(), r5copy({ pinned_revision: P40.slice(0, 7) }), { ...canon, revision: C40.slice(0, 10) })]), []);
+  // The rule itself.
+  assert.equal(sameRevision(C40, C40.toUpperCase()), true);
+  assert.equal(sameRevision(C40, `${C40.slice(0, 39)}9`), false, 'two full hashes compare exactly');
+  assert.equal(sameRevision(C40.slice(0, 7), C40), true);
+  assert.equal(sameRevision('c0ffee2', C40), false);
+  assert.equal(sameRevision(null, C40), false);
+  // Imported evidence is type-checked: a bad hash never binds and warns.
+  const forged = validateSnapshot(minimal({ governance: { documents: [{ ...match, copies: [{ ...match.copies[0], evidence_revisions: { canonical_sha: 'HEAD', recorded_sha: P40 } }] }] } }));
+  assert.ok(forged.warnings.some((w) => /evidence_revisions\.canonical_sha is not a commit hash/.test(w)));
+  assert.equal(revisionBound(forged.snapshot.governance.documents[0], forged.snapshot.governance.documents[0].copies[0]), false);
+  // A copy with no evidence record at all (written before round 5) is unbound.
+  assert.deepEqual(copyFlags(r5doc([r5copy({ last_verified: T0 })])), [REVISION_UNBOUND]);
+  // PIN_MISMATCH from the real checker is manifest-wide (declared=, actual=,
+  // no copy=): it is a report condition that attaches to no copy.
+  const manifest = parseDriftReport(driftText(['PIN_MISMATCH declared=1111111 actual=2222222', checkedLine()], T0, 1));
+  assert.deepEqual([manifest.conditions.length, manifest.conditions[0].copy], [1, undefined]);
+  const mdoc = applyDriftReport(r5doc([r5copy()]), manifest, { now: R5_NOW })[0];
+  assert.deepEqual(mdoc.copies[0].conditions, []);
+  assert.equal(driftReportLabel(validateSnapshot(minimal({ governance: { drift_report: manifest } })).snapshot.governance.drift_report), 'exit 1: PIN_MISMATCH');
+  // The synthetic demo shows both: a bound copy in step, an older-export copy unbound.
+  const demo = Object.fromEntries(governanceRows(load(), NOW).map((x) => [x.id, x]));
+  assert.deepEqual(demo['DOC-POLICY'].copies[0].flags, []);
+  assert.deepEqual(demo['DOC-API'].copies[0].flags, [REVISION_UNBOUND]);
+});
+
+test('R5-3 same-instant results: an identical replay changes nothing; a disagreeing one keeps the problem and is marked conflicted', () => {
+  const bound = applyDriftReport(r5doc([r5copy()]), parseDriftReport(driftText(checkedLine())), { now: R5_NOW });
+  const conflicted = [];
+  const replay = applyDriftReport(bound, parseDriftReport(driftText(checkedLine())), { now: R5_NOW, conflicted });
+  assert.deepEqual(replay, bound, 'identical replay');
+  assert.deepEqual(conflicted, []);
+  // Sol's case: a dated DRIFT, then a CHECKED at the same instant.
+  const drift = applyDriftReport(r5doc([r5copy({ diff: '-a\n+b' })]), parseDriftReport(driftText('DRIFT copy=r:p', T0, 1)), { now: R5_NOW });
+  const warnings = [];
+  const after = applyDriftReport(drift, parseDriftReport(driftText(checkedLine())), { now: R5_NOW, conflicted, warnings })[0];
+  const c = after.copies[0];
+  assert.deepEqual([c.condition, c.conditions, c.diff, c.evidence_conflict, c.evidence_revisions], ['DRIFT', ['DRIFT'], '-a\n+b', 'conflicted', null]);
+  assert.deepEqual(conflicted, ['r:p']);
+  assert.ok(warnings.some((w) => /disagrees with evidence of the same time/.test(w)));
+  const flags = copyFlags([after]);
+  assert.ok(flags.includes('drifted') && flags.includes('evidence conflicted'), flags.join());
+  // The other order: CHECKED, then DRIFT at the same instant.
+  const other = applyDriftReport(bound, parseDriftReport(driftText('DRIFT copy=r:p', '2026-12-17T09:00:00+01:00', 1)), { now: R5_NOW })[0].copies[0];
+  assert.deepEqual([other.conditions, other.evidence_conflict], [['DRIFT'], 'conflicted']);
+  // Two clean results that compared different revisions disagree too.
+  const revs = applyDriftReport(bound, parseDriftReport(driftText(checkedLine({ recorded_sha: X40 }))), { now: R5_NOW })[0];
+  assert.deepEqual([revs.copies[0].conditions, revs.copies[0].evidence_revisions, revs.copies[0].evidence_conflict], [[], null, 'conflicted']);
+  assert.deepEqual(copyFlags([revs]), ['evidence conflicted']);
+  // The marker survives validation; a newer run replaces it.
+  const v = validateSnapshot(JSON.parse(JSON.stringify(validateSnapshot(minimal({ governance: { documents: [revs] } })).snapshot)));
+  assert.equal(v.snapshot.governance.documents[0].copies[0].evidence_conflict, 'conflicted');
+  const newer = applyDriftReport([revs], parseDriftReport(driftText(checkedLine(), '2026-12-17T08:30:00Z')), { now: R5_NOW })[0];
+  assert.equal('evidence_conflict' in newer.copies[0], false);
+  assert.deepEqual(copyFlags([newer]), []);
+  // An unknown imported marker reads as conflicted.
+  const odd = validateSnapshot(minimal({ governance: { documents: r5doc([r5copy({ last_verified: T0, evidence_conflict: 'maybe' })]) } }));
+  assert.equal(odd.snapshot.governance.documents[0].copies[0].evidence_conflict, 'conflicted');
+});
+
+test('R5-4 future check times are flagged, never current, and never become the evidence cutoff', () => {
+  const ahead = '2026-12-18T00:00:00Z'; // 15 hours after R5_NOW
+  const future = [];
+  const warnings = [];
+  const prior = r5copy({ last_verified: T0, evidence_at: T0, evidence_revisions: { doc: 'src:POLICY.md', canonical_sha: C40, recorded_sha: P40, copy_sha: X40 } });
+  const d = applyDriftReport(r5doc([prior]), parseDriftReport(driftText(checkedLine(), ahead)), { now: R5_NOW, future, warnings })[0];
+  const c = d.copies[0];
+  assert.deepEqual([c.last_verified, c.previous_verified, c.future_verified, c.evidence_at], [null, T0, '2026-12-18T00:00:00.000Z', T0]);
+  assert.deepEqual(future, ['r:p']);
+  assert.ok(warnings.some((w) => /dated in the future/.test(w)));
+  const flags = copyFlags([d]);
+  assert.ok(flags.includes('future check time') && flags.includes('unverified'), flags.join());
+  // A future-dated DRIFT still keeps the problem.
+  const drift = applyDriftReport(r5doc([r5copy()]), parseDriftReport(driftText('DRIFT copy=r:p', ahead, 1)), { now: R5_NOW })[0].copies[0];
+  assert.deepEqual([drift.conditions, drift.last_verified], [['DRIFT'], null]);
+  // Within the tolerance a run is current.
+  const near = new Date(R5_NOW + FUTURE_TOLERANCE_MS - 60000).toISOString();
+  const ok = applyDriftReport(r5doc([r5copy()]), parseDriftReport(driftText(checkedLine(), near)), { now: R5_NOW })[0];
+  assert.equal(ok.copies[0].last_verified, near);
+  assert.deepEqual(copyFlags([ok]), []);
+  // A stored future time never blocks a correctly dated report.
+  const stuck = r5copy({ condition: 'DRIFT', conditions: ['DRIFT'], evidence_at: '2027-01-01T00:00:00Z', last_verified: '2027-01-01T00:00:00Z' });
+  const ignored = [];
+  const fixed = applyDriftReport(r5doc([stuck]), parseDriftReport(driftText(checkedLine())), { now: R5_NOW, ignored })[0];
+  assert.deepEqual(ignored, []);
+  assert.deepEqual([fixed.copies[0].condition, fixed.copies[0].last_verified, fixed.copies[0].evidence_at], [null, '2026-12-17T08:00:00.000Z', '2026-12-17T08:00:00.000Z']);
+  // The reader: an imported future last_verified is flagged, even when bound.
+  const imported = copyFlags(r5doc([{ ...prior, last_verified: '2027-01-01T00:00:00Z', evidence_at: '2027-01-01T00:00:00Z' }]));
+  assert.ok(imported.includes('future check time') && imported.includes('unverified'), imported.join());
+  // A later correct run clears future_verified.
+  const later = applyDriftReport([d], parseDriftReport(driftText(checkedLine(), '2026-12-17T08:45:00Z')), { now: R5_NOW })[0];
+  assert.equal('future_verified' in later.copies[0], false);
+  assert.deepEqual(copyFlags([later]), []);
+});
+
+test('R5-5 stored sub-millisecond times keep their precision; a same-millisecond report is ambiguous and keeps the problem', () => {
+  const fine = '2026-12-17T08:00:00.0009Z';
+  assert.deepEqual(preciseInstant(fine), [Date.parse(T0), 900000]);
+  assert.equal(compareInstants(preciseInstant(fine), preciseInstant('2026-12-17T08:00:00.000Z')), 1);
+  assert.equal(compareInstants(preciseInstant('2026-12-17T09:00:00.0009+01:00'), preciseInstant(fine)), 0);
+  // Sol's case: legacy DRIFT evidence at .0009Z, then a report at .000Z.
+  const legacy = r5copy({ condition: 'DRIFT', conditions: ['DRIFT'], diff: '-a\n+b', last_verified: fine, evidence_at: fine });
+  const conflicted = [];
+  const c = applyDriftReport(r5doc([legacy]), parseDriftReport(driftText(checkedLine(), '2026-12-17T08:00:00.000Z')), { now: R5_NOW, conflicted })[0].copies[0];
+  assert.deepEqual([c.conditions, c.diff, c.evidence_conflict, c.last_verified, c.evidence_at], [['DRIFT'], '-a\n+b', 'ambiguous', fine, fine]);
+  assert.deepEqual(conflicted, ['r:p']);
+  const flags = copyFlags(r5doc([c]));
+  assert.ok(flags.includes('drifted') && flags.includes('evidence order ambiguous'), flags.join());
+  // Agreeing results in an undecidable order are still marked (conservative).
+  const clean = r5copy({ last_verified: fine, evidence_at: fine, evidence_revisions: { doc: 'src:POLICY.md', canonical_sha: C40, recorded_sha: P40, copy_sha: X40 } });
+  const same = applyDriftReport(r5doc([clean]), parseDriftReport(driftText(checkedLine(), '2026-12-17T08:00:00.000Z')), { now: R5_NOW })[0].copies[0];
+  assert.equal(same.evidence_conflict, 'ambiguous');
+  // A report in an earlier millisecond is older; one in a later millisecond is newer.
+  const ignored = [];
+  assert.deepEqual(applyDriftReport(r5doc([legacy]), parseDriftReport(driftText(checkedLine(), '2026-12-17T07:59:59.999Z')), { now: R5_NOW, ignored })[0].copies[0], legacy);
+  assert.deepEqual(ignored, ['r:p']);
+  const next = applyDriftReport(r5doc([c]), parseDriftReport(driftText(checkedLine(), '2026-12-17T08:00:00.001Z')), { now: R5_NOW })[0];
+  assert.deepEqual([next.copies[0].condition, 'evidence_conflict' in next.copies[0]], [null, false]);
+  assert.deepEqual(copyFlags([next]), []);
+  // The reader compares last_verified and evidence_at at full precision too.
+  const behind = r5copy({ last_verified: '2026-12-17T08:00:00.000Z', evidence_at: '2026-12-17T08:00:00.0005Z', evidence_revisions: clean.evidence_revisions });
+  assert.ok(copyFlags(r5doc([behind])).includes('unverified'));
+});
+
+test('R5 builder: conflicted and future-dated copies are recorded in drift_report and the reader warns', () => withTmp((dir) => {
+  writeTmp(join(dir, 'same.txt'), `at: ${T0}\n${checkedLine()}\nexit: 0 (CLEAN)\n`);
+  const drifted = r5copy({ condition: 'DRIFT', conditions: ['DRIFT'], last_verified: T0, evidence_at: T0 });
+  const cfg = (file) => ({ data_class: 'live', governance: { documents: r5doc([drifted]) }, inputs: { drift_report: { path: file } } });
+  const snap = buildSnapshot(cfg('same.txt'), { base: dir, now: '2026-12-17T09:00:00Z', useGit: false });
+  assert.deepEqual([snap.governance.drift_report.conflicted, snap.governance.documents[0].copies[0].conditions], [['r:p'], ['DRIFT']]);
+  const v = validateSnapshot(snap);
+  assert.equal(v.ok, true, v.errors.join());
+  assert.ok(v.warnings.some((w) => /disagreed with evidence of the same time for 1 copy/.test(w)), v.warnings.join());
+  writeTmp(join(dir, 'ahead.txt'), `at: 2026-12-18T00:00:00Z\n${checkedLine()}\nexit: 0 (CLEAN)\n`);
+  const ahead = buildSnapshot(cfg('ahead.txt'), { base: dir, now: '2026-12-17T09:00:00Z', useGit: false });
+  assert.deepEqual(ahead.governance.drift_report.future, ['r:p']);
+  assert.equal(ahead.governance.documents[0].copies[0].future_verified, '2026-12-18T00:00:00.000Z');
+  assert.ok(validateSnapshot(ahead).warnings.some((w) => /dated in the future; it verified none of 1 copy/.test(w)));
+}));

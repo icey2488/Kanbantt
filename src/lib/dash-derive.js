@@ -3,7 +3,10 @@
 // the snapshot, and a number with no rows behind it comes back as null so the
 // views can print "unknown" instead of a zero that looks like a fact.
 
-import { LIFECYCLE, SEVERITIES, EDGE_KINDS, normalizeRevision, canonicalHashes, isHashRevision, requestThread } from './dash-schema.js';
+import {
+  LIFECYCLE, SEVERITIES, EDGE_KINDS, normalizeRevision, canonicalHashes, isHashRevision, requestThread,
+  sameRevision, preciseInstant, compareInstants, FUTURE_TOLERANCE_MS,
+} from './dash-schema.js';
 
 const DAY = 86400000;
 const HOUR = 3600000;
@@ -516,6 +519,21 @@ export function changesSince(snap, since, now = Date.now()) {
 
 // --------------------------------------------------------- governance ------
 
+// True when a copy's latest CHECKED evidence is bound to the revisions in
+// this snapshot (review round 5, spec "Governance"): its canonical_sha is the
+// document's canonical revision and its recorded_sha is the copy's pinned
+// revision (sameRevision: full hashes compare exactly, a short hash matches
+// the hash it abbreviates), and a doc it names is this document's canonical
+// repo:path. Evidence without revisions never binds.
+export function revisionBound(d, c) {
+  const r = c.evidence_revisions;
+  if (!r || typeof r !== 'object') return false;
+  if (!sameRevision(r.canonical_sha, d.canonical?.revision) || !sameRevision(r.recorded_sha, c.pinned_revision)) return false;
+  const canonKey = d.canonical?.repo && d.canonical?.path ? `${d.canonical.repo}:${d.canonical.path}` : null;
+  return !r.doc || !canonKey || r.doc === canonKey;
+}
+export const REVISION_UNBOUND = 'checked, revision unbound';
+
 // Flags per document, using the drift-check and pointer-outcome vocabulary
 // verbatim. Approval is reported exactly as recorded: a document with no
 // ratification evidence is "unknown", never "ratified". Nothing here proposes
@@ -533,14 +551,31 @@ export function governanceRows(snap, now = Date.now(), { verifyHours = 168 } = {
       if (c.present === false || conds.has('MISSING_COPY')) cf.add('missing');
       if (conds.has('DRIFT') || (c.current_revision && c.pinned_revision && c.diff)) cf.add('drifted');
       if (conds.has('STALENESS')) cf.add('stale');
-      if (conds.has('PIN_MISMATCH') || (c.pinned_revision && d.canonical?.revision && c.pinned_revision !== d.canonical.revision)) cf.add('pin behind');
+      // One revision rule (sameRevision, review round 5): a short pin is not
+      // "behind" the full hash it abbreviates.
+      if (conds.has('PIN_MISMATCH') || (c.pinned_revision && d.canonical?.revision && !sameRevision(c.pinned_revision, d.canonical.revision))) cf.add('pin behind');
       if (conds.has('HEADER_UNPARSEABLE')) cf.add('header unparseable');
       // "In step" needs current evidence (review round 4): a dated check in
       // the window that is not older than the newest evidence applied to the
-      // copy. previous_verified is history only and never verifies.
+      // copy, compared at full precision (review round 5). previous_verified
+      // is history only and never verifies.
+      // A check time later than now plus FUTURE_TOLERANCE_MS, or a newest
+      // result that was future-dated (future_verified), is flagged and never
+      // current (review round 5).
+      const limit = now + FUTURE_TOLERANCE_MS;
       const ver = t(c.last_verified);
       const evidence = t(c.evidence_at);
-      if (!ok(ver) || now - ver > verifyHours * HOUR || (ok(evidence) && evidence > ver)) cf.add('unverified');
+      const future = (ok(ver) && ver > limit) || (ok(evidence) && evidence > limit) || !!c.future_verified;
+      if (future) cf.add('future check time');
+      const behind = compareInstants(preciseInstant(c.evidence_at), preciseInstant(c.last_verified)) > 0;
+      if (!ok(ver) || now - ver > verifyHours * HOUR || future || behind) cf.add('unverified');
+      // Equal-time evidence that disagreed, or an order that could not be
+      // decided (review round 5).
+      if (c.evidence_conflict === 'ambiguous') cf.add('evidence order ambiguous');
+      else if (c.evidence_conflict) cf.add('evidence conflicted');
+      // A current check with no condition is in step only when it is bound
+      // to this snapshot's revisions (review round 5).
+      if (!cf.has('unverified') && !conds.size && !c.evidence_conflict && !revisionBound(d, c)) cf.add(REVISION_UNBOUND);
       return { ...c, flags: [...cf] };
     });
     for (const c of copies) if (c.required !== false) for (const f of c.flags) flags.add(f);

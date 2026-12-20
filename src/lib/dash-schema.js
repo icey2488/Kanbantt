@@ -134,6 +134,50 @@ export function canonicalHashes(revs) {
   return { map, ambiguous };
 }
 
+// One revision compared with another under the same rule (review round 5:
+// "in step" is bound to the revisions the drift checker compared). Both must
+// be revisions; equal after normalizeRevision is the same revision. Two
+// commit hashes that are both full length (40 or more hex digits) must be
+// equal; otherwise one hash abbreviating the other is the same revision
+// (the prefix rule of canonicalHashes). Anything else is different.
+export const FULL_HASH_LENGTH = 40;
+export function sameRevision(a, b) {
+  const x = normalizeRevision(a);
+  const y = normalizeRevision(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  if (!isHashRevision(x) || !isHashRevision(y)) return false;
+  if (x.length >= FULL_HASH_LENGTH && y.length >= FULL_HASH_LENGTH) return false;
+  return x.startsWith(y) || y.startsWith(x);
+}
+
+// ---------------------------------------------------------- full precision --
+
+// A stored time at its full written precision (review round 5: a report at
+// .000Z overwrote legacy evidence at .0009Z because both were compared at
+// milliseconds). Returns [epoch milliseconds, nanoseconds within that
+// millisecond] or null. Date.parse sees only the first three fraction
+// digits; the rest (up to six more) are kept as the second element.
+export function preciseInstant(v) {
+  if (!isIsoDateTime(v)) return null;
+  const s = v.trim();
+  const m = s.match(/\.(\d+)/);
+  const frac = m ? m[1] : '';
+  const base = m ? s.replace(/\.\d+/, `.${frac.slice(0, 3).padEnd(3, '0')}`) : s;
+  const msPart = Date.parse(base);
+  if (!Number.isFinite(msPart)) return null;
+  return [msPart, Number(frac.slice(3).padEnd(6, '0').slice(0, 6) || 0)];
+}
+// Sign of a - b for two preciseInstant values; NaN when either is missing.
+export function compareInstants(a, b) {
+  if (!a || !b) return NaN;
+  return Math.sign(a[0] - b[0] || a[1] - b[1]);
+}
+// A drift check time later than the reader's clock plus this tolerance is
+// implausible (review round 5): it is flagged, never counts as current and
+// never becomes the cutoff that ignores later reports.
+export const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
+
 // Migration hook. Keyed by the document's major version; each step returns a
 // document one major newer. Only v1 exists, so the table is empty and the hook
 // is a no-op — but it runs on every load so the path is real and tested.
@@ -680,6 +724,28 @@ function normApproval(a, doc, w) {
   return out;
 }
 
+// The revisions a drift checker compared for one copy (review round 5;
+// docs/DASHBOARD-ADAPTERS.md "Drift check"): `canonical_sha`,
+// `recorded_sha` and `copy_sha` are commit hashes or null, `doc` the
+// document the checker named. A value that is not a commit hash is null
+// with a warning, so it can never match.
+export const REVISION_FIELDS = ['canonical_sha', 'recorded_sha', 'copy_sha'];
+function normRevisions(v, where, w) {
+  if (v === null) return null;
+  if (!isObj(v)) { w.push(`${where}.evidence_revisions is not an object; ignored`); return null; }
+  const out = { ...v, doc: txt(v.doc, `${where}.evidence_revisions.doc`, w) ?? null };
+  for (const f of REVISION_FIELDS) {
+    if (v[f] === undefined || v[f] === null) out[f] = null;
+    else if (isHashRevision(v[f])) out[f] = v[f].toLowerCase();
+    else { w.push(`${where}.evidence_revisions.${f} is not a commit hash; ignored`); out[f] = null; }
+  }
+  return out;
+}
+// Equal-time evidence that disagreed ('conflicted') or a same-millisecond
+// order that could not be decided ('ambiguous') (review round 5). Any other
+// present value is read as 'conflicted', so a marker never turns green.
+export const EVIDENCE_CONFLICTS = ['conflicted', 'ambiguous'];
+
 function normCopy(c, docId, w) {
   const where = `document ${docId} copy`;
   let diff = c.diff;
@@ -688,14 +754,25 @@ function normCopy(c, docId, w) {
   // check time kept as history when the newest result was undated (review
   // round 4); never current verification. evidence_at: the time of the
   // newest drift evidence applied to the copy; an older report is ignored
-  // for it (review round 4).
-  return {
-    ...isos(texts(c, ['repo', 'path', 'pinned_revision', 'current_revision', 'condition'], where, w), ['last_verified', 'previous_verified', 'evidence_at'], where, w),
+  // for it (review round 4). future_verified: the check time of a newest
+  // result dated implausibly in the future, kept as history only (review
+  // round 5). evidence_revisions: what the checker compared (review round 5).
+  const out = {
+    ...isos(texts(c, ['repo', 'path', 'pinned_revision', 'current_revision', 'condition'], where, w), ['last_verified', 'previous_verified', 'evidence_at', 'future_verified'], where, w),
     conditions: strList(c.conditions),
     diff,
     required: c.required === false ? false : (c.required === true ? true : undefined),
     present: c.present === false ? false : (c.present === true ? true : undefined),
   };
+  if ('evidence_revisions' in c && c.evidence_revisions !== undefined) out.evidence_revisions = normRevisions(c.evidence_revisions, where, w);
+  if (c.evidence_conflict !== undefined && c.evidence_conflict !== null) {
+    if (EVIDENCE_CONFLICTS.includes(c.evidence_conflict)) out.evidence_conflict = c.evidence_conflict;
+    else {
+      w.push(`${where}: evidence_conflict ${show(c.evidence_conflict)} is not conflicted or ambiguous; read as conflicted`);
+      out.evidence_conflict = 'conflicted';
+    }
+  }
+  return out;
 }
 
 // Exit codes are integers 0..255; anything else is unknown (null) with a
@@ -705,10 +782,11 @@ function normCopy(c, docId, w) {
 // taken from the file (review round 4: a report with exit 0, clean: true and
 // a malformed conditions entry kept clean: true after the entry was dropped,
 // and the view showed an imported exit_name beside it):
-//   'unreadable'    conditions is not a list, or an entry is not an object
-//                   with a nonblank text `condition` (and text `copy`/`doc`
-//                   when present), or the file carries a parser
-//                   exit_problem. `problem` says which.
+//   'unreadable'    `exit_problem` is set: by the parser, by an earlier
+//                   reading, or here because `conditions` is null, is not a
+//                   list, or has an entry that is not an object with a
+//                   nonblank text `condition` (and text `copy`/`doc` when
+//                   present). `problem` is the text for the code.
 //   'unknown'       no usable exit code.
 //   'contradictory' exit 0 with condition entries (review round 3).
 //   'clean'         exit 0 and no condition entry.
@@ -720,9 +798,35 @@ export const DRIFT_OUTCOMES = ['clean', 'conditions', 'failed', 'contradictory',
 // exit >= 9: the checker itself failed (docs/DASHBOARD-ADAPTERS.md, "Drift
 // check"). One constant for the adapter and the reader.
 export const DRIFT_FAILURE_EXIT = 9;
-const isCondition = (c) => isObj(c) && isStr(c.condition) && c.condition.trim() !== ''
+// The failure marker (review round 5: the validator dropped malformed
+// conditions and deleted the parser's exit_problem, so a second reading of
+// its own output recomputed CLEAN). `exit_problem` is a code from this list;
+// once set it is kept on every later reading and the outcome stays
+// 'unreadable'. The parser sets invalid, time or conflict; the reader sets
+// conditions; any other present value (other than false) becomes marked.
+export const DRIFT_PROBLEMS = ['invalid', 'time', 'conflict', 'conditions', 'marked'];
+export const DRIFT_PROBLEM_TEXT = {
+  conflict: 'contradictory result: exit lines or run times disagree, or exit 0 with condition lines',
+  invalid: 'exit is not an integer 0..255',
+  time: 'a run-time line is not a full ISO 8601 date-time with a zone, to at most milliseconds',
+  conditions: 'conditions is null or not a list, or a condition entry is malformed',
+  marked: 'the report was marked unreadable',
+};
+export const isCondition = (c) => isObj(c) && isStr(c.condition) && c.condition.trim() !== ''
   && (c.copy === undefined || c.copy === null || isStr(c.copy))
   && (c.doc === undefined || c.doc === null || isStr(c.doc));
+// A report's condition list (review round 5, spec "Governance"): omitted
+// (undefined) is an empty list; null, a non-list or any malformed entry is
+// the 'conditions' problem. Returns the well-formed entries, the problem
+// code (or null) and a description for a warning.
+export function readConditions(v) {
+  if (v === undefined) return { list: [], problem: null, why: null };
+  if (v === null) return { list: [], problem: 'conditions', why: 'conditions is null' };
+  if (!Array.isArray(v)) return { list: [], problem: 'conditions', why: 'conditions is not a list' };
+  const list = v.filter(isCondition).map((c) => ({ ...c, condition: c.condition.trim() }));
+  const bad = v.length - list.length;
+  return { list, problem: bad ? 'conditions' : null, why: bad ? `${bad} malformed condition entr${bad === 1 ? 'y' : 'ies'}` : null };
+}
 function normDriftReport(r, w) {
   if (r === undefined || r === null) return undefined;
   // Review round 3: a non-object report was dropped without a word.
@@ -730,15 +834,16 @@ function normDriftReport(r, w) {
   let exit = null;
   if (Number.isInteger(r.exit) && r.exit >= 0 && r.exit <= MAX_EXIT_CODE) exit = r.exit;
   else if (r.exit !== undefined && r.exit !== null) w.push(`drift_report.exit ${show(r.exit)} is not an exit code; result unknown`);
-  let problem = null;
-  let conditions = [];
-  if (r.conditions !== undefined && r.conditions !== null && !Array.isArray(r.conditions)) problem = 'conditions is not a list';
-  else if (Array.isArray(r.conditions)) {
-    conditions = r.conditions.filter(isCondition).map((c) => ({ ...c, condition: c.condition.trim() }));
-    const bad = r.conditions.length - conditions.length;
-    if (bad) problem = `${bad} malformed condition entr${bad === 1 ? 'y' : 'ies'}`;
+  let code = null;
+  if (r.exit_problem !== undefined && r.exit_problem !== null && r.exit_problem !== false) {
+    code = DRIFT_PROBLEMS.includes(r.exit_problem) ? r.exit_problem : 'marked';
+    if (code !== r.exit_problem) w.push(`drift_report.exit_problem ${show(r.exit_problem)} is not a known problem code; kept as marked`);
   }
-  if (!problem && r.exit_problem !== undefined && r.exit_problem !== null && r.exit_problem !== false) problem = `the checker result was marked unreadable (${show(r.exit_problem)})`;
+  const read = readConditions(r.conditions);
+  if (read.why) w.push(`drift_report: ${read.why}`);
+  if (!code) code = read.problem;
+  const conditions = read.list;
+  const problem = code ? DRIFT_PROBLEM_TEXT[code] : null;
   let outcome;
   if (problem) outcome = 'unreadable';
   else if (exit === null) outcome = 'unknown';
@@ -761,12 +866,21 @@ function normDriftReport(r, w) {
     // Copies whose newer evidence was kept because this run was older
     // (review round 4; dash-adapters.js applyDriftReport).
     ignored: strListWarn(r.ignored, 'drift_report.ignored', w),
+    // Copies where this run met equal-time or same-millisecond evidence that
+    // disagreed, and copies where this run was dated in the future, so it
+    // verified nothing (review round 5).
+    conflicted: strListWarn(r.conflicted, 'drift_report.conflicted', w),
+    future: strListWarn(r.future, 'drift_report.future', w),
+    // Kept on every reading, so the outcome cannot become clean later.
+    exit_problem: code,
     clean,
     outcome,
     problem,
   };
-  delete out.exit_problem;
-  if (out.ignored.length) w.push(`drift_report: this run is older than evidence already applied for ${out.ignored.length} cop${out.ignored.length === 1 ? 'y' : 'ies'}; the newer result was kept`);
+  const n = (k) => `${k} cop${k === 1 ? 'y' : 'ies'}`;
+  if (out.ignored.length) w.push(`drift_report: this run is older than evidence already applied for ${n(out.ignored.length)}; the newer result was kept`);
+  if (out.conflicted.length) w.push(`drift_report: this run disagreed with evidence of the same time for ${n(out.conflicted.length)}; their problems were kept and they are marked`);
+  if (out.future.length) w.push(`drift_report: this run is dated in the future; it verified none of ${n(out.future.length)}`);
   return out;
 }
 

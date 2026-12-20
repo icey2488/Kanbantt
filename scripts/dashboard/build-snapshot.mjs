@@ -263,15 +263,23 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
     if (report.at) driftAt = report.at;
     // Copies whose config already carries newer evidence than this run keep
     // it; their keys are recorded in drift_report.ignored, and the reader
-    // warns about them (review round 4).
+    // warns about them (review round 4). Copies where this run met
+    // disagreeing evidence of the same time, and copies this run could not
+    // verify because it is dated in the future (against the build clock),
+    // are recorded too (review round 5).
+    // Ordering across rebuilds: the builder reads no earlier snapshot, so
+    // the evidence a run is compared with is only what the config carries
+    // (docs/DASHBOARD.md, docs/DASHBOARD-ADAPTERS.md).
     const ignored = [];
+    const conflicted = [];
+    const future = [];
     snap.governance.documents = applyDriftReport(
       snap.governance.documents.map((d) => ({ ...d, copies: d.copies || [] })),
       report,
-      { ignored },
+      { ignored, conflicted, future, now },
     );
     const enrolled = Array.isArray(dr.enrolled) ? dr.enrolled.filter((x) => typeof x === 'string' && x) : [];
-    snap.governance.drift_report = { exit: report.exit, exit_name: report.exit_name, at: report.at, conditions: report.conditions, covered: report.covered, enrolled, ignored, clean: report.clean };
+    snap.governance.drift_report = { exit: report.exit, exit_name: report.exit_name, at: report.at, conditions: report.conditions, covered: report.covered, enrolled, ignored, conflicted, future, clean: report.clean };
   });
   if (dr) sources[sources.length - 1].fetched_at = driftAt;
   const rl = inputs.review_log;

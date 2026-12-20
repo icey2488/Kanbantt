@@ -210,7 +210,10 @@ export function demoSnapshot(revision = 1, now = Date.now()) {
           approval: { status: 'ratified', document_id: 'DOC-POLICY', revision: 'abc1234', at: at(-74 * D), evidence: 'demo: ratification record R-7' },
           affects: ['CMP-POLICY', 'CMP-WORKER'],
           copies: [
-            { repo: 'orchard-core', path: 'docs/POLICY.md', required: true, pinned_revision: 'abc1234', current_revision: 'abc1234', last_verified: at(-1 * H), condition: null },
+            // In step: the checker's CHECKED line named the canonical and
+            // pinned revisions in this snapshot (spec "Governance").
+            { repo: 'orchard-core', path: 'docs/POLICY.md', required: true, pinned_revision: 'abc1234', current_revision: 'abc1234', last_verified: at(-1 * H), evidence_at: at(-1 * H), condition: null,
+              evidence_revisions: { doc: 'orchard-docs:POLICY.md', canonical_sha: 'abc1234'.padEnd(40, 'e'), recorded_sha: 'abc1234'.padEnd(40, 'e'), copy_sha: 'abc1234'.padEnd(40, 'e') } },
             { repo: 'orchard-ui', path: 'docs/POLICY.md', required: true, pinned_revision: '9f00001', current_revision: '9f00001', last_verified: at(-1 * H), condition: 'DRIFT', diff: '@@ -12,3 +12,3 @@\n-Retries: none\n+Retries: up to 3 with backoff\n' },
           ],
         },
@@ -220,7 +223,9 @@ export function demoSnapshot(revision = 1, now = Date.now()) {
           amendment: { status: 'pending', id: 'amendment 3', branch: 'amend/api-contract-3' },
           affects: ['CMP-GATEWAY', 'CMP-WEBUI'],
           copies: [
-            { repo: 'orchard-core', path: 'docs/API-CONTRACT.md', required: true, pinned_revision: 'a11ce55', current_revision: 'a11ce55', last_verified: at(-1 * H) },
+            // Checked by an older export with no revision keys: "checked,
+            // revision unbound", never green.
+            { repo: 'orchard-core', path: 'docs/API-CONTRACT.md', required: true, pinned_revision: 'a11ce55', current_revision: 'a11ce55', last_verified: at(-1 * H), evidence_revisions: null },
             { repo: 'orchard-ui', path: 'docs/API-CONTRACT.md', required: true, present: false, condition: 'MISSING_COPY', last_verified: at(-1 * H) },
           ],
         },

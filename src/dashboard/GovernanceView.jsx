@@ -7,7 +7,12 @@ import { fmtDate, ago } from './format.js';
 const FLAG_TONE = {
   drifted: 'bad', missing: 'bad', 'pin behind': 'warn', stale: 'warn', unverified: 'warn', superseded: 'neutral',
   'pending amendment': 'plan', 'approval unknown': 'warn', 'header unparseable': 'bad',
+  'checked, revision unbound': 'warn', 'evidence conflicted': 'bad', 'evidence order ambiguous': 'warn', 'future check time': 'warn',
 };
+// The revisions the checker compared, shown beside an unbound copy so the
+// reader can see why it is not in step (review round 5).
+const short = (h) => (typeof h === 'string' && h ? h.slice(0, 12) : 'none');
+const comparedText = (r) => (r ? `checker compared canonical ${short(r.canonical_sha)}, pinned ${short(r.recorded_sha)}` : 'checker reported no revisions');
 const APPROVAL_TONE = { ratified: 'ok', proposed: 'plan', draft: 'neutral', pending_amendment: 'plan', superseded: 'neutral', unknown: 'warn' };
 
 // Read-only. Shows what the policy and the drift check recorded; it never
@@ -32,7 +37,9 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
           Drift check: {rep ? <><b>{repLabel}</b> {rep.at ? <Muted>· ran {ago(rep.at, now)} ago</Muted> : <Muted>· run time unknown</Muted>}
             {/* Enrollment is not evidence: only copies the checker named in this run are verified. */}
             {rep.enrolled.length > 0 && <Muted> · checked {rep.enrolled.filter((k) => rep.covered.includes(k)).length} of {rep.enrolled.length} enrolled copies</Muted>}
-            {rep.ignored.length > 0 && <Muted> · older than newer evidence for {rep.ignored.length} {rep.ignored.length === 1 ? 'copy' : 'copies'} (kept the newer result)</Muted>}</> : <Muted>no report in this snapshot</Muted>}
+            {rep.ignored.length > 0 && <Muted> · older than newer evidence for {rep.ignored.length} {rep.ignored.length === 1 ? 'copy' : 'copies'} (kept the newer result)</Muted>}
+            {rep.conflicted.length > 0 && <Muted> · disagreed with same-time evidence for {rep.conflicted.length} {rep.conflicted.length === 1 ? 'copy' : 'copies'} (problems kept)</Muted>}
+            {rep.future.length > 0 && <Muted> · dated in the future; verified none of {rep.future.length} {rep.future.length === 1 ? 'copy' : 'copies'}</Muted>}</> : <Muted>no report in this snapshot</Muted>}
         </span>
         <Pill tone={feed.state === 'ok' ? 'ok' : 'warn'}>governance feed {feed.state}</Pill>
         <Muted>Copies are never synced from here. Approval shows only what was recorded.</Muted>
@@ -80,11 +87,13 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
                         <td style={tdS(C)}>{c.required === false ? 'optional' : 'required'}</td>
                         <td style={tdS(C)}><code style={{ fontFamily: F.mono, fontSize: 11 }}>{c.pinned_revision || '—'}</code></td>
                         <td style={tdS(C)}><code style={{ fontFamily: F.mono, fontSize: 11 }}>{c.present === false ? 'absent' : (c.current_revision || '—')}</code></td>
-                        <td style={tdS(C)}>{c.last_verified ? `${ago(c.last_verified, now)} ago`
-                          : c.previous_verified ? <Muted>not verified (latest result undated); previous check {ago(c.previous_verified, now)} ago</Muted>
-                            : <Muted>never</Muted>}</td>
+                        <td style={tdS(C)}>{c.future_verified ? <Muted>not verified (latest result dated in the future: {fmtDate(c.future_verified)})</Muted>
+                          : c.last_verified ? `${ago(c.last_verified, now)} ago`
+                            : c.previous_verified ? <Muted>not verified (latest result undated); previous check {ago(c.previous_verified, now)} ago</Muted>
+                              : <Muted>never</Muted>}</td>
                         <td style={tdS(C)}>{c.flags.length ? c.flags.map((f) => <Pill key={f} tone={FLAG_TONE[f] || 'warn'}>{f}</Pill>) : <Pill tone="ok">in step</Pill>}
-                          {c.conditions?.length > 1 && <div><Muted>{c.conditions.join(', ')}</Muted></div>}</td>
+                          {c.conditions?.length > 1 && <div><Muted>{c.conditions.join(', ')}</Muted></div>}
+                          {c.flags.includes('checked, revision unbound') && <div><Muted>{comparedText(c.evidence_revisions)}</Muted></div>}</td>
                       </tr>
                     ))}
                   </tbody>
