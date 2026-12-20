@@ -75,11 +75,17 @@ exit: 1 (DRIFT)
 - `NAME key=value ...` is a condition. A value may contain spaces; the next
   ` key=` ends it.
 - `CHECKED copy=repo:path` names a copy the run covered with no condition.
-- `at:` (also `ran_at:` or `generated_at:`) is when the checker ran. It must
-  be a full ISO 8601 date and time with a zone whose day exists
-  (`2026-12-17T08:00:00Z`); a bare year, a date alone or `2026-02-30` is not
-  a checker time and the run is undated. Several time lines are allowed only
-  if they agree.
+- `at:` (also `ran_at:` or `generated_at:`) is when the checker ran. Every
+  such line is validated. Its whole value must be a full ISO 8601 date and
+  time with a zone whose day exists, with at most millisecond precision
+  (`2026-12-17T08:00:00Z`, `2026-12-17T08:00:00.123+01:00`). A bare year, a
+  date alone, `2026-02-30`, trailing text, an empty value or a fraction
+  longer than three digits (`08:00:00.0001Z`) makes the whole report
+  unreadable (a feed failure), even when another time line is valid. The
+  format stops at milliseconds because times are compared to the
+  millisecond; a finer fraction is refused instead of rounded. Several time
+  lines are allowed only if they name the same instant (an offset may
+  differ). A report with no time line at all is undated.
 - `exit: N (NAME)` is the checker's exit code and name; the name is optional.
   `N` must be an integer 0..255. Several exit lines are allowed only if they
   agree.
@@ -88,25 +94,41 @@ Output: `{ exit, exit_name, at, conditions: [{ condition, copy, ...details }], c
 `covered` is observed coverage only: the copies the checker named in this
 run. `clean` is true only when the exit is 0 and no condition line is
 present. `exit_problem` is `invalid` (an exit that is not an integer
-0..255) or `conflict` (exit lines or run times that disagree, or exit 0
-alongside condition lines); `exit` is then `null`. The same field names are
-used in the snapshot's `governance.drift_report` and read by the Governance
-view.
+0..255), `time` (a time line that is not a valid drift time, above) or
+`conflict` (exit lines or run times that disagree, or exit 0 alongside
+condition lines); `exit` is then `null`. The same field names are used in
+the snapshot's `governance.drift_report` and read by the Governance view,
+which derives the result and its label again from the validated fields
+(`docs/DASHBOARD-SNAPSHOT-SPEC.md` "Governance").
 
-`applyDriftReport(documents, report)`:
+`applyDriftReport(documents, report, opts)`:
 
 - A run that did not finish or cannot be read is a feed failure: no exit
-  line, exit 9 or higher, an exit that is not an integer 0..255, exit lines
-  or run times that contradict each other, or exit 0 with condition lines.
-  It throws; the builder records the feed as an error and no copy changes.
+  line, exit 9 or higher, an exit that is not an integer 0..255, a malformed
+  time line, exit lines or run times that contradict each other, or exit 0
+  with condition lines. A report object whose `at` is present but not a
+  valid drift time is refused the same way. It throws; the builder records
+  the feed as an error and no copy changes.
 - Only copies the checker named in this run change (a condition line or a
   `CHECKED` line). Every other copy keeps its prior condition, diff and
   `last_verified`.
-- **Only a dated run verifies.** A run with no valid `at:` verifies nothing:
+- **Evidence never goes backwards.** Each copy keeps `evidence_at`, the time
+  of the newest dated drift evidence applied to it (for a copy written
+  before `evidence_at` existed, its `last_verified` or `previous_verified`
+  stands in). A dated run older than that is ignored for that copy: its
+  condition, diff and `last_verified` stay as they are. The copy's key is
+  added to `opts.ignored` and a warning to `opts.warnings` when those lists
+  are given; the builder records the keys as `drift_report.ignored`, and the
+  reader warns about them. A run at the same instant is applied. So a
+  December 16 `CHECKED` never clears a December 18 `DRIFT`.
+- **Only a dated run verifies.** A run with no time line verifies nothing:
   a copy it names keeps its old condition, conditions and diff, gains any
   condition this run reported (a problem is never dropped), and has its
   `last_verified` cleared, so an earlier run's date never makes it look
-  current. Such a copy shows as unverified.
+  current. The earlier valid check time is kept as `previous_verified`,
+  shown labeled as a previous check, never as current verification. Such a
+  copy shows as unverified. Its `evidence_at` is unchanged, so an older
+  dated run that arrives later is still ignored.
 - **Enrollment is not evidence.** The builder config's
   `inputs.drift_report.enrolled` lists the copies the checker is meant to
   check. It is recorded as `drift_report.enrolled` and shown as "checked N of
@@ -118,8 +140,9 @@ view.
   copy with none has its old condition and any stored `diff` cleared, and a
   copy the run saw is no longer marked absent. `MISSING_COPY` marks it
   absent.
-- `last_verified` is set only to the checker's own run time (`report.at`).
-  Neither the builder's clock nor a config date is used. The feed's
+- `last_verified` and `evidence_at` are set only to the checker's own run
+  time (`report.at`), and `previous_verified` is removed, when a dated run is
+  applied. Neither the builder's clock nor a config date is used. The feed's
   `fetched_at` (its freshness) may still come from the config or the export
   file's modification time; that never verifies a copy.
 - The drift source's `covers` (its feed topics) is always `["governance"]`
@@ -163,13 +186,18 @@ are ignored): `Date`, `Task ID`, `Packet`, `Artifact` (optional), `Commit`,
 - The same seat again with a completed verdict on the same component,
   artifact, phase and revision is a `retry`. A row with no revision, or with
   an ambiguous short hash, is never a retry.
-- Phase is design when `Design round` is set; otherwise from the packet name's
-  words, else the subject's words: a whole word `impl`, `implementation` or
-  `code` means implementation, with or without a `Commit` cell, and wins over
-  `design` in the same name (`design-system-impl` is implementation;
-  `redesign` is not a design word); a whole word `design` (or a `DSN-` id)
-  means design. Otherwise implementation when a commit hash is recorded;
-  otherwise unknown. A `Commit` cell must start with a 7–64 digit hex hash
+- Phase is design when `Design round` is set. Otherwise the packet name
+  decides when it has a phase word, and the subject is read only when the
+  packet name has none (packet first). Within one text, a whole word `impl`,
+  `implementation` or `code` means implementation, with or without a
+  `Commit` cell, and wins over `design` in the same text
+  (`design-system-impl` is implementation; `redesign` is not a design word);
+  a whole word `design` (or a `DSN-` id) means design. Across the two texts
+  the packet name wins: with a blank `Commit` cell, packet
+  `widget-design-r2` with subject `Code review` is design, and packet
+  `widget-r2` with subject `Code review` is implementation. With no phase
+  word in either, implementation when a commit hash is recorded; otherwise
+  unknown. A `Commit` cell must start with a 7–64 digit hex hash
   (notes may follow it); other text is not a commit.
 - Revision is the design round label, else the commit, else the packet's hash
   suffix, normalized by the one revision rule in

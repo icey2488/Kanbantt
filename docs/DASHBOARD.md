@@ -37,7 +37,8 @@ fifth tab, loaded only when opened.
   requester, wait time, deadline, what it affects and unblocks, and links to
   respond at the source. Ranked by urgency, impact and age; the score breakdown
   is shown. The same ask seen in two feeds is merged when both name the same
-  card (and thread) or the same source record; asks are never merged because
+  card (and thread; a thread written as a number is the same thread as its
+  text) or the same source record; asks are never merged because
   their questions read the same. Resolved requests drop off on refresh.
   Blockers owned by others and requests with no owner are listed
   separately, followed by changes since your last visit, work active in the
@@ -67,14 +68,26 @@ fifth tab, loaded only when opened.
   the checker's own run time (a full date and time with a zone); being
   listed as enrolled in the builder config is not enough, and the drift card
   shows how many enrolled copies the run actually checked. A run with no
-  readable time verifies nothing: a copy it names keeps its old condition and
-  diff and shows as unverified. A report that says exit 0 but lists
-  conditions is treated as a failed feed, not as clean. A document shows as
-  ratified only when its approval record names the document, the exact
-  revision, a real decision date and time with a zone, and a non-blank
-  evidence reference; otherwise it shows as unknown, with what was missing,
-  also after the live board is added or a remembered snapshot is reopened. Pointers show their checker outcome and an unverified flag when
-  not checked in the last 7 days. Copies are never synced from here.
+  time line verifies nothing: a copy it names keeps its old condition and
+  diff and shows as unverified, with the earlier check time shown only as
+  "previous check". A time line that is not a full date and time with a zone
+  (to at most milliseconds) makes the whole report a failed feed. A report
+  older than the evidence a copy already has is ignored for that copy, so an
+  older "checked" result never clears a newer drift; the drift card says how
+  many copies kept their newer result. "In step" needs a check in the last
+  7 days that is not older than the copy's newest evidence. A report that
+  says exit 0 but lists conditions is treated as a failed feed, not as
+  clean; an imported report with malformed condition entries shows as
+  unreadable. The drift card's label comes from the checked result (exit
+  code and conditions), never from the report's own exit name. A document
+  shows as ratified only when its own approval status is ratified and the
+  record names the document, the exact revision, a real decision date and
+  time with a zone, and a non-blank evidence reference; otherwise it shows
+  as unknown, with what was missing, also after the live board is added or a
+  remembered snapshot is reopened. An approval recorded as unknown stays
+  unknown even when a ratification claim sits beside it. Pointers show their
+  checker outcome and an unverified flag when not checked in the last 7
+  days. Copies are never synced from here.
 - **Repositories.** Default branch, latest change, open PRs with checks and
   reviews (or "unknown" when the snapshot has no PR data; a missing review
   count shows as `?`), and outstanding

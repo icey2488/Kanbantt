@@ -2,12 +2,13 @@
 
 Status: **draft**, proposed with the Dashboard tab. Normative for
 `src/lib/dash-schema.js`. Not ratified and not under any cross-repo
-governance; changes are made here, beside the validator. Round-2 and
-round-3 review changes (request identity and its encoding, legacy owner-tag
-rows, field normalization, the one time format, ratification format, drift
-coverage and dating, review revisions) were made to 1.0 in place, because no
-consumer of 1.0 outside this repository was found. That has not been
-confirmed with the owner; if one exists, these changes need a version
+governance; changes are made here, beside the validator. Round-2 to
+round-4 review changes (request identity and its encoding, legacy owner-tag
+rows, thread normalization, field normalization, the one time format,
+ratification format and status, drift coverage, dating and evidence order,
+the derived drift outcome, review revisions) were made to 1.0 in place,
+because no consumer of 1.0 outside this repository was found. That has not
+been confirmed with the owner; if one exists, these changes need a version
 decision.
 
 A snapshot is one JSON document that the Dashboard tab imports. It is assembled
@@ -83,7 +84,8 @@ that validates cannot make a view throw. Text fields accept a string (a
 finite number is shown as text); anything else becomes `null` with a warning,
 and the rest of the record is kept. Time fields (every field below
 documented as a time, including `generated_at`, `fetched_at`, `at`,
-`created_at`, `deadline`, `due` and `last_verified`) accept one format: an
+`created_at`, `deadline`, `due`, `last_verified`, `previous_verified` and
+`evidence_at`) accept one format: an
 ISO 8601 date and time with a zone, seconds optional,
 `YYYY-MM-DDTHH:MM[:SS[.fff]](Z|±HH:MM)`, whose calendar fields are real (the
 day exists in its month: `2026-02-30` is refused rather than rolled into
@@ -91,10 +93,14 @@ March). A bare year, a date alone, a time without a zone or any other text
 becomes `null` with a warning (`generated_at` refuses the document; an event
 or evidence entry without a valid `at` is skipped). Counts accept finite
 numbers only; a missing or malformed count stays `null`, never 0. A warning
-describes a bad value by its type, without converting it. Fields the reader
-derives (`approval.claimed`, `approval.unbound`, `approval.raw`) are computed
-by the validator and never taken from the file as given; see "Governance"
-for how a recorded claim is read back.
+describes a bad value by its type, without converting it. The reader
+compares times to the millisecond (a longer fraction is accepted here and
+truncated); the drift checker's wire format allows at most milliseconds
+(`docs/DASHBOARD-ADAPTERS.md`). Fields the reader derives
+(`approval.claimed`, `approval.unbound`, `approval.raw`,
+`drift_report.clean`, `drift_report.outcome`, `drift_report.problem`) are
+computed by the validator and never taken from the file as given; see
+"Governance" for how a recorded claim is read back.
 
 ### Unknown enum values
 
@@ -194,7 +200,10 @@ followed by upstream/downstream tracing or the dependency index.
   copy free text; the view then says the question was not included.
 - `assignee` is trimmed; an empty or whitespace-only assignee is no assignee.
 - `card_id`, `thread`, `sources[].source` and `sources[].ref` are trimmed text
-  (a number is kept as text); blank is absent.
+  (a number is kept as text); blank is absent. `thread` is normalized by one
+  rule on every path, the validator's and the reader's merge of raw rows
+  alike: thread `7` and thread `"7"` are one thread, and a thread that is
+  neither text nor a number is no thread (with a warning).
 - **Legacy owner-tag rows.** A row with `id` `tag:<card_id>`, a `card_id`
   and no `thread` was written by the live-board adapter before the owner-tag
   thread existed. It is read as `thread: "owner-tag"`, before any merging,
@@ -309,7 +318,8 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   - `approval`: `{ status, document_id, revision, at, evidence }`.
     `status` is `ratified`, `proposed`, `draft`, `pending_amendment`,
     `superseded` or `unknown`.
-  - **Ratified is shown only when bound.** A `ratified` status is displayed
+  - **Ratified is shown only when bound.** Status comes only from the
+    record's own `status`. A `ratified` status is displayed
     as ratified only when the record names this document (`document_id`
     equals the document's `id`), the exact canonical revision (`revision`
     equals `canonical.revision`, which must be present), a decision date
@@ -323,21 +333,34 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
     computed by the validator.
   - **Revalidation.** The live overlay and a remembered snapshot run an
     already-validated record through the validator again. A record with
-    status `unknown` and `claimed: "ratified"` (or a `raw` text that is not a
-    known status) is read as having recorded that claim, and the claim is
-    checked again from the binding fields exactly like a first-time record;
-    `unbound` and `raw` are always recomputed, never taken from the file. So
-    the explanation survives, and the file gains nothing it could not already
-    claim with `status`. An unknown `status` value warns.
-  - Copy: `{ repo, path, required, present, pinned_revision, current_revision, last_verified, condition, conditions[], diff }`.
+    status `unknown` stays `unknown`, whatever else it carries:
+    - `claimed: "ratified"` beside it is kept as the explanation only, and
+      `unbound` is recomputed from the record's binding fields. An empty
+      `unbound` means every binding field is present but the record's own
+      status is unknown (with a warning); it is still shown as unknown.
+    - a `raw` text that is not a known status is read back as the recorded
+      status text, so it is shown as unknown with the same `raw`.
+    `unbound` and `raw` are always recomputed, never taken from the file; a
+    `claimed` value other than `"ratified"` is dropped. An unknown `status`
+    value warns. Which source may authoritatively assert ratification is an
+    open owner decision.
+  - Copy: `{ repo, path, required, present, pinned_revision, current_revision, last_verified, previous_verified, evidence_at, condition, conditions[], diff }`.
     `condition` is the first drift-check condition for the copy and
     `conditions` lists all of them (drift-check names: `DRIFT`,
     `MISSING_COPY`, `STALENESS`, `PIN_MISMATCH`, `HEADER_UNPARSEABLE`, ...).
     `diff` is text or absent; a copy the checker reports clean has its old
     `diff` removed, so a stale diff never shows as drifted.
+    `last_verified` is the current dated check, or `null` when the newest
+    result for the copy was undated. `previous_verified` is the last valid
+    check time kept as history when the newest result was undated; it is
+    shown labeled as a previous check and never counts as verification.
+    `evidence_at` is the time of the newest dated drift evidence applied to
+    the copy; a drift report older than it is ignored for that copy.
   - Flags shown: missing, drifted, stale, pin behind, superseded, pending
     amendment, approval unknown, header unparseable, unverified (no
-    verification in the last 7 days).
+    verification in the last 7 days, or a `last_verified` older than
+    `evidence_at`). A copy is shown "in step" only with no flag, so it needs
+    a current dated check.
 - Pointer: `{ repo, file, pinned, ratified, outcome, last_verified, note }`
   with `outcome` from the amendment-governance checker (`CURRENT`,
   `STALE_PIN`, `AHEAD_OF_RATIFIED`, `DIVERGED_HISTORY`,
@@ -345,23 +368,39 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   `FETCH_FAILURE`). An absent or non-text `outcome` is
   `VERIFICATION_UNAVAILABLE`. A pointer not verified in the last 7 days is
   flagged `unverified`, including a `CURRENT` one.
-- `drift_report`: `{ exit, exit_name, at, conditions[], covered[], enrolled[], clean }` —
+- `drift_report`: `{ exit, exit_name, at, conditions[], covered[], enrolled[], ignored[], clean, outcome, problem }` —
   the parsed drift-check run (wire contract in `docs/DASHBOARD-ADAPTERS.md`).
   `exit` is an integer 0..255 or `null` (anything else is `null` with a
   warning). `at` is the checker's own run time, or `null` when unknown.
-  `clean` is true only when `exit` is 0 and `conditions` is empty; a file
-  that says otherwise is read as not clean, with a warning. A report that is
-  not an object, or `covered`/`enrolled` entries that are not text, warn.
-  Three lists stay distinct: `covered` is observed coverage (copies the
-  checker named in this run); `enrolled` is the builder config's list of
-  copies the checker is meant to check, shown as "checked N of M" and never
-  evidence that a copy was verified; neither is a feed topic.
+  `conditions` is a list of objects, each with a nonblank text `condition`
+  and, when present, text `copy` and `doc`. `outcome`, `problem` and `clean`
+  are derived by the validator from those fields, never read from the file:
+  - `unreadable`: `conditions` is not a list, an entry is malformed, or the
+    file carries the parser's `exit_problem`; `problem` says which, with a
+    warning;
+  - `unknown`: no usable `exit`;
+  - `contradictory`: `exit` 0 with condition entries;
+  - `clean`: `exit` 0 and no condition entry;
+  - `failed`: `exit` 9 or higher (the checker itself failed);
+  - `conditions`: `exit` 1..8.
+  `clean` is true only for outcome `clean`; a file `clean: true` that
+  disagrees warns. The shown label comes from `outcome`, `exit` and the
+  condition names (`CLEAN`, `exit 1: DRIFT`, `result unreadable (...)`, ...);
+  the file's `exit_name` is kept as text but is never the label. A report
+  that is not an object, or `covered`/`enrolled`/`ignored` entries that are
+  not text, warn. Four lists stay distinct: `covered` is observed coverage
+  (copies the checker named in this run); `enrolled` is the builder config's
+  list of copies the checker is meant to check, shown as "checked N of M" and
+  never evidence that a copy was verified; `ignored` lists covered copies
+  that already had newer evidence, so this run was not applied to them (a
+  warning); none is a feed topic.
 - A copy's `last_verified` comes only from a checker-emitted result for that
-  copy in a run, dated with the checker's own run time. A run with no valid
-  run time verifies nothing (see `docs/DASHBOARD-ADAPTERS.md`). Binding that
-  verification to the canonical and copy revisions the checker compared is
-  not yet in this format: it needs per-copy revision output from the checker
-  (open design question).
+  copy in a run, dated with the checker's own run time, and never moves
+  backwards: a run older than the copy's `evidence_at` is ignored for that
+  copy. A run with no run time verifies nothing (see
+  `docs/DASHBOARD-ADAPTERS.md`). Binding that verification to the canonical
+  and copy revisions the checker compared is not yet in this format: it
+  needs per-copy revision output from the checker (open design question).
 
 The dashboard never syncs, advances a pin or marks anything ratified.
 
