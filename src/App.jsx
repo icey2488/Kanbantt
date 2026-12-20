@@ -37,6 +37,7 @@ import { store, bootError, subscribe, getSnapshot, readLegacyDump, STORAGE_KEY }
 import { orderBetween, compareCards } from './lib/card-store.js';
 import { readKanbanttConfig, hasMcpTarget } from './lib/spine-config.js';
 import { snapBackCards, failureTruth } from './lib/spine-snapback.js';
+import { retryControl } from './lib/mcp-retry-control.js';
 import { createdAtLabel, isOverdue } from './lib/date-chip.js';
 import { readProvenance } from './lib/provenance.js';
 import { formatModelLabel, provenanceChipTreatment } from './lib/model-label.js';
@@ -584,8 +585,11 @@ function SpineChip({ state, onRetryNow }) {
   const tint = active && !reconnecting ? C.mint : isAuthRejected ? C.coral : isAmber ? C.amber : C.textDim;
   const Icon = reconnecting ? RefreshCw : active ? Cloud : (fallback || serverReachable) ? AlertTriangle : Cloud;
   // "retry now" appears during any retry-loop state (mid-session reconnecting, initial-load
-  // retrying, or auth-rejected — auth-rejected retry is explicit-only, never auto).
-  const canRetry = (reconnecting || (fallback && !serverReachable)) && onRetryNow;
+  // retrying, or auth-rejected — auth-rejected retry is explicit-only, never auto). While a
+  // connection attempt is live it is disabled and reads "reconnecting…": the controller
+  // ignores Retry now then (one attempt at a time; see retryControl).
+  const retry = retryControl(state);
+  const canRetry = retry.visible && onRetryNow;
   const chipTitle = isAuthRejected
     ? 'Spine rejected the token. Re-enter it in Connection settings.'
     : state.error ? `${state.error.code}: ${state.error.message}` : state.indicator;
@@ -600,12 +604,14 @@ function SpineChip({ state, onRetryNow }) {
       <Icon size={12} strokeWidth={2} color={tint} style={reconnecting ? { animation: 'spin 1.5s linear infinite' } : undefined} />
       {!narrow && state.indicator}
       {canRetry && (
-        <button onClick={(e) => { e.stopPropagation(); onRetryNow(); }}
+        <button disabled={retry.disabled} aria-disabled={retry.disabled}
+          onClick={(e) => { e.stopPropagation(); if (!retry.disabled) onRetryNow(); }}
           style={{
             background: 'transparent', border: `1px solid ${tint}88`, borderRadius: 4,
-            color: tint, padding: '1px 6px', cursor: 'pointer', fontFamily: 'inherit',
+            color: tint, padding: '1px 6px', cursor: retry.disabled ? 'default' : 'pointer', fontFamily: 'inherit',
             fontSize: 'inherit', letterSpacing: 'inherit', textTransform: 'inherit', marginLeft: 4,
-          }}>retry</button>
+            opacity: retry.disabled ? 0.6 : 1,
+          }}>{retry.label}</button>
       )}
     </span>
   );
