@@ -345,6 +345,37 @@ test('KBT-SC2-S3: poll A from the retired connection REJECTS after reconnect →
   conn.disconnect();
 });
 
+/*
+ * KBT-SC3-S5: the two tests above pass even without the loop guard, because the
+ * successor already has a poll timer pending when A is released, so idempotent arming
+ * hides a stray re-arm. Here the successor's scheduled poll is IN FLIGHT (no timer
+ * pending) when A is released: only the loop guard stops A from arming one.
+ */
+for (const [label, outcome] of [['RESOLVES', () => boardResult({ tag_catalog_incomplete: true })], ['REJECTS', () => FAIL]]) {
+  test(`KBT-SC3-S5: retired poll A ${label} while the successor's scheduled poll is in flight → A arms no timer; exactly one after the successor's poll`, async () => {
+    const { conn, sched, models, ref, view, tickA, gateA } = await reconnectWhileAPending();
+    ref.gates = [];
+    const tickB = sched.fireNext();               // the successor's scheduled poll fires and parks
+    assert.equal(ref.gates.length, 1, 'successor poll B is waiting on board_get');
+    assert.deepEqual(sched.pendingMs(), [], 'no poll timer pending while B is in flight');
+    const before = { st: conn.getState(), models: models.length, held: view.held };
+
+    gateA.resolve(outcome());
+    await quietly(() => tickA);
+    assert.deepEqual(sched.pendingMs(), [], 'the retired poll A armed no timer');
+    assert.deepEqual(conn.getState(), before.st, 'no state change from A');
+    assert.equal(models.length, before.models, 'A applied nothing');
+    assert.equal(view.held, before.held);
+
+    ref.gates[0].resolve(boardResult({}));
+    await tickB;
+    assert.deepEqual(sched.pendingMs(), [5000], 'exactly one poll timer, armed by the successor');
+    assert.equal(models.length, before.models + 1, 'B painted');
+    assert.equal(conn.getState().provider, 'mcp');
+    conn.disconnect();
+  });
+}
+
 test('KBT-SC2-S2 (kept): a user-op unreachable on the new provider still falls back to Local at once, even with a retired poll pending', async () => {
   const { conn, ref, tickA, gateA } = await reconnectWhileAPending();
   await assert.rejects(ref.providers[1].opFatal());
