@@ -36,7 +36,7 @@ export default function OverviewView({ snap, now, lastVisit, onMarkSeen, onOpenC
                       <div style={{ fontFamily: F.body, fontSize: 15, color: C.text, lineHeight: 1.35 }}>{r.question || <Muted>Question text not included in this snapshot; open the source to read it.</Muted>}</div>
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      {r.overdue && <Pill tone="bad">overdue {formatAge(now - Date.parse(r.deadline))}</Pill>}
+                      {r.overdue && <Pill tone="bad">overdue {formatAge(now - r.deadline_ms)}</Pill>}
                       {!r.overdue && r.deadline && <Pill tone={r.score.urgency >= 50 ? 'warn' : 'neutral'}>due {fmtDate(r.deadline)}</Pill>}
                       <Pill title="Time since first seen in any source">waiting {formatAge(r.waiting_ms)}</Pill>
                       <Pill title={`urgency ${r.score.urgency} + impact ${r.score.impact} + age ${r.score.age}`}>score {r.score.total}</Pill>

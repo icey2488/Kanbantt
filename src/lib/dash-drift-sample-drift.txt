@@ -1,0 +1,7 @@
+=== drift-check report ===
+at: 2026-12-20T12:08:59Z
+DRIFT doc=src:docs/GOVERNED-DOC.md copy=copy-c:docs/GOVERNED-DOC.md
+CHECKED copy=copy-a:docs/GOVERNED-DOC.md doc=src:docs/GOVERNED-DOC.md canonical_sha=c6e365c054fc0eb77342b198ead19dd702ae303a recorded_sha=c6e365c054fc0eb77342b198ead19dd702ae303a copy_sha=5fde7e760350003ede75dd7eb4828501bbf578cc
+CHECKED copy=copy-b:docs/GOVERNED-DOC.md doc=src:docs/GOVERNED-DOC.md canonical_sha=c6e365c054fc0eb77342b198ead19dd702ae303a recorded_sha=c6e365c054fc0eb77342b198ead19dd702ae303a copy_sha=5fde7e760350003ede75dd7eb4828501bbf578cc
+exit: 1 (DRIFT)
+===========================

@@ -5,7 +5,7 @@
 
 import {
   LIFECYCLE, SEVERITIES, EDGE_KINDS, normalizeRevision, canonicalHashes, isHashRevision, requestThread,
-  sameRevision, preciseInstant, compareInstants, FUTURE_TOLERANCE_MS,
+  sameRevision, preciseInstant, compareInstants, FUTURE_TOLERANCE_MS, deadlineTime, isCalendarDay,
 } from './dash-schema.js';
 
 const DAY = 86400000;
@@ -210,14 +210,23 @@ export function dedupeRequests(requests) {
     const sorted = [...list].sort((a, b) => stamp(b) - stamp(a) || (b.status === 'resolved') - (a.status === 'resolved'));
     const latest = sorted[0];
     const firstSeen = list.map((r) => t(r.created_at)).filter(ok).reduce((m, x) => Math.min(m, x), Infinity);
-    const deadline = list.map((r) => t(r.deadline)).filter(ok).reduce((m, x) => Math.min(m, x), Infinity);
+    // The earliest deadline (deadlineTime: a calendar day falls due at the
+    // end of that local day, spec "Calendar-day fields"). A calendar day is
+    // kept as given, so each viewer reads it in their own day (risk register
+    // C06); a time is written as an ISO time, as before.
+    let deadline = Infinity;
+    let deadlineValue = null;
+    for (const r of list) {
+      const d = deadlineTime(r.deadline);
+      if (ok(d) && d < deadline) { deadline = d; deadlineValue = isCalendarDay(r.deadline) ? r.deadline : new Date(d).toISOString(); }
+    }
     const pick = (f) => sorted.find((r) => r[f] && (!Array.isArray(r[f]) || r[f].length))?.[f];
     out.push({
       ...latest,
       key,
       status: latest.status,
       created_at: ok(firstSeen) ? new Date(firstSeen).toISOString() : latest.created_at,
-      deadline: ok(deadline) ? new Date(deadline).toISOString() : null,
+      deadline: deadlineValue,
       question: pick('question') || latest.question,
       options: pick('options') || [],
       recommendation: pick('recommendation') || null,
@@ -253,7 +262,7 @@ export function isOwner(snap, assignee) {
 // Urgency + impact + age, each capped so one factor can't swamp the others.
 // Returned with its parts so the view can say why something ranks first.
 export function scoreRequest(r, unblocks, now = Date.now()) {
-  const due = t(r.deadline);
+  const due = deadlineTime(r.deadline);
   let urgency = 0;
   if (ok(due)) {
     const left = due - now;
@@ -280,10 +289,14 @@ export function waitingOnMe(snap, now = Date.now()) {
     const unblocks = downstreamOf(snap, r.affects);
     const score = scoreRequest(r, unblocks, now);
     const created = t(r.created_at);
+    const due = deadlineTime(r.deadline);
     return {
       ...r, unblocks, score,
       waiting_ms: ok(created) ? now - created : null,
-      overdue: ok(t(r.deadline)) && t(r.deadline) < now,
+      // When the deadline falls due (spec "Calendar-day fields"), for the
+      // view's "overdue by"; null when there is none.
+      deadline_ms: ok(due) ? due : null,
+      overdue: ok(due) && due < now,
     };
   };
   const rank = (a, b) => b.score.total - a.score.total || (a.waiting_ms == null) - (b.waiting_ms == null) || (b.waiting_ms || 0) - (a.waiting_ms || 0);

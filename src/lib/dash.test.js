@@ -1601,7 +1601,9 @@ test('R3-3 dates: a drift report at: must be a full ISO date-time; a bare year, 
 
 test('R3-3 dates: other time fields and the adapters use the same rule', () => {
   const r = validateSnapshot(minimal({
-    requests: [req({ id: 'R', created_at: '2026-02-31T09:30:00Z', deadline: '2026-12-20' })],
+    // A date-only deadline is a calendar day since risk register C06; a day
+    // that does not exist is still refused.
+    requests: [req({ id: 'R', created_at: '2026-02-31T09:30:00Z', deadline: '2026-02-30' })],
     events: [{ at: '2026-12-01', kind: 'x' }, { at: '2026-12-01T00:00:00Z', kind: 'y' }],
     sources: [{ id: 's', status: 'ok', covers: ['requests'], fetched_at: '2026' }],
   }));
@@ -2547,4 +2549,210 @@ test('R6-8 drift-check outputs: DRIFT reason=pin not on canonical attaches to th
   const bothDocs = applyDriftReport(r5doc([r5copy()]), both, { now: R5_NOW });
   assert.deepEqual(bothDocs[0].copies[0].conditions, ['DRIFT']);
   assert.equal(driftReportLabel(validateSnapshot(minimal({ governance: { drift_report: both } })).snapshot.governance.drift_report), 'exit 1: DRIFT, REMOTE_MISMATCH');
+});
+
+// ------------------------------------------- drift-check contract (real) ----
+
+// Contract test (risk register J04: no real drift-check output had been
+// parsed). The four dash-drift-sample-*.txt files are reports written by
+// the drift checker itself, from its fixtures, copied here unchanged. Each
+// runs through parseDriftReport, applyDriftReport and the reader
+// (governanceRows) against a snapshot whose revisions match the reports'
+// canonical_sha and recorded_sha (spec "Governance"; adapter guide "Drift
+// check").
+const CT_CANON = 'c6e365c054fc0eb77342b198ead19dd702ae303a';
+const CT_COPY = '5fde7e760350003ede75dd7eb4828501bbf578cc';
+const CT_AT = '2026-12-20T12:08:59.000Z';
+const CT_NOW = Date.parse('2026-12-20T12:15:00Z'); // shortly after the reports' at:
+const CT_PATH = 'docs/GOVERNED-DOC.md';
+const CT_DOC = `src:${CT_PATH}`;
+const ctFixture = (name) => readFileSync(new URL(`./dash-drift-sample-${name}.txt`, import.meta.url), 'utf8');
+// One governed document with four copies; every copy pins `rev`, which is
+// also the canonical revision.
+const ctDocs = (rev = CT_CANON, extra = {}) => [{
+  id: 'GOVERNED-DOC',
+  canonical: { repo: 'src', path: CT_PATH, revision: rev },
+  copies: ['copy-a', 'copy-b', 'copy-c', 'copy-side'].map((repo) => ({ repo, path: CT_PATH, pinned_revision: rev, ...(extra[repo] || {}) })),
+}];
+const ctRows = (documents, report) => {
+  const v = validateSnapshot(minimal({ generated_at: new Date(CT_NOW).toISOString(), governance: { documents, drift_report: report } }));
+  assert.equal(v.ok, true, v.errors.join());
+  const row = governanceRows(v.snapshot, CT_NOW)[0];
+  return { snap: v.snapshot, row, copies: Object.fromEntries(row.copies.map((c) => [c.repo, c])) };
+};
+const ctRun = (name, docs = ctDocs()) => {
+  const report = parseDriftReport(ctFixture(name));
+  const opts = { now: CT_NOW, ignored: [], conflicted: [], future: [], unmatched: [], warnings: [] };
+  const applied = applyDriftReport(docs, report, opts);
+  for (const k of ['ignored', 'conflicted', 'future', 'unmatched', 'warnings']) assert.deepEqual(opts[k], [], `${name}: opts.${k}`);
+  const byRepo = Object.fromEntries(applied[0].copies.map((c) => [c.repo, c]));
+  return { report, applied, byRepo, ...ctRows(applied, report) };
+};
+const CT_REVS = { doc: CT_DOC, canonical_sha: CT_CANON, recorded_sha: CT_CANON, copy_sha: CT_COPY };
+// A copy the run checked with no condition: verified at the run's time,
+// revisions stored, bound to the snapshot, shown in step (no flags).
+const ctInStep = (run, repo) => {
+  const c = run.byRepo[repo];
+  assert.deepEqual([c.condition, c.conditions, c.last_verified, c.evidence_at], [null, [], CT_AT, CT_AT], repo);
+  assert.deepEqual(c.evidence_revisions, CT_REVS, repo);
+  assert.equal(revisionBound(run.applied[0], c), true, repo);
+  assert.deepEqual(run.copies[repo].flags, [], `${repo}: ${run.copies[repo].flags.join()}`);
+};
+// A copy the run did not name: left exactly as it was, so not verified.
+const ctUntouched = (run, repo, docs = ctDocs()) => {
+  assert.deepEqual(run.byRepo[repo], docs[0].copies.find((c) => c.repo === repo), repo);
+  assert.ok(run.copies[repo].flags.includes('unverified'), repo);
+};
+
+test('drift-check contract: clean report, every listed copy checked, revision bound, in step', () => {
+  const run = ctRun('clean');
+  assert.deepEqual([run.report.exit, run.report.exit_name, run.report.at, run.report.clean, run.report.exit_problem], [0, 'CLEAN', CT_AT, true, null]);
+  assert.deepEqual(run.report.conditions, []);
+  assert.deepEqual(run.report.checked.map((e) => e.copy), [`copy-a:${CT_PATH}`, `copy-b:${CT_PATH}`]);
+  for (const e of run.report.checked) assert.deepEqual({ ...e, copy: undefined }, { ...CT_REVS, copy: undefined });
+  ctInStep(run, 'copy-a');
+  ctInStep(run, 'copy-b');
+  // Copies the run did not list are not covered by it (enrollment is not evidence).
+  ctUntouched(run, 'copy-c');
+  ctUntouched(run, 'copy-side');
+  assert.equal(driftReportLabel(run.snap.governance.drift_report), 'CLEAN');
+});
+
+test('drift-check contract: drift report, copy-c drifted, copy-a and copy-b in step', () => {
+  const run = ctRun('drift');
+  assert.deepEqual([run.report.exit, run.report.exit_name, run.report.at, run.report.clean], [1, 'DRIFT', CT_AT, false]);
+  assert.deepEqual(run.report.conditions, [{ doc: CT_DOC, copy: `copy-c:${CT_PATH}`, condition: 'DRIFT' }]);
+  const c = run.byRepo['copy-c'];
+  assert.deepEqual([c.condition, c.conditions, c.last_verified, c.evidence_revisions], ['DRIFT', ['DRIFT'], CT_AT, null]);
+  assert.deepEqual(run.copies['copy-c'].flags, ['drifted']);
+  ctInStep(run, 'copy-a');
+  ctInStep(run, 'copy-b');
+  ctUntouched(run, 'copy-side');
+  assert.ok(run.row.flags.includes('drifted'), 'the document shows the drift');
+  assert.equal(driftReportLabel(run.snap.governance.drift_report), 'exit 1: DRIFT');
+});
+
+test('drift-check contract: unreachable pin is DRIFT with reason "pin not on canonical", never green; copy-a in step', () => {
+  const run = ctRun('unreachable-pin');
+  assert.deepEqual([run.report.exit, run.report.exit_name, run.report.at], [1, 'DRIFT', CT_AT]);
+  assert.deepEqual(run.report.conditions, [{ doc: CT_DOC, copy: `copy-side:${CT_PATH}`, reason: 'pin not on canonical', condition: 'DRIFT' }]);
+  const side = run.byRepo['copy-side'];
+  assert.deepEqual([side.conditions, side.drift_detail[0].reason, side.last_verified], [['DRIFT'], 'pin not on canonical', CT_AT]);
+  const flags = run.copies['copy-side'].flags;
+  assert.ok(flags.includes('drifted'), flags.join());
+  assert.ok(flags.length > 0 && !flags.includes(UNRECOGNIZED_CONDITION), `never green, and DRIFT is a known condition: ${flags.join()}`);
+  ctInStep(run, 'copy-a');
+  ctUntouched(run, 'copy-b');
+  ctUntouched(run, 'copy-c');
+});
+
+test('drift-check contract: config error is a feed failure; nothing verified, nothing cleared', () => {
+  const report = parseDriftReport(ctFixture('config-error'));
+  // The CONFIG_ERROR: line is a message, not a copy condition.
+  assert.deepEqual([report.exit, report.exit_name, report.at, report.clean, report.exit_problem], [9, 'CONFIG_ERROR', CT_AT, false, null]);
+  assert.deepEqual([report.conditions, report.checked, report.covered], [[], [], []]);
+  // Prior state: copy-a verified earlier, copy-c drifted earlier.
+  const earlier = '2026-12-19T12:00:00Z';
+  const docs = ctDocs(CT_CANON, {
+    'copy-a': { last_verified: earlier, evidence_at: earlier, evidence_revisions: CT_REVS },
+    'copy-c': { condition: 'DRIFT', conditions: ['DRIFT'], last_verified: earlier, evidence_at: earlier, diff: '-a\n+b' },
+  });
+  const before = structuredClone(docs);
+  assert.throws(() => applyDriftReport(docs, report, { now: CT_NOW }), /did not complete \(exit 9 CONFIG_ERROR\); copies left unchanged/);
+  assert.deepEqual(docs, before, 'no copy changed');
+  // The reader shows the failure and keeps the earlier state as it was.
+  const { snap, copies } = ctRows(docs, report);
+  assert.equal(snap.governance.drift_report.outcome, 'failed');
+  assert.equal(driftReportLabel(snap.governance.drift_report), 'checker failed (exit 9)');
+  assert.deepEqual(copies['copy-c'].flags, ['drifted'], 'the earlier drift is not cleared');
+  assert.equal(copies['copy-a'].last_verified, earlier, 'nothing newly verified');
+  assert.ok(copies['copy-b'].flags.includes('unverified') && copies['copy-side'].flags.includes('unverified'));
+});
+
+test('drift-check contract: snapshot revisions that differ from the report: checked, revision unbound', () => {
+  const other = 'b'.repeat(40);
+  const docs = ctDocs(other);
+  const run = ctRun('clean', docs);
+  for (const repo of ['copy-a', 'copy-b']) {
+    const c = run.byRepo[repo];
+    assert.deepEqual([c.conditions, c.last_verified, c.evidence_revisions], [[], CT_AT, CT_REVS], repo);
+    assert.equal(revisionBound(run.applied[0], c), false, repo);
+    assert.deepEqual(run.copies[repo].flags, [REVISION_UNBOUND], repo);
+  }
+  ctUntouched(run, 'copy-c', docs);
+  assert.ok(run.row.flags.includes(REVISION_UNBOUND), 'the document is not shown in step');
+});
+
+// ------------------------------------------------ calendar-day deadlines ----
+
+// Risk register C06: the board stores due dates as YYYY-MM-DD and they were
+// dropped. Spec "Calendar-day fields": a calendar day falls due at the end of
+// that day in the viewer's local time. Expectations are built with local
+// Date constructors, so these hold in any time zone.
+import { deadlineTime, isCalendarDay } from './dash-schema.js';
+import { fmtDate } from '../dashboard/format.js';
+
+const localMs = (y, mo, d, h = 0, mi = 0, s = 0, ms = 0) => new Date(y, mo - 1, d, h, mi, s, ms).getTime();
+
+test('C06 calendar day: deadline and next_milestone.due keep YYYY-MM-DD; impossible or partial dates are refused', () => {
+  assert.equal(isCalendarDay('2026-12-24'), true);
+  for (const bad of ['2026-02-30', '2026-12-24T09:00', '2026-12', ' 2026-12-24', '2026-12-24Z', 20261224, null]) assert.equal(isCalendarDay(bad), false, String(bad));
+  const r = validateSnapshot(minimal({
+    requests: [req({ id: 'A', deadline: '2026-12-24' }), req({ id: 'B', deadline: '2026-02-30' }), req({ id: 'C', deadline: '2026-12-24T09:00' }), req({ id: 'D', deadline: '2026-12-24T09:00:00Z' })],
+    components: [{ id: 'X', next_milestone: { label: 'ship', due: '2026-12-31' } }, { id: 'Y', next_milestone: { label: 'ship', due: '2026-13-01' } }],
+  }));
+  assert.equal(r.ok, true, r.errors.join());
+  assert.deepEqual(r.snapshot.requests.map((x) => x.deadline), ['2026-12-24', null, null, '2026-12-24T09:00:00Z']);
+  assert.deepEqual(r.snapshot.components.map((c) => c.next_milestone.due), ['2026-12-31', null]);
+  assert.ok(!r.warnings.some((w) => /request A\.deadline|component X/.test(w)), r.warnings.join());
+  assert.ok(r.warnings.some((w) => /request B\.deadline is not an ISO 8601 time or a calendar date/.test(w)), r.warnings.join());
+  // Other time fields still refuse a date alone (spec "Field types").
+  assert.equal(validateSnapshot(minimal({ requests: [req({ id: 'E', created_at: '2026-12-24' })] })).snapshot.requests[0].created_at, null);
+});
+
+test('C06 calendar day: falls due at the end of that local day; overdue only after it', () => {
+  assert.equal(deadlineTime('2026-12-24'), localMs(2026, 12, 25) - 1);
+  assert.equal(deadlineTime('2026-12-31'), localMs(2027, 1, 1) - 1, 'year rollover');
+  assert.equal(deadlineTime('2026-12-24T09:00:00Z'), Date.parse('2026-12-24T09:00:00Z'));
+  assert.ok(Number.isNaN(deadlineTime('2026-02-30')) && Number.isNaN(deadlineTime(null)));
+  const snap = validateSnapshot(minimal({ requests: [req({ id: 'A', created_at: '2026-12-01T00:00:00Z', deadline: '2026-12-24' })] })).snapshot;
+  const at = (now) => waitingOnMe(snap, now).mine[0];
+  const lastMs = at(localMs(2026, 12, 24, 23, 59, 59, 999));
+  assert.deepEqual([lastMs.overdue, lastMs.deadline, lastMs.deadline_ms], [false, '2026-12-24', localMs(2026, 12, 25) - 1], 'due, not overdue, on the day itself');
+  assert.equal(at(localMs(2026, 12, 24, 0, 0)).overdue, false, 'not overdue at the start of the day (no UTC-midnight reading)');
+  const next = at(localMs(2026, 12, 25, 0, 0));
+  assert.deepEqual([next.overdue, next.score.urgency], [true, 100], 'overdue once the local day is over');
+  assert.equal(at(localMs(2026, 12, 24, 12)).score.urgency, 80, 'less than a day left at local noon');
+});
+
+test('C06 calendar day: ordering and merging use the end-of-day instant; the day is kept as given', () => {
+  const card = (id, deadline) => req({ id, card_id: 'k1', deadline, created_at: '2026-12-01T00:00:00Z' });
+  // Two days: the earlier day wins and stays a calendar day.
+  const [days] = dedupeRequests([card('a', '2026-12-26'), card('b', '2026-12-24')]);
+  assert.equal(days.deadline, '2026-12-24');
+  // A timed deadline earlier on the same local day comes first.
+  const nine = new Date(localMs(2026, 12, 24, 9)).toISOString();
+  assert.equal(dedupeRequests([card('a', '2026-12-24'), card('b', nine)])[0].deadline, nine);
+  // A timed deadline later than the day's end does not.
+  const lateNext = new Date(localMs(2026, 12, 25, 9)).toISOString();
+  assert.equal(dedupeRequests([card('a', lateNext), card('b', '2026-12-24')])[0].deadline, '2026-12-24');
+  // Ranking: the nearer calendar day ranks first.
+  const snap = validateSnapshot(minimal({ requests: [req({ id: 'far', deadline: '2026-12-30', created_at: '2026-12-20T00:00:00Z' }), req({ id: 'near', deadline: '2026-12-24', created_at: '2026-12-20T00:00:00Z' })] })).snapshot;
+  const mine = waitingOnMe(snap, localMs(2026, 12, 23, 12)).mine;
+  assert.deepEqual(mine.map((r) => [r.id, r.score.urgency]), [['near', 50], ['far', 5]]);
+});
+
+test('C06 calendar day: a board card due date survives the board adapter and the validator, and is shown as that day', () => {
+  const rows = requestsFromBoard([{ id: 'k7', title: 'Sign off', tags: ['needs-me'], due: '2026-12-24', created_at: '2026-12-01T00:00:00Z' }]);
+  assert.equal(rows[0].deadline, '2026-12-24');
+  const v = validateSnapshot(minimal({ requests: rows }));
+  assert.equal(v.snapshot.requests[0].deadline, '2026-12-24');
+  assert.ok(!v.warnings.some((w) => /deadline/.test(w)), v.warnings.join());
+  // Display: the date alone, on that day, in any zone.
+  assert.equal(fmtDate('2026-12-24'), new Date(2026, 11, 24).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }));
+  assert.notEqual(fmtDate('2026-12-24'), fmtDate('2026-12-23'));
+  // The view's "overdue by" reads the reader's deadline instant, not Date.parse of the text.
+  const view = readFileSync(new URL('../dashboard/OverviewView.jsx', import.meta.url), 'utf8');
+  assert.match(view, /now - r\.deadline_ms/);
+  assert.doesNotMatch(view, /Date\.parse\(r\.deadline\)/);
 });

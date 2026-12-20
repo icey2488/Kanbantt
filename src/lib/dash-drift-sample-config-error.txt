@@ -1,0 +1,5 @@
+=== drift-check report ===
+at: 2026-12-20T12:08:59Z
+CONFIG_ERROR: repo 'copy-a': freshness declaration missing; declare required or exempt-with-reason
+exit: 9 (CONFIG_ERROR)
+===========================

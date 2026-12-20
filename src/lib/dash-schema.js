@@ -82,6 +82,29 @@ export function isIsoDateTime(v) {
   return !!m && isCalendarDate(m[1], m[2], m[3]) && !Number.isNaN(Date.parse(s));
 }
 const isIso = isIsoDateTime;
+// A calendar day (spec "Field types", "Calendar-day fields"; risk register
+// C06: the board stores due dates as YYYY-MM-DD and they were dropped):
+// exactly YYYY-MM-DD, naming a day that exists. No time and no zone.
+const CALENDAR_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+export function isCalendarDay(v) {
+  if (!isStr(v)) return false;
+  const m = v.match(CALENDAR_DAY);
+  return !!m && isCalendarDate(m[1], m[2], m[3]);
+}
+// The instant a deadline (`deadline`, `next_milestone.due`) falls due, in
+// epoch milliseconds, or NaN. A time is that time. A calendar day falls due
+// at the end of that day in the viewer's local time (spec "Calendar-day
+// fields"): the last millisecond before the next local midnight, so a task
+// due today is not overdue until today is over where the dashboard is read.
+export function deadlineTime(v) {
+  if (isIsoDateTime(v)) return Date.parse(v.trim());
+  if (!isCalendarDay(v)) return NaN;
+  const [y, m, d] = v.split('-').map(Number);
+  const next = new Date(0);
+  next.setFullYear(y, m - 1, d + 1);
+  next.setHours(0, 0, 0, 0);
+  return next.getTime() - 1;
+}
 // Describe an untrusted value for a warning without calling its methods: a
 // JSON object such as {"toString": 1} throws when converted with String()
 // (review round 2: a request status object threw during validation).
@@ -413,6 +436,15 @@ function iso(v, where, warnings) {
   warnings.push(`${where} is not an ISO 8601 time; ignored`);
   return null;
 }
+// A deadline field (spec "Calendar-day fields", risk register C06): a time,
+// or a calendar day YYYY-MM-DD kept exactly as given.
+function dueValue(v, where, warnings) {
+  if (v === undefined) return undefined;
+  if (v === null || v === '') return null;
+  if (isIso(v) || isCalendarDay(v)) return v;
+  warnings.push(`${where} is not an ISO 8601 time or a calendar date (YYYY-MM-DD); ignored`);
+  return null;
+}
 function num(v, where, warnings) {
   if (v === undefined) return undefined;
   if (v === null) return null;
@@ -467,7 +499,7 @@ export const TEST_STATUSES = ['pass', 'fail', 'unknown'];
 function normComponent(c, w) {
   const where = `component ${c.id}`;
   const aliases = isObj(c.aliases) ? c.aliases : {};
-  const ms = isObj(c.next_milestone) ? { ...c.next_milestone, label: txt(c.next_milestone.label, `${where}.next_milestone.label`, w) ?? null, due: iso(c.next_milestone.due, `${where}.next_milestone.due`, w) ?? null } : null;
+  const ms = isObj(c.next_milestone) ? { ...c.next_milestone, label: txt(c.next_milestone.label, `${where}.next_milestone.label`, w) ?? null, due: dueValue(c.next_milestone.due, `${where}.next_milestone.due`, w) ?? null } : null;
   let tests = { status: 'unknown' };
   if (isObj(c.tests)) {
     const st = isStr(c.tests.status) ? c.tests.status.trim().toLowerCase() : c.tests.status;
@@ -558,7 +590,8 @@ function normRequest(r, w) {
     .map((s) => ({ ...texts(s, ['url'], `${where}.sources`, w), source: ident(s.source, `${where}.sources.source`, w), ref: ident(s.ref, `${where}.sources.ref`, w) }));
   const card = ident(r.card_id, `${where}.card_id`, w);
   const out = {
-    ...isos(texts(r, ['question', 'title', 'recommendation', 'requester', 'doc', 'branch'], where, w), ['created_at', 'updated_at', 'resolved_at', 'deadline'], where, w),
+    ...isos(texts(r, ['question', 'title', 'recommendation', 'requester', 'doc', 'branch'], where, w), ['created_at', 'updated_at', 'resolved_at'], where, w),
+    ...('deadline' in r ? { deadline: dueValue(r.deadline, `${where}.deadline`, w) } : {}),
     kind,
     status,
     // A numeric card id is kept as text (review round 2: it was dropped).

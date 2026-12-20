@@ -92,7 +92,8 @@ ISO 8601 date and time with a zone, seconds optional,
 day exists in its month: `2026-02-30` is refused rather than rolled into
 March). A bare year, a date alone, a time without a zone or any other text
 becomes `null` with a warning (`generated_at` refuses the document; an event
-or evidence entry without a valid `at` is skipped). Counts accept finite
+or evidence entry without a valid `at` is skipped). The one exception is the
+two deadline fields, which also accept a calendar day (below). Counts accept finite
 numbers only; a missing or malformed count stays `null`, never 0. A warning
 describes a bad value by its type, without converting it. A longer fraction
 than milliseconds is accepted here. Drift evidence times on a copy
@@ -107,6 +108,34 @@ computed by the validator and never taken from the file as given; see
 "Governance" for how a recorded claim is read back. `drift_report.exit_problem`
 is the exception: it is a failure marker that is kept once set, so a
 report that was unreadable stays unreadable on every later reading.
+
+### Calendar-day fields
+
+`requests[].deadline` and `components[].next_milestone.due` accept either a
+time (above) or a calendar day: exactly `YYYY-MM-DD`, a day that exists
+(`2026-02-30` is refused), with no time and no zone. This is the form the
+board stores a card's due date in. A calendar day is kept exactly as given,
+also when requests merge; anything else becomes `null` with a warning.
+
+A calendar day means the whole of that day where the dashboard is read. It
+falls due at the **end of that day in the viewer's local time** (the last
+millisecond before the next local midnight):
+
+- **Overdue.** A request due on a calendar day is overdue only once that day
+  has ended for the viewer; on the day itself it is due, not overdue.
+- **Ordering and urgency.** The earliest deadline of a merged request, and
+  the urgency part of the ranking, use that end-of-day instant. A timed
+  deadline earlier on the same day therefore comes first.
+- **Display.** A calendar day is shown as the date alone, never with a time
+  and never shifted to a neighboring day.
+
+Why local end of day: the board's date carries no zone, it was picked on the
+owner's own calendar, and the dashboard is read by that owner. Reading it as
+UTC midnight would make a task overdue (and show it on the previous date)
+for a viewer west of UTC before their day has begun. Two viewers in
+different zones can see a calendar-day deadline fall due at different
+instants; a deadline that must be one instant everywhere is written as a
+time with a zone.
 
 ### Unknown enum values
 
@@ -185,7 +214,8 @@ component filter still sees its full ancestry).
   feeds refer to this component. Branch aliases are `repo:branch`.
 - `depends_on`: work dependencies. The map draws them as dotted `work` edges
   from prerequisite to dependent, labeled "unblocks".
-- `next_milestone`: `{ label, due }` (`due` ISO 8601 or absent).
+- `next_milestone`: `{ label, due }` (`due` a time, a calendar day
+  `YYYY-MM-DD` (see "Calendar-day fields"), or absent).
 - `tests`: `{ status: pass|fail|unknown, at, source, ref, passed, failed }`.
   `status` is compared case-insensitively; any other value is `unknown`.
 - `evidence[]`: `{ kind: designed|built|merged|deployed|verified, at, ref, source }`.
@@ -219,6 +249,9 @@ followed by upstream/downstream tracing or the dependency index.
   keep their implicit no-thread identity.
 - `title` is text. `unblocks` is computed by the reader from the dependency
   graph; a value in the file is dropped.
+- `deadline` is a time or a calendar day `YYYY-MM-DD` ("Calendar-day
+  fields"). The live board's owner-tag ask carries the card's due date as
+  the board stores it.
 - **Identity.** Two rows are the same ask only when they share an identity:
   - the card identity, `card_id` plus `thread`. `thread` is optional; asks on
     one card with different threads are different asks. The live board's

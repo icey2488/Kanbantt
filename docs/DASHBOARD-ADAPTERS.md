@@ -380,6 +380,9 @@ user's connected board. Deleted and archived cards are skipped.
   the escalation's resolution never closes the tag ask (different card
   identity, see the snapshot spec "Request"). An older snapshot's
   `tag:<card>` row with no thread is read as this thread by the validator.
+  The card's due date becomes the ask's `deadline` as stored: a date-only
+  `YYYY-MM-DD` is kept as a calendar day and falls due at the end of that
+  day in the viewer's local time (snapshot spec "Calendar-day fields").
 - Nothing else on the board is treated as an ask; any other badge status is
   ignored.
 
