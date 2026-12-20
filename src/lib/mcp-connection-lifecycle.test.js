@@ -37,7 +37,7 @@ function deferred() {
   const promise = new Promise((r) => { resolve = r; });
   return { promise, resolve };
 }
-const turn = () => new Promise((r) => setImmediate(r));
+const turn = () => new Promise((r) => setTimeout(r, 0));
 async function settle(cond = () => false, max = 20) { for (let i = 0; i < max && !cond(); i += 1) await turn(); }
 
 async function quietly(fn) {
