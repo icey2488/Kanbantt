@@ -131,9 +131,9 @@ function renderArtifactView(a) {
  *                  Defaults to a fresh in-memory adapter. On construct, a
  *                  non-empty load() HYDRATES the store (survives restart).
  * @param {object}  [opts.deps]         { uuid, now } forwarded to createSpineStore.
- * @param {string}  [opts.serverName]   capability display name (default 'Local spine').
+ * @param {string}  [opts.serverName]   capability display name (default 'Claunker').
  */
-export function createSpineServer({ persistence = createMemoryPersistence(), deps = {}, serverName = 'Local spine' } = {}) {
+export function createSpineServer({ persistence = createMemoryPersistence(), deps = {}, serverName = 'Claunker' } = {}) {
   const store = createSpineStore(deps);
 
   /* ---- blob hydrate / snapshot (the persistence seam) ----------------- */
