@@ -979,6 +979,17 @@ test('dashboard code holds no network calls; only the shell touches device stora
   assert.ok(!NET.test(builder), 'the builder makes a network call');
 });
 
+// Static check (the view is JSX and these tests do not render it): losing the
+// board connection still drops the live opt-in, and the reset runs during
+// render on the connected -> disconnected change, not in an effect.
+test('dashboard: a board disconnect drops the live opt-in, without setState in an effect', () => {
+  const view = readFileSync(new URL('../dashboard/DashboardView.jsx', import.meta.url), 'utf8');
+  assert.match(view, /if \(wasConnected !== boardConnected\) \{\s*setWasConnected\(boardConnected\);\s*if \(!boardConnected\) setLiveOn\(false\);\s*\}/);
+  assert.doesNotMatch(view, /useEffect\([^\n]*setLiveOn/);
+  // The overlay still requires both the opt-in and a live connection.
+  assert.match(view, /if \(!liveOn \|\| !boardConnected\) return baseSnap;/);
+});
+
 test('sources: a fetch time ahead of the clock is flagged, never a negative age', () => {
   const snap = validateSnapshot(minimal({ sources: [{ id: 'a', covers: ['requests'], status: 'ok', mode: 'live', fetched_at: new Date(NOW + 2 * 3600000).toISOString() }] })).snapshot;
   const [h] = sourceHealth(snap, NOW);

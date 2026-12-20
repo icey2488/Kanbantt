@@ -74,8 +74,14 @@ export default function DashboardView({ liveCards, liveActive, initialSource }) 
   useEffect(() => write(K_SOURCE, source), [source]);
   useEffect(() => write(K_LIVE_LEGACY, null), []);
   // Dropping the connection drops the opt-in: a later connection (possibly to
-  // another board) has to be opted into again.
-  useEffect(() => { if (!boardConnected) setLiveOn(false); }, [boardConnected]);
+  // another board) has to be opted into again. Adjusted during render when
+  // the connection changes, not in an effect (React's pattern for resetting
+  // state on a prop change; the same pattern as `visit` below).
+  const [wasConnected, setWasConnected] = useState(boardConnected);
+  if (wasConnected !== boardConnected) {
+    setWasConnected(boardConnected);
+    if (!boardConnected) setLiveOn(false);
+  }
   useEffect(() => write(K_OWNER_TAG, ownerTag === 'needs-me' ? null : ownerTag), [ownerTag]);
 
   const demo = useMemo(() => (source === 'demo' ? validateSnapshot(demoSnapshot(demoRev, now)) : null), [source, demoRev, now]);
