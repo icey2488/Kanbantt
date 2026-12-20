@@ -330,7 +330,7 @@ export function createMCPProvider({
       // Label the fatal class on the thrown error (FIX C) so the controller's degrade policy
       // can tell 'auth' (degrade instantly) from 'unreachable' (poll rides out strikes)
       // without re-classifying. onFatal still fires here so a USER-OP fatal degrades at once;
-      // the controller counts strikes only for the poll path (via its pollInFlight window).
+      // the controller counts strikes only for the poll path (via its in-flight poll records).
       if (fatal) err.fatalKind = fatal;
       if (fatal && typeof onFatal === 'function') onFatal(err);
       throw err;

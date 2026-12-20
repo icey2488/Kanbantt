@@ -143,16 +143,27 @@ export function createMcpConnection({
   // neither resurrect itself nor clobber the successor session's React state. Idempotent.
   let disposed = false;
   // Contextual degrade accounting (FIX C): a background-poll 'unreachable' rides out
-  // POLL_UNREACHABLE_STRIKE_LIMIT-1 consecutive failures. pollInFlight is true precisely
-  // while a poll's provider call is on the stack, so degradeOnFatal can tell a poll-
-  // originated fatal (count a strike) from a user-op fatal (degrade instantly).
-  let pollInFlight = false;
+  // POLL_UNREACHABLE_STRIKE_LIMIT-1 consecutive failures. pollsInFlight holds one record
+  // ({ generation, provider }) per poll whose provider calls are pending — polls can
+  // overlap, so one boolean is not enough (KBT-SC2-S2): the newer poll's `finally` would
+  // clear it while the older one is still out, and the older one's late failure would
+  // then look like a user op and drop the board to Local. While a poll of the CURRENT
+  // provider is in flight, degradeOnFatal defers an 'unreachable' to that poll's own
+  // catch (deferredPollFatals), which knows its generation and provider and counts a
+  // strike only for the newest poll of the current provider.
+  const pollsInFlight = new Set();
+  const deferredPollFatals = new WeakSet();
   let unreachableStrikes = 0;
   // Poll generation (KBT-SC-S1): bumped each time a poll STARTS. Polls can overlap
   // (pollNow from the "Show archived" toggle while a scheduled poll is in flight),
   // and whichever finishes last would otherwise publish — an older poll could
   // restore state a newer one already cleared. Only the newest started poll publishes.
   let pollGeneration = 0;
+  // Poll loop token (KBT-SC2-S3): bumped by every stopPolling, so it changes whenever the
+  // loop is stopped or restarted (reconnect, degrade, a fresh startPolling). A scheduled
+  // poll that was already running when its loop was retired must not re-arm the timer —
+  // the replacement connection's loop owns it.
+  let pollLoop = 0;
 
   // Reconnect state: the controller cycles through a backoff retry loop on both
   // mid-session poll failures and initial-load failures. wasConnected distinguishes
@@ -287,7 +298,8 @@ export function createMcpConnection({
     if (disposed || !reconnecting) return;
     let p;
     try {
-      p = makeProvider({ onFatal: degradeOnFatal });
+      // onFatal names its source provider so a late fatal from a retired one is ignored.
+      p = makeProvider({ onFatal: (err) => degradeOnFatal(err, p) });
       const res = await withTimeout(p.connect(), pingTimeoutMs, schedule, cancel);
       if (disposed) { try { p.disconnect(); } catch { /* best effort */ } return; }
 
@@ -360,8 +372,13 @@ export function createMcpConnection({
    *   'unreachable' from BACKGROUND POLL → tolerate STRIKE_LIMIT-1 consecutive
    *     failures, then enter RECONNECTING (NOT Local) on the STRIKE_LIMIT-th.
    *   already reconnecting → ignore (the backoff loop manages retries).
+   *   'unreachable' from a RETIRED provider (one replaced by a reconnect, or released)
+   *     → ignore: it says nothing about the current connection (KBT-SC2-S2).
+   *
+   * `source` is the provider whose op failed (bound per provider in activate /
+   * attemptReconnect).
    */
-  function degradeOnFatal(err) {
+  function degradeOnFatal(err, source) {
     if (disposed) return;
     const kind = (err && err.fatalKind) || (err && err.code) || 'unreachable';
 
@@ -387,14 +404,16 @@ export function createMcpConnection({
 
     if (state.provider !== 'mcp') return; // already local (user-op post-degrade burst)
 
-    // 'unreachable' from the poll path (pollInFlight): count a strike, ride it out
-    // until the limit, then enter reconnecting (NOT Local — the board keeps last data).
-    if (pollInFlight) {
-      unreachableStrikes += 1;
-      if (unreachableStrikes < POLL_UNREACHABLE_STRIKE_LIMIT) return;
-      unreachableStrikes = 0;
-      enterReconnecting();
-      return;
+    // A retired provider's late failure (e.g. a poll held open through a reconnect):
+    // neither a strike nor a degrade (KBT-SC2-S2).
+    if (source !== undefined && source !== provider) return;
+
+    // 'unreachable' while a poll of this provider is in flight: hand it to the poll's
+    // own catch (countPollStrike), which knows whether that poll is still the newest
+    // and so whether the failure counts as a strike. A superseded poll's failure is
+    // dropped there — it must not degrade or strike (KBT-SC2-S2).
+    for (const rec of pollsInFlight) {
+      if (rec.provider === provider) { if (err && typeof err === 'object') deferredPollFatals.add(err); return; }
     }
 
     // 'unreachable' from a user-initiated op: instant degrade to Local.
@@ -436,18 +455,30 @@ export function createMcpConnection({
     // Full snapshot each tick (sync_token incremental sync is a later
     // optimization): board_get for columns + tags, card_list for the live cards. The
     // server's `column_id` is authoritative — never recomputed here.
-    pollInFlight = true; // marks the poll path for degradeOnFatal's strike accounting (FIX C)
+    // Marks the poll path for degradeOnFatal's strike accounting (FIX C, KBT-SC2-S2).
+    const rec = { generation, provider: active };
+    pollsInFlight.add(rec);
     try {
       // Re-read per tick so a "Show archived" toggle flips the NEXT poll's fetch.
       const incArch = typeof includeArchived === 'function' ? !!includeArchived() : !!includeArchived;
-      const boardOut = await active.getBoard();
+      let boardOut;
+      let cards;
+      try {
+        boardOut = await active.getBoard();
+        ({ cards } = await active.list({ includeDeleted: false, includeArchived: incArch }));
+      } catch (e) {
+        countPollStrike(e, generation, active);
+        throw e;
+      }
       const { board } = boardOut;
-      const { cards } = await active.list({ includeDeleted: false, includeArchived: incArch });
       // Re-check AFTER the awaits (FIX A): a teardown (disconnect) or a mid-poll degrade can
       // land while these were in flight. Without this gate the continuation would call
       // applyModel (setSpineModel) after the owning effect was cleaned up — the exact
       // successor-clobber the disposed guard closes.
       if (disposed || state.provider !== 'mcp' || state.reconnecting) return;
+      // A poll of a retired provider (held open through a reconnect) changes nothing:
+      // no strike reset, no model (KBT-SC2-S3).
+      if (active !== provider) return;
       unreachableStrikes = 0; // a clean poll cycle heals the background-strike counter (FIX C)
       // Superseded (KBT-SC-S1): a newer poll started while this one was in flight,
       // so its result (or its failure) is the current one — this older snapshot must
@@ -456,12 +487,34 @@ export function createMcpConnection({
       if (generation !== pollGeneration) return;
       applyModel(buildModel(board, cards, incArch, boardOut));
     } finally {
-      pollInFlight = false;
+      pollsInFlight.delete(rec);
     }
   }
-  function scheduleNext() {
+  /**
+   * A poll's provider call failed. If degradeOnFatal deferred that failure to us (an
+   * 'unreachable' while this poll was in flight), count it as a strike ONLY when this
+   * poll is still the newest one started and its provider is still the current one;
+   * a superseded poll's failure neither strikes nor degrades — the newer poll's own
+   * outcome speaks for the connection (KBT-SC2-S2). At the limit → RECONNECTING.
+   */
+  function countPollStrike(err, generation, active) {
+    if (!err || typeof err !== 'object' || !deferredPollFatals.has(err)) return;
+    deferredPollFatals.delete(err);
+    if (disposed || reconnecting || state.provider !== 'mcp' || state.reconnecting) return;
+    if (active !== provider || generation !== pollGeneration) return; // superseded
+    unreachableStrikes += 1;
+    if (unreachableStrikes < POLL_UNREACHABLE_STRIKE_LIMIT) return;
+    unreachableStrikes = 0;
+    enterReconnecting();
+  }
+  function scheduleNext(loop, loopProvider) {
     // Guard: do not re-arm during reconnect (state.reconnecting true) or after teardown.
     if (disposed || state.provider !== 'mcp' || state.reconnecting) return;
+    // Only the current connection's loop may re-arm (KBT-SC2-S3): a scheduled poll whose
+    // loop was stopped/restarted, or whose provider was replaced, while it ran is stale.
+    if (loop !== pollLoop || loopProvider !== provider || !provider) return;
+    // Idempotent: at most one pending poll timer, ever. Keep the one already armed.
+    if (pollHandle != null) return;
     pollHandle = schedule(async () => {
       pollHandle = null;
       if (disposed) return; // a timer that fired after teardown does nothing (FIX A)
@@ -470,23 +523,27 @@ export function createMcpConnection({
       } catch (e) {
         // The poll threw. Three cases: (1) a fatal that ENTERED RECONNECTING — the
         // STRIKE_LIMIT-th consecutive 'unreachable' — already ran onFatal →
-        // degradeOnFatal → enterReconnecting, so state.reconnecting is now true and
-        // the guard below stops the loop cleanly; (2) a TOLERATED unreachable strike
-        // (below the limit) left state 'mcp', !reconnecting — keep polling so a
-        // recovery heals it; (3) a non-fatal poll error must NOT silently kill the loop.
-        // (2) and (3) re-arm below; teardown is caught by the disposed/reconnecting guard.
+        // degradeOnFatal → the poll's countPollStrike → enterReconnecting, so
+        // state.reconnecting is now true and the guard below stops the loop cleanly;
+        // (2) a TOLERATED unreachable strike (below the limit) left state 'mcp',
+        // !reconnecting — keep polling so a recovery heals it; (3) a non-fatal poll error
+        // must NOT silently kill the loop. (2) and (3) re-arm below; teardown is caught by
+        // the disposed/reconnecting guard, a retired loop by scheduleNext's loop check.
         if (disposed || state.provider !== 'mcp' || state.reconnecting) return;
         console.warn('MCP poll error (non-fatal or tolerated strike); continuing to poll:', (e && e.message) || e);
       }
-      scheduleNext();
+      scheduleNext(loop, loopProvider);
     }, interval);
   }
   async function startPolling() {
     stopPolling();
-    await pollOnce();   // immediate first paint
-    scheduleNext();     // then the recurring poll (single timer, never stacked)
+    const loop = pollLoop;
+    const loopProvider = provider;
+    await pollOnce();                  // immediate first paint
+    scheduleNext(loop, loopProvider);  // then the recurring poll (single timer, never stacked)
   }
   function stopPolling() {
+    pollLoop += 1; // retires the running loop: its in-flight poll will not re-arm (KBT-SC2-S3)
     if (pollHandle != null) { cancel(pollHandle); pollHandle = null; }
   }
 
@@ -506,7 +563,8 @@ export function createMcpConnection({
     try {
       // Pass the mid-session degrade sink to the provider: a fatal auth/connection
       // failure on any subsequent op routes back here to degrade or enterReconnecting.
-      p = makeProvider({ onFatal: degradeOnFatal });
+      // onFatal names its source provider so a late fatal from a retired one is ignored.
+      p = makeProvider({ onFatal: (err) => degradeOnFatal(err, p) });
       // connect() runs the MCP initialize handshake + tools/list and rejects a
       // server missing any REQUIRED_TOOLS (incompatible_server) before we go live.
       const res = await withTimeout(p.connect(), pingTimeoutMs, schedule, cancel);
