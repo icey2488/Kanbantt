@@ -166,6 +166,10 @@ export function createMcpConnection({
   // poll that was already running when its loop was retired must not re-arm the timer —
   // the replacement connection's loop owns it.
   let pollLoop = 0;
+  // Every provider that has been the current `provider` (KBT-SC3-S2). One of these that is
+  // no longer current while a different provider is live is RETIRED: its late failures —
+  // including a 401 — say nothing about the replacement.
+  const establishedProviders = new WeakSet();
 
   // Reconnect state: the controller cycles through a backoff retry loop on both
   // mid-session poll failures and initial-load failures. wasConnected distinguishes
@@ -318,6 +322,7 @@ export function createMcpConnection({
         savedCaps = caps;
         savedFlags = { escalations: !!caps.escalations, artifacts: !!caps.artifacts, columns: !!caps.columns, tags: !!caps.tags, realtime: !!caps.realtime };
         provider = p;
+        establishedProviders.add(p);
         const indicator = caps.canWrite
           ? mcpIndicator(res.server.name)
           : `${mcpIndicator(res.server.name)} (read-only)`;
@@ -395,6 +400,8 @@ export function createMcpConnection({
    *   already reconnecting → ignore (the backoff loop manages retries).
    *   'unreachable' from a RETIRED provider (one replaced by a reconnect, or released)
    *     → ignore: it says nothing about the current connection (KBT-SC2-S2).
+   *   ANY fatal, 'auth' included, from a retired provider while a replacement is live
+   *     → ignore (KBT-SC3-S2).
    *
    * `source` is the provider whose op failed (bound per provider in activate /
    * attemptReconnect).
@@ -402,6 +409,13 @@ export function createMcpConnection({
   function degradeOnFatal(err, source) {
     if (disposed) return;
     const kind = (err && err.fatalKind) || (err && err.code) || 'unreachable';
+
+    // A RETIRED provider's late failure while a replacement is live — of ANY kind, so
+    // checked before the auth branch — is ignored (KBT-SC3-S2): a 401 held open through
+    // a reconnect must not tear down the healthy replacement. A 401 from the current
+    // provider still rejects at once (below). With no live provider (reconnecting, or
+    // already Local) the checks below apply as before.
+    if (source !== undefined && provider && source !== provider && establishedProviders.has(source)) return;
 
     if (kind === 'auth') {
       // Deterministic: a rejected token never heals. Stop any retry loop and
@@ -602,6 +616,7 @@ export function createMcpConnection({
       savedCaps = caps;
       savedFlags = { escalations: !!caps.escalations, artifacts: !!caps.artifacts, columns: !!caps.columns, tags: !!caps.tags, realtime: !!caps.realtime };
       provider = p;
+      establishedProviders.add(p);
       // A server advertising the read pair but not all four card_* write tools is
       // a valid read-only backend (caps.canWrite === false). Signal it in the
       // indicator so the board chip reads "MCP: <name> (read-only)"; the board
@@ -711,6 +726,7 @@ export function createMcpConnection({
       savedCaps = result.caps;
       savedFlags = { escalations: !!result.caps.escalations, artifacts: !!result.caps.artifacts, columns: !!result.caps.columns, tags: !!result.caps.tags, realtime: !!result.caps.realtime };
       provider = p;
+      establishedProviders.add(p);
       const indicator = result.caps.canWrite
         ? mcpIndicator(result.server.name)
         : `${mcpIndicator(result.server.name)} (read-only)`;
