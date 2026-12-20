@@ -24,6 +24,19 @@
  *                                              success. NEVER collapses to the empty
  *                                              local dataset while reconnecting.
  *
+ * CONNECTION ATTEMPTS (KBT-SC3-S1 redesign). Every connect — the initial connect,
+ * each backoff/"Retry now" reconnect, and the switch to a server found reachable
+ * during initial-load recovery — is ONE attempt object with its own id. The attempt
+ * owns its handshake, its CANDIDATE provider, the first poll and the arming of the
+ * poll timer, through completion. At most one attempt is live; while it is, Retry now
+ * and connect()/retry() do nothing. The candidate stays PRIVATE until its first
+ * snapshot has been applied: getProvider() returns null, the state is not connected,
+ * and the reconnecting state carries no operation capabilities. Only an applied first
+ * snapshot ends recovery; a failed handshake or first poll disconnects the candidate
+ * and schedules the next backoff attempt (a 401 from the live attempt instead goes
+ * straight to auth-rejected). A superseded attempt's late result (after teardown) is
+ * discarded and its candidate disconnected.
+ *
  * realtime:false (v1 is tools-only) → NO subscription. The board POLLS
  * board_get/card_list at a configurable interval; the server's `column_id` rides
  * through untouched (the provider never recomputes it).
@@ -33,10 +46,15 @@ import { createMCPProvider } from './spine-mcp-provider.js';
 import { toBoardTags } from './spine-tag-catalog.js';
 import { readTagCatalogKeys } from './spine-tag-read-status.js';
 
+// The "Retry now" control's state view (disabled + "reconnecting…" while an attempt is
+// live). Kept dependency-free so App.jsx can import it without loading the SDK.
+export { retryControl, RETRY_LABEL, RETRY_BUSY_LABEL } from './mcp-retry-control.js';
+
 export const LOCAL_INDICATOR = 'Local';
 export const MCP_UNAVAILABLE_INDICATOR = 'Local (MCP unavailable)';
 export const LOCAL_RETRYING_INDICATOR = 'Local (MCP unavailable · retrying…)';
 export const LOCAL_SERVER_REACHABLE_INDICATOR = 'Local (MCP unavailable · server reachable)';
+export const LOCAL_CONNECTING_INDICATOR = 'Local (MCP connecting…)';
 export const AUTH_REJECTED_INDICATOR = 'Local (MCP auth rejected)';
 export const mcpIndicator = (name) => `MCP: ${name}`;
 export const mcpReconnectingIndicator = (name) => `MCP: ${name} (reconnecting…)`;
@@ -105,6 +123,31 @@ function withTimeout(promise, ms, schedule, cancel) {
   });
 }
 
+/** Best-effort provider close; the real provider's disconnect() is async. */
+function closeProvider(p) {
+  if (!p || typeof p.disconnect !== 'function') return;
+  try {
+    const r = p.disconnect();
+    if (r && typeof r.catch === 'function') r.catch(() => {});
+  } catch { /* best effort */ }
+}
+
+function flagsOf(caps) {
+  return { escalations: !!caps.escalations, artifacts: !!caps.artifacts, columns: !!caps.columns, tags: !!caps.tags, realtime: !!caps.realtime };
+}
+
+/** Last-known capabilities with every OPERATION gate (can*, has*) switched off: what the
+ *  reconnecting state carries, so no capability-gated op runs on stale capabilities while
+ *  there is no live provider (KBT-SC3-S1 early exposure). Read flags are kept. */
+function withoutOperations(caps) {
+  if (!caps) return null;
+  const out = { ...caps };
+  for (const k of Object.keys(out)) if (/^(can|has)[A-Z]/.test(k)) out[k] = false;
+  return out;
+}
+
+const fatalKindOf = (err) => (err && (err.fatalKind || err.code)) || 'unreachable';
+
 /**
  * @param {object}   opts
  * @param {object}   opts.config        kanbantt_config: { data_source, mcp:{url,auth_token}, poll_interval_ms }
@@ -134,7 +177,10 @@ export function createMcpConnection({
   const wantsMcp = !!mcpUrl && config.data_source !== 'local';
 
   let state = localState(false, null);
-  let provider = null; // active MCPProvider while state.provider === 'mcp' AND !state.reconnecting
+  // The CURRENT provider: set only when an attempt's first snapshot has been applied
+  // (promote), cleared on reconnect/degrade/teardown. getProvider() and every write
+  // path see only this — never an attempt's candidate.
+  let provider = null;
   let pollHandle = null;
   const listeners = new Set();
   // Teardown guard (FIX A): once disposed, EVERY async continuation — a late-resolving
@@ -142,54 +188,54 @@ export function createMcpConnection({
   // returns, so a connection torn down (config switch / StrictMode double-unmount) can
   // neither resurrect itself nor clobber the successor session's React state. Idempotent.
   let disposed = false;
-  // Contextual degrade accounting (FIX C): a background-poll 'unreachable' rides out
-  // POLL_UNREACHABLE_STRIKE_LIMIT-1 consecutive failures. pollsInFlight holds one record
-  // ({ generation, provider }) per poll whose provider calls are pending — polls can
-  // overlap, so one boolean is not enough (KBT-SC2-S2): the newer poll's `finally` would
-  // clear it while the older one is still out, and the older one's late failure would
-  // then look like a user op and drop the board to Local. While a poll of the CURRENT
-  // provider is in flight, degradeOnFatal defers an 'unreachable' to that poll's own
-  // catch (deferredPollFatals), which knows its generation and provider and counts a
-  // strike only for the newest poll of the current provider.
+  // Poll attribution (FIX C, KBT-SC2-S2, KBT-SC3-S4/SC4-S5). pollsInFlight holds one
+  // record ({ generation, provider }) per poll whose provider calls are pending — polls
+  // can overlap. A fatal 'unreachable' from the current provider while one of its polls
+  // is in flight cannot yet be told apart from a user op's failure (onFatal fires before
+  // the throw), so it is parked in pendingFatals, waiting on the polls in flight at that
+  // moment. The poll whose own call failed CLAIMS its error in its catch (countPollStrike);
+  // an error no poll claimed once those polls settle was a user operation's, and gets
+  // the user-op verdict (instant Local) — never silently absorbed by an unrelated poll.
   const pollsInFlight = new Set();
-  const deferredPollFatals = new WeakSet();
+  let pendingFatals = []; // { err, source, waitFor: Set<rec> }
   let unreachableStrikes = 0;
-  // Poll generation (KBT-SC-S1): bumped each time a poll STARTS. Polls can overlap
-  // (pollNow from the "Show archived" toggle while a scheduled poll is in flight),
-  // and whichever finishes last would otherwise publish — an older poll could
-  // restore state a newer one already cleared. Only the newest started poll publishes.
+  // Poll generation (KBT-SC-S1): bumped each time a poll STARTS (and on promotion).
+  // ONE rule for publishing, recording and clearing strikes: only the newest started
+  // poll of the current provider counts (KBT-SC3-S4).
   let pollGeneration = 0;
   // Poll loop token (KBT-SC2-S3): bumped by every stopPolling, so it changes whenever the
-  // loop is stopped or restarted (reconnect, degrade, a fresh startPolling). A scheduled
-  // poll that was already running when its loop was retired must not re-arm the timer —
-  // the replacement connection's loop owns it.
+  // loop is stopped or restarted (reconnect, degrade, a promotion). A scheduled poll that
+  // was already running when its loop was retired must not re-arm the timer.
   let pollLoop = 0;
-  // Every provider that has been the current `provider` (KBT-SC3-S2). One of these that is
-  // no longer current while a different provider is live is RETIRED: its late failures —
-  // including a 401 — say nothing about the replacement.
-  const establishedProviders = new WeakSet();
 
   // Reconnect state: the controller cycles through a backoff retry loop on both
   // mid-session poll failures and initial-load failures. wasConnected distinguishes
   // which recovery path applies (resume polling vs surface "switch?" affordance).
+  // `reconnecting` stays true through every attempt of the loop — only an applied
+  // first snapshot (promote) or the initial-load park ends it (KBT-SC3-S1).
   let reconnecting = false;       // are we in a backoff retry loop?
   let reconnectAttempt = 0;       // how many backoff steps have elapsed
   let reconnectHandle = null;     // the pending backoff timer handle
   let savedServer = null;         // last successfully negotiated server info
-  let savedCaps = null;           // last capabilities (kept for reads during reconnecting)
+  let savedCaps = null;           // last capabilities (operation gates off while reconnecting)
   let savedFlags = null;          // last featureFlags
   let wasConnected = false;       // did we ever reach a live MCP state?
   let authRejected = false;       // true while in AUTH_REJECTED state (no auto-retry; explicit only)
-  // Initial-load recovery: when the background retry succeeds but local edits were
-  // made, we park the new provider here and surface a "switch?" affordance instead of
-  // auto-switching. App.jsx checks its own localEdited tracking and may call switchToMcp().
+  // Initial-load recovery: when the background retry's handshake succeeds, the
+  // handshaken provider is parked here (never exposed) and serverReachable is emitted.
+  // App.jsx auto-switches (no local edits) or surfaces a "switch?" affordance, and
+  // switchToMcp() runs a 'switch' attempt that adopts it as its candidate.
   let pendingMcpProvider = null;
   let pendingMcpResult = null;    // { server, caps } for pendingMcpProvider
+  // The ONE live connection attempt, or null (KBT-SC3-S3/SC4-S4).
+  let liveAttempt = null;
+  let attemptSeq = 0;
 
   function localState(fallback, error) {
     return {
       provider: 'local',
       reconnecting: false,
+      attempting: false,
       serverReachable: false,
       indicator: fallback ? MCP_UNAVAILABLE_INDICATOR : LOCAL_INDICATOR,
       fallback: !!fallback,
@@ -204,6 +250,7 @@ export function createMcpConnection({
     return {
       provider: 'local',
       reconnecting: false,
+      attempting: false,
       authRejected: true,
       serverReachable: false,
       indicator: AUTH_REJECTED_INDICATOR,
@@ -214,6 +261,54 @@ export function createMcpConnection({
       error: error || null,
     };
   }
+
+  function reconnectingMcpState() {
+    return {
+      provider: 'mcp',
+      reconnecting: true,
+      attempting: false,
+      serverReachable: false,
+      indicator: savedServer ? mcpReconnectingIndicator(savedServer.name) : 'MCP: (reconnecting…)',
+      fallback: false,
+      server: savedServer,
+      capabilities: withoutOperations(savedCaps),
+      featureFlags: savedFlags || LOCAL_FLAGS,
+      error: null,
+    };
+  }
+
+  function initialRetryingState(error) {
+    return {
+      provider: 'local',
+      reconnecting: true,
+      attempting: false,
+      serverReachable: false,
+      indicator: LOCAL_RETRYING_INDICATOR,
+      fallback: true,
+      server: null,
+      capabilities: null,
+      featureFlags: LOCAL_FLAGS,
+      error: error || null,
+    };
+  }
+
+  function connectedState(server, caps, flags) {
+    return {
+      provider: 'mcp',
+      reconnecting: false,
+      attempting: false,
+      serverReachable: false,
+      // A server advertising the read pair but not all four card_* write tools is a
+      // valid read-only backend (caps.canWrite === false): "MCP: <name> (read-only)".
+      indicator: caps.canWrite ? mcpIndicator(server.name) : `${mcpIndicator(server.name)} (read-only)`,
+      fallback: false,
+      server,
+      capabilities: caps,
+      featureFlags: flags,
+      error: null,
+    };
+  }
+
   const getState = () => ({ ...state });
   const emit = () => { if (disposed) return; for (const fn of listeners) fn(getState()); };
 
@@ -230,18 +325,10 @@ export function createMcpConnection({
     reconnectAttempt = 0;
   }
 
-  function reconnectingMcpState() {
-    return {
-      provider: 'mcp',
-      reconnecting: true,
-      serverReachable: false,
-      indicator: savedServer ? mcpReconnectingIndicator(savedServer.name) : 'MCP: (reconnecting…)',
-      fallback: false,
-      server: savedServer,
-      capabilities: savedCaps,
-      featureFlags: savedFlags || LOCAL_FLAGS,
-      error: null,
-    };
+  function discardPending() {
+    if (pendingMcpProvider) closeProvider(pendingMcpProvider);
+    pendingMcpProvider = null;
+    pendingMcpResult = null;
   }
 
   // Enter reconnect loop after mid-session poll strike limit.
@@ -251,194 +338,240 @@ export function createMcpConnection({
     reconnecting = true;
     reconnectAttempt = 0;
     stopPolling();
-    if (provider && typeof provider.disconnect === 'function') {
-      try { provider.disconnect(); } catch { /* best effort */ }
-    }
+    closeProvider(provider);
     provider = null;
     state = reconnectingMcpState();
     emit();
     scheduleReconnect();
   }
 
-  // Enter retry loop after a failed initial connect.
+  // Enter retry loop after a failed initial connect (or a failed switch).
   // Stays provider === 'local' (no MCP data to preserve); the board renders local store.
   function enterInitialFailureRetrying(error) {
     if (disposed) return;
     reconnecting = true;
     reconnectAttempt = 0;
-    state = {
-      provider: 'local',
-      reconnecting: true,
-      serverReachable: false,
-      indicator: LOCAL_RETRYING_INDICATOR,
-      fallback: true,
-      server: null,
-      capabilities: null,
-      featureFlags: LOCAL_FLAGS,
-      error: error || null,
-    };
+    state = initialRetryingState(error);
     emit();
     scheduleReconnect();
   }
 
   function scheduleReconnect() {
-    if (disposed || !reconnecting) return;
-    const delay = backoffMs(reconnectAttempt);
-    reconnectHandle = schedule(async () => {
+    if (disposed || !reconnecting || liveAttempt) return;
+    if (reconnectHandle != null) cancel(reconnectHandle); // at most one backoff timer
+    reconnectHandle = schedule(() => {
       reconnectHandle = null;
-      if (disposed || !reconnecting) return;
-      try {
-        await attemptReconnect();
-      } catch {
-        if (disposed) return;
-        reconnectAttempt += 1;
-        scheduleReconnect();
-      }
-    }, delay);
+      if (disposed || !reconnecting || liveAttempt) return undefined;
+      return runAttempt('reconnect');
+    }, backoffMs(reconnectAttempt));
   }
 
-  // Single reconnect attempt. Throws on failure (caller schedules next backoff).
-  async function attemptReconnect() {
-    if (disposed || !reconnecting) return;
-    let p;
-    try {
-      // onFatal names its source provider so a late fatal from a retired one is ignored.
-      p = makeProvider({ onFatal: (err) => degradeOnFatal(err, p) });
-      const res = await withTimeout(p.connect(), pingTimeoutMs, schedule, cancel);
-      if (disposed) { try { p.disconnect(); } catch { /* best effort */ } return; }
+  /* ---- a 401: deterministic, a rejected token never heals ---- */
+  function authReject(err) {
+    // Supersede a live attempt, if any: its late continuation sees it is no longer
+    // live and only disconnects its candidate.
+    liveAttempt = null;
+    stopReconnect();
+    unreachableStrikes = 0;
+    pendingFatals = [];
+    stopPolling();
+    discardPending();
+    closeProvider(provider);
+    provider = null;
+    authRejected = true;
+    state = authRejectedState({ code: 'auth', message: (err && err.message) || 'authentication failed' });
+    emit();
+  }
 
-      const caps = res.capabilities;
-      reconnecting = false;
-      reconnectAttempt = 0;
-      reconnectHandle = null;
+  /* ---- connection attempts ---- */
+  const isLive = (a) => !disposed && liveAttempt === a;
+  function endAttempt(a) { if (liveAttempt === a) liveAttempt = null; }
 
-      if (wasConnected) {
-        // Mid-session recovery: resume MCP with fresh provider.
-        savedServer = res.server;
-        savedCaps = caps;
-        savedFlags = { escalations: !!caps.escalations, artifacts: !!caps.artifacts, columns: !!caps.columns, tags: !!caps.tags, realtime: !!caps.realtime };
-        provider = p;
-        establishedProviders.add(p);
-        const indicator = caps.canWrite
-          ? mcpIndicator(res.server.name)
-          : `${mcpIndicator(res.server.name)} (read-only)`;
-        state = {
-          provider: 'mcp',
-          reconnecting: false,
-          serverReachable: false,
-          indicator,
-          fallback: false,
-          server: res.server,
-          capabilities: caps,
-          featureFlags: savedFlags,
-          error: null,
-        };
-        emit();
-        await startPolling();
-      } else {
-        // Initial-load recovery: emit serverReachable so App.jsx decides whether to
-        // auto-switch (no local edits) or surface the "switch?" affordance (local edits made).
-        pendingMcpProvider = p;
-        pendingMcpResult = { server: res.server, caps };
-        state = {
-          provider: 'local',
-          reconnecting: false,
-          serverReachable: true,
-          indicator: LOCAL_SERVER_REACHABLE_INDICATOR,
-          fallback: true,
-          server: null,
-          capabilities: null,
-          featureFlags: LOCAL_FLAGS,
-          error: null,
-        };
-        emit();
-      }
-    } catch (e) {
-      if (p) { try { p.disconnect(); } catch { /* best effort */ } }
-      throw e; // let scheduleReconnect's catch increment the attempt counter
+  function readIncludeArchived() {
+    return typeof includeArchived === 'function' ? !!includeArchived() : !!includeArchived;
+  }
+
+  // Show that an attempt is running (the Retry now button disables on state.attempting).
+  function showAttemptStart(a) {
+    if (a.kind === 'reconnect') {
+      state = { ...(wasConnected ? reconnectingMcpState() : initialRetryingState(state.error)), attempting: true };
+    } else if (a.kind === 'switch') {
+      state = {
+        provider: 'local',
+        reconnecting: false,
+        attempting: true,
+        serverReachable: false,
+        indicator: LOCAL_CONNECTING_INDICATOR,
+        fallback: true,
+        server: null,
+        capabilities: null,
+        featureFlags: LOCAL_FLAGS,
+        error: null,
+      };
+    } else {
+      // 'connect': from a pristine Local state nothing visible changes (no retry control
+      // is shown), so the flag is set without a notify; from a retry-loop or auth-
+      // rejected state the control must disable, so notify.
+      const pristine = state.provider === 'local' && !state.fallback && !state.reconnecting && !state.serverReachable;
+      state = { ...state, attempting: true };
+      if (pristine) return;
     }
+    emit();
+  }
+
+  /**
+   * One connection attempt: kind 'connect' (activate), 'reconnect' (backoff timer or
+   * Retry now while `reconnecting`) or 'switch' (switchToMcp, adopting the parked
+   * provider whose handshake already succeeded). Never throws.
+   */
+  async function runAttempt(kind, adopted = null) {
+    const a = { id: ++attemptSeq, kind, candidate: adopted ? adopted.provider : null };
+    liveAttempt = a;
+    showAttemptStart(a);
+    let res = adopted ? adopted.result : null;
+    try {
+      if (!a.candidate) {
+        let p = null;
+        // onFatal names its source provider: a candidate's (or retired provider's)
+        // fatal is never the current provider's, so degradeOnFatal ignores it — the
+        // attempt classifies its own failure below.
+        p = makeProvider({ onFatal: (err) => degradeOnFatal(err, p) });
+        a.candidate = p;
+        // connect() runs the MCP initialize handshake + tools/list and rejects a
+        // server missing any REQUIRED_TOOLS (incompatible_server).
+        res = await withTimeout(p.connect(), pingTimeoutMs, schedule, cancel);
+        // Superseded while the handshake was in flight (teardown): discard, close.
+        if (!isLive(a)) { closeProvider(p); return; }
+        if (kind === 'reconnect' && !wasConnected) { parkPending(a, res); return; }
+      }
+      // The first poll, on the PRIVATE candidate. Nothing can reach it meanwhile:
+      // getProvider() is null and pollNow() is a no-op without a current provider.
+      const flags = flagsOf(res.capabilities);
+      const incArch = readIncludeArchived();
+      const boardOut = await a.candidate.getBoard();
+      const { cards } = await a.candidate.list({ includeDeleted: false, includeArchived: incArch });
+      if (!isLive(a)) { closeProvider(a.candidate); return; }
+      // Apply the first snapshot BEFORE the candidate becomes the provider.
+      applyModel(buildModel(boardOut && boardOut.board, cards, incArch, boardOut, flags));
+      if (!isLive(a)) { closeProvider(a.candidate); return; }
+      promote(a, res, flags);
+    } catch (e) {
+      closeProvider(a.candidate);
+      if (!isLive(a)) return;
+      failAttempt(a, e);
+    } finally {
+      endAttempt(a);
+    }
+  }
+
+  // The attempt succeeded: its candidate becomes the current provider, the board
+  // turns connected, and the attempt arms the (single) poll timer.
+  function promote(a, res, flags) {
+    endAttempt(a);
+    stopReconnect();
+    stopPolling();
+    const caps = res.capabilities;
+    wasConnected = true;
+    authRejected = false;
+    savedServer = res.server;
+    savedCaps = caps;
+    savedFlags = flags;
+    unreachableStrikes = 0;
+    pollGeneration += 1; // anything older still in flight is superseded
+    const p = a.candidate;
+    provider = p;
+    state = connectedState(res.server, caps, flags);
+    emit();
+    scheduleNext(pollLoop, p);
+  }
+
+  // Initial-load recovery: park the handshaken provider and let App.jsx decide.
+  function parkPending(a, res) {
+    endAttempt(a);
+    stopReconnect();
+    discardPending();
+    pendingMcpProvider = a.candidate;
+    pendingMcpResult = { server: res.server, caps: res.capabilities };
+    state = {
+      provider: 'local',
+      reconnecting: false,
+      attempting: false,
+      serverReachable: true,
+      indicator: LOCAL_SERVER_REACHABLE_INDICATOR,
+      fallback: true,
+      server: null,
+      capabilities: null,
+      featureFlags: LOCAL_FLAGS,
+      error: null,
+    };
+    emit();
+  }
+
+  // The live attempt failed (its candidate is already closed).
+  function failAttempt(a, e) {
+    endAttempt(a);
+    // A 401 from the live attempt — handshake or first poll — surfaces at once
+    // (KBT-SC4-S4): retrying with the same credential cannot succeed.
+    if (fatalKindOf(e) === 'auth') { authReject(e); return; }
+    const error = { code: (e && e.code) || 'unreachable', message: (e && e.message) || 'connect failed' };
+    if (a.kind === 'reconnect') {
+      // Stay in the loop; only an applied snapshot ends recovery (KBT-SC3-S1).
+      reconnectAttempt += 1;
+      state = wasConnected ? reconnectingMcpState() : initialRetryingState(error);
+      emit();
+      scheduleReconnect();
+      return;
+    }
+    // 'connect' or 'switch': back to the initial-load retry loop (Local stays usable).
+    if (a.kind === 'connect') console.warn('MCP connect failed; entering retry loop:', error.message, e);
+    enterInitialFailureRetrying(error);
   }
 
   /**
    * Mid-session degrade sink. A FATAL auth/connection failure on ANY provider op —
    * poll, card write, re-tier, escalation resolve; every op funnels through the
    * provider's call() choke point — can tear the WHOLE connection down. Wired into
-   * the provider as `onFatal` (see activate). setLocal emits, so the
-   * subscribe→setSpineModel(null) cascade fires and the board UI snaps to
-   * disconnected. Idempotent: once we've fallen back (state.provider !== 'mcp'),
-   * a burst of in-flight failing ops is ignored (no thrash). ONLY the provider's
-   * fatal classes ('auth' → 401, 'unreachable' → network/CORS) reach here;
+   * the provider as `onFatal`. setLocal emits, so the subscribe→setSpineModel(null)
+   * cascade fires and the board UI snaps to disconnected. ONLY the provider's fatal
+   * classes ('auth' → 401, 'unreachable' → network/CORS) reach here;
    * validation_failed/conflict are op-level (isError results) and stay with the
    * caller's loud-revert.
    *
-   * CONTEXTUAL DEGRADE (FIX C + reconnect):
-   *   'auth' → deterministic, stop any retry loop, degrade to Local permanently.
-   *   'unreachable' from USER-INITIATED op → degrade to Local instantly (no retry).
-   *   'unreachable' from BACKGROUND POLL → tolerate STRIKE_LIMIT-1 consecutive
-   *     failures, then enter RECONNECTING (NOT Local) on the STRIKE_LIMIT-th.
-   *   already reconnecting → ignore (the backoff loop manages retries).
-   *   'unreachable' from a RETIRED provider (one replaced by a reconnect, or released)
-   *     → ignore: it says nothing about the current connection (KBT-SC2-S2).
-   *   ANY fatal, 'auth' included, from a retired provider while a replacement is live
-   *     → ignore (KBT-SC3-S2).
-   *
-   * `source` is the provider whose op failed (bound per provider in activate /
-   * attemptReconnect).
+   *   source is not the CURRENT provider (a retired provider — with or without a
+   *     replacement yet —, an attempt's private candidate, a parked or superseded one)
+   *     → ignore, any kind, 401 included (KBT-SC2-S2, KBT-SC3-S2, KBT-SC4-S4). An
+   *     attempt classifies its own candidate's failures (failAttempt).
+   *   'auth' from the current provider → AUTH_REJECTED at once, no retry loop.
+   *   already reconnecting / already Local → ignore.
+   *   'unreachable' from the current provider:
+   *     no poll of it in flight → a USER-INITIATED op → instant Local;
+   *     a poll of it in flight → parked until those polls settle: the poll whose own
+   *     call failed claims it as a (possible) strike; unclaimed → the user-op verdict.
    */
   function degradeOnFatal(err, source) {
     if (disposed) return;
-    const kind = (err && err.fatalKind) || (err && err.code) || 'unreachable';
-
-    // A RETIRED provider's late failure while a replacement is live — of ANY kind, so
-    // checked before the auth branch — is ignored (KBT-SC3-S2): a 401 held open through
-    // a reconnect must not tear down the healthy replacement. A 401 from the current
-    // provider still rejects at once (below). With no live provider (reconnecting, or
-    // already Local) the checks below apply as before.
-    if (source !== undefined && provider && source !== provider && establishedProviders.has(source)) return;
-
-    if (kind === 'auth') {
-      // Deterministic: a rejected token never heals. Stop any retry loop and
-      // fall back to AUTH_REJECTED permanently regardless of current state.
-      stopReconnect();
-      unreachableStrikes = 0;
-      stopPolling();
-      if (pendingMcpProvider) { try { pendingMcpProvider.disconnect(); } catch { /* best effort */ } pendingMcpProvider = null; pendingMcpResult = null; }
-      if (provider && typeof provider.disconnect === 'function') {
-        try { provider.disconnect(); } catch { /* best effort */ }
-      }
-      provider = null;
-      authRejected = true;
-      state = authRejectedState({ code: 'auth', message: (err && err.message) || 'authentication failed' });
-      emit();
+    if (source !== undefined && source !== provider) return;
+    if (fatalKindOf(err) === 'auth') { authReject(err); return; }
+    if (reconnecting) return;
+    if (state.provider !== 'mcp' || !provider) return;
+    const waitFor = new Set([...pollsInFlight].filter((rec) => rec.provider === provider));
+    if (waitFor.size && err && typeof err === 'object') {
+      pendingFatals.push({ err, source: provider, waitFor });
       return;
     }
+    userOpUnreachable(err);
+  }
 
-    // If the backoff loop is already running, ignore — it manages retries.
-    if (reconnecting) return;
-
-    if (state.provider !== 'mcp') return; // already local (user-op post-degrade burst)
-
-    // A retired provider's late failure (e.g. a poll held open through a reconnect):
-    // neither a strike nor a degrade (KBT-SC2-S2).
-    if (source !== undefined && source !== provider) return;
-
-    // 'unreachable' while a poll of this provider is in flight: hand it to the poll's
-    // own catch (countPollStrike), which knows whether that poll is still the newest
-    // and so whether the failure counts as a strike. A superseded poll's failure is
-    // dropped there — it must not degrade or strike (KBT-SC2-S2).
-    for (const rec of pollsInFlight) {
-      if (rec.provider === provider) { if (err && typeof err === 'object') deferredPollFatals.add(err); return; }
-    }
-
-    // 'unreachable' from a user-initiated op: instant degrade to Local.
-    // (Strike tolerance is poll-only per spec; user-op failures are synchronous
-    // evidence the spine is gone, not a transient network blip.)
+  function userOpUnreachable(err) {
+    // Strike tolerance is poll-only per spec; a user-op failure is synchronous
+    // evidence the spine is gone, not a transient network blip.
     unreachableStrikes = 0;
+    pendingFatals = [];
     setLocal(true, { code: 'unreachable', message: (err && err.message) || 'connection lost' });
   }
 
-  /* ---- polling (only while MCP is active and not reconnecting; realtime:false ⇒ poll) ---- */
-  function buildModel(board, cards, includedArchived, boardOut) {
+  /* ---- polling (only while a CURRENT provider is live; realtime:false ⇒ poll) ---- */
+  function buildModel(board, cards, includedArchived, boardOut, flags = state.featureFlags) {
     return {
       columns: toBoardColumns(board && board.columns),
       // The board's tag catalog (board_get → board.tags), mapped to the local
@@ -447,7 +580,7 @@ export function createMcpConnection({
       // gains its chip on the next poll (see spine-tag-catalog.js).
       tags: toBoardTags(board && board.tags),
       cards: (cards || []).filter((c) => c && c.column_id != null),
-      flags: state.featureFlags,
+      flags,
       // Which fetch mode produced this model (spec v0.4.0): only a model built from
       // an include_archived:true fetch carries PURGE AUTHORITY over archived cards —
       // the consumer's reconcile (reconcileSpineModel) keys off this flag.
@@ -461,20 +594,19 @@ export function createMcpConnection({
     };
   }
   async function pollOnce() {
+    // No current provider (an attempt is running, reconnecting, Local, torn down) →
+    // nothing to poll: a pollNow() here (e.g. the Show archived toggle) can never
+    // complete recovery (KBT-SC3-S1).
     if (disposed || state.provider !== 'mcp' || state.reconnecting || !provider) return;
-    // Capture the active provider: a mid-poll teardown/degrade nulls the closure `provider`,
-    // and the captured `active` keeps the in-flight calls from crashing on it.
     const active = provider;
     const generation = ++pollGeneration;
-    // Full snapshot each tick (sync_token incremental sync is a later
-    // optimization): board_get for columns + tags, card_list for the live cards. The
-    // server's `column_id` is authoritative — never recomputed here.
-    // Marks the poll path for degradeOnFatal's strike accounting (FIX C, KBT-SC2-S2).
+    // Full snapshot each tick: board_get for columns + tags, card_list for the live
+    // cards. The server's `column_id` is authoritative — never recomputed here.
     const rec = { generation, provider: active };
     pollsInFlight.add(rec);
     try {
       // Re-read per tick so a "Show archived" toggle flips the NEXT poll's fetch.
-      const incArch = typeof includeArchived === 'function' ? !!includeArchived() : !!includeArchived;
+      const incArch = readIncludeArchived();
       let boardOut;
       let cards;
       try {
@@ -485,41 +617,53 @@ export function createMcpConnection({
         throw e;
       }
       const { board } = boardOut;
-      // Re-check AFTER the awaits (FIX A): a teardown (disconnect) or a mid-poll degrade can
-      // land while these were in flight. Without this gate the continuation would call
-      // applyModel (setSpineModel) after the owning effect was cleaned up — the exact
-      // successor-clobber the disposed guard closes.
+      // Re-check AFTER the awaits (FIX A): a teardown or a mid-poll degrade can land
+      // while these were in flight.
       if (disposed || state.provider !== 'mcp' || state.reconnecting) return;
-      // A poll of a retired provider (held open through a reconnect) changes nothing:
-      // no strike reset, no model (KBT-SC2-S3).
-      if (active !== provider) return;
-      unreachableStrikes = 0; // a clean poll cycle heals the background-strike counter (FIX C)
-      // Superseded (KBT-SC-S1): a newer poll started while this one was in flight,
-      // so its result (or its failure) is the current one — this older snapshot must
-      // not publish over it. The strike reset above is unchanged: a clean round trip
-      // is still evidence the spine is reachable.
-      if (generation !== pollGeneration) return;
+      // ONE generation rule (KBT-SC3-S4): only the newest started poll of the current
+      // provider publishes AND clears strikes. A retired provider's poll or a
+      // superseded one changes nothing (KBT-SC-S1, KBT-SC2-S3).
+      if (active !== provider || generation !== pollGeneration) return;
+      unreachableStrikes = 0;
       applyModel(buildModel(board, cards, incArch, boardOut));
     } finally {
       pollsInFlight.delete(rec);
+      settlePendingFatals(rec);
     }
   }
   /**
-   * A poll's provider call failed. If degradeOnFatal deferred that failure to us (an
-   * 'unreachable' while this poll was in flight), count it as a strike ONLY when this
-   * poll is still the newest one started and its provider is still the current one;
-   * a superseded poll's failure neither strikes nor degrades — the newer poll's own
-   * outcome speaks for the connection (KBT-SC2-S2). At the limit → RECONNECTING.
+   * A poll's provider call failed. Claim the error if degradeOnFatal parked it (an
+   * 'unreachable' of the current provider while this poll was in flight); count it as a
+   * strike ONLY when this poll is still the newest started and its provider still the
+   * current one (the same generation rule as publishing). At the limit → RECONNECTING.
    */
   function countPollStrike(err, generation, active) {
-    if (!err || typeof err !== 'object' || !deferredPollFatals.has(err)) return;
-    deferredPollFatals.delete(err);
+    const i = pendingFatals.findIndex((f) => f.err === err);
+    if (i < 0) return; // not a fatal routed through degradeOnFatal (or ignored there)
+    pendingFatals.splice(i, 1);
     if (disposed || reconnecting || state.provider !== 'mcp' || state.reconnecting) return;
     if (active !== provider || generation !== pollGeneration) return; // superseded
     unreachableStrikes += 1;
     if (unreachableStrikes < POLL_UNREACHABLE_STRIKE_LIMIT) return;
     unreachableStrikes = 0;
     enterReconnecting();
+  }
+  /** A poll settled: a parked fatal no poll claimed, once every poll it waited on has
+   *  settled, was a user operation's failure → the user-op verdict (KBT-SC4-S5). */
+  function settlePendingFatals(rec) {
+    if (!pendingFatals.length) return;
+    const ready = [];
+    pendingFatals = pendingFatals.filter((f) => {
+      f.waitFor.delete(rec);
+      if (f.waitFor.size) return true;
+      ready.push(f);
+      return false;
+    });
+    for (const f of ready) {
+      if (disposed || reconnecting || state.provider !== 'mcp' || f.source !== provider) continue;
+      userOpUnreachable(f.err);
+      return;
+    }
   }
   function scheduleNext(loop, loopProvider) {
     // Guard: do not re-arm during reconnect (state.reconnecting true) or after teardown.
@@ -535,26 +679,15 @@ export function createMcpConnection({
       try {
         await pollOnce();
       } catch (e) {
-        // The poll threw. Three cases: (1) a fatal that ENTERED RECONNECTING — the
-        // STRIKE_LIMIT-th consecutive 'unreachable' — already ran onFatal →
-        // degradeOnFatal → the poll's countPollStrike → enterReconnecting, so
-        // state.reconnecting is now true and the guard below stops the loop cleanly;
-        // (2) a TOLERATED unreachable strike (below the limit) left state 'mcp',
-        // !reconnecting — keep polling so a recovery heals it; (3) a non-fatal poll error
-        // must NOT silently kill the loop. (2) and (3) re-arm below; teardown is caught by
-        // the disposed/reconnecting guard, a retired loop by scheduleNext's loop check.
+        // The poll threw: (1) a fatal that ENTERED RECONNECTING (the STRIKE_LIMIT-th
+        // consecutive 'unreachable') — the guard below stops the loop cleanly; (2) a
+        // TOLERATED strike left state 'mcp', !reconnecting — keep polling so a recovery
+        // heals it; (3) a non-fatal poll error must NOT silently kill the loop.
         if (disposed || state.provider !== 'mcp' || state.reconnecting) return;
         console.warn('MCP poll error (non-fatal or tolerated strike); continuing to poll:', (e && e.message) || e);
       }
       scheduleNext(loop, loopProvider);
     }, interval);
-  }
-  async function startPolling() {
-    stopPolling();
-    const loop = pollLoop;
-    const loopProvider = provider;
-    await pollOnce();                  // immediate first paint
-    scheduleNext(loop, loopProvider);  // then the recurring poll (single timer, never stacked)
   }
   function stopPolling() {
     pollLoop += 1; // retires the running loop: its in-flight poll will not re-arm (KBT-SC2-S3)
@@ -563,77 +696,16 @@ export function createMcpConnection({
 
   /* ---- the auto-detect activation (connect / retry) ---- */
   async function activate() {
-    // Reset any in-progress reconnect loop (manual retry or fresh connect).
+    // One live attempt at a time; an already-connected controller keeps its provider.
+    if (disposed || liveAttempt || provider) return getState();
+    // Reset any backoff loop (manual retry or fresh connect).
     stopReconnect();
     authRejected = false;
     // Discard any pending initial-load provider that the user hasn't accepted yet.
-    if (pendingMcpProvider) {
-      try { pendingMcpProvider.disconnect(); } catch { /* best effort */ }
-      pendingMcpProvider = null;
-      pendingMcpResult = null;
-    }
+    discardPending();
     if (!wantsMcp) { setLocal(false, null); return getState(); }
-    let p;
-    try {
-      // Pass the mid-session degrade sink to the provider: a fatal auth/connection
-      // failure on any subsequent op routes back here to degrade or enterReconnecting.
-      // onFatal names its source provider so a late fatal from a retired one is ignored.
-      p = makeProvider({ onFatal: (err) => degradeOnFatal(err, p) });
-      // connect() runs the MCP initialize handshake + tools/list and rejects a
-      // server missing any REQUIRED_TOOLS (incompatible_server) before we go live.
-      const res = await withTimeout(p.connect(), pingTimeoutMs, schedule, cancel);
-      // Teardown can land while connect was in flight (config switch / StrictMode
-      // unmount). Do NOT resurrect (FIX A — the connect-race half): close the just-opened
-      // provider and bail without touching state, subscribers, or the poll loop.
-      if (disposed) {
-        try { if (typeof p.disconnect === 'function') p.disconnect(); } catch { /* best effort */ }
-        return getState();
-      }
-      const caps = res.capabilities;
-      wasConnected = true;
-      savedServer = res.server;
-      savedCaps = caps;
-      savedFlags = { escalations: !!caps.escalations, artifacts: !!caps.artifacts, columns: !!caps.columns, tags: !!caps.tags, realtime: !!caps.realtime };
-      provider = p;
-      establishedProviders.add(p);
-      // A server advertising the read pair but not all four card_* write tools is
-      // a valid read-only backend (caps.canWrite === false). Signal it in the
-      // indicator so the board chip reads "MCP: <name> (read-only)"; the board
-      // reads caps.canWrite (threaded via state.capabilities) to gate writes.
-      const indicator = caps.canWrite
-        ? mcpIndicator(res.server.name)
-        : `${mcpIndicator(res.server.name)} (read-only)`;
-      state = {
-        provider: 'mcp',
-        reconnecting: false,
-        serverReachable: false,
-        indicator,
-        fallback: false,
-        server: res.server,
-        capabilities: caps,
-        featureFlags: savedFlags,
-        error: null,
-      };
-      emit();
-      await startPolling();
-      return getState();
-    } catch (e) {
-      if (!disposed) {
-        if (e.code === 'auth') {
-          // A 401 at connect time is a deterministic verdict: retrying with the same
-          // credential cannot succeed. Enter AUTH_REJECTED immediately — no backoff loop.
-          authRejected = true;
-          state = authRejectedState({ code: 'auth', message: e.message });
-          emit();
-        } else {
-          // Network / unreachable / incompatible — enter a background retry loop so the
-          // user can keep using Local mode while the spine recovers.
-          console.warn('MCP connect failed; entering retry loop:', (e && e.message) || e, e);
-          enterInitialFailureRetrying({ code: e.code || 'unreachable', message: e.message });
-        }
-      }
-      return getState();
-    }
+    await runAttempt('connect');
+    return getState();
   }
 
   return {
@@ -641,48 +713,45 @@ export function createMcpConnection({
     retry: activate,
     disconnect() {
       // Idempotent teardown (FIX A): flip disposed FIRST so every in-flight continuation
-      // (connect completion, poll, subscriber notify, applyModel, degradeOnFatal) early-
-      // returns, then release the provider and snap state to Local. Safe under StrictMode's
-      // double unmount/remount — a second call is a no-op.
+      // (attempt, poll, subscriber notify, applyModel, degradeOnFatal) early-returns,
+      // then release the provider and snap state to Local. A live attempt is superseded:
+      // its late result is discarded and its candidate disconnected when it settles.
       if (disposed) return;
       disposed = true;
       authRejected = false;
-      // Kill the reconnect backoff loop before anything else.
+      liveAttempt = null;
+      pendingFatals = [];
       stopReconnect();
-      if (pendingMcpProvider) {
-        try { pendingMcpProvider.disconnect(); } catch { /* best effort */ }
-        pendingMcpProvider = null;
-        pendingMcpResult = null;
-      }
-      if (provider && typeof provider.disconnect === 'function') {
-        try { provider.disconnect(); } catch { /* best effort */ }
-      }
+      discardPending();
+      closeProvider(provider);
       setLocal(false, null); // stopPolling + provider=null + state→Local(clean); emit is disposed-gated (no notify)
     },
     getState,
-    /** The active MCP provider (board writes go through it; a stale-version write
-     *  surfaces the SAME code:'conflict' shape as a local conflict — parity). */
+    /** The CURRENT MCP provider (board writes go through it; a stale-version write
+     *  surfaces the SAME code:'conflict' shape as a local conflict — parity). null
+     *  while an attempt's candidate has not yet had its first snapshot applied. */
     getProvider: () => provider,
     supportsRealtime: () => !!(state.capabilities && state.capabilities.realtime),
     /** Manual sync affordance (board "refresh" button) — one poll cycle, no timer. */
     pollNow: pollOnce,
     isPolling: () => pollHandle != null,
     isReconnecting: () => reconnecting,
+    /** True while a connection attempt is live (Retry now does nothing then). */
+    isAttempting: () => liveAttempt != null,
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
 
-    /** Manual "retry now" affordance on the reconnect indicator. Cancels any pending
-     *  backoff timer and fires an immediate reconnect attempt, resetting the step count.
-     *  Also serves as the explicit manual retry from AUTH_REJECTED state: the token may
-     *  have been updated in memory (e.g. the user pasted a new token elsewhere), so an
-     *  explicit retry is always honoured — it calls activate() fresh. */
+    /** Manual "retry now" affordance. While an attempt is live it does NOTHING (owner
+     *  decision: no second attempt, no cancel; the button is disabled meanwhile). In the
+     *  backoff wait it cancels the pending timer and runs the attempt now, resetting the
+     *  step count. From AUTH_REJECTED it is the explicit retry: a fresh connect (the
+     *  token may have been updated in memory). Resolves with the state after. */
     retryNow() {
-      if (authRejected) return activate(); // explicit retry from AUTH_REJECTED: fresh connect
-      if (!reconnecting || disposed) return Promise.resolve();
+      if (disposed || liveAttempt) return Promise.resolve(getState());
+      if (authRejected) return activate();
+      if (!reconnecting) return Promise.resolve(getState());
       if (reconnectHandle != null) { cancel(reconnectHandle); reconnectHandle = null; }
       reconnectAttempt = 0;
-      return attemptReconnect().catch(() => {
-        if (!disposed) { reconnectAttempt = 1; scheduleReconnect(); }
-      });
+      return runAttempt('reconnect').then(getState);
     },
 
     /** Called by App.jsx when the user makes a local card mutation while the initial-load
@@ -693,35 +762,16 @@ export function createMcpConnection({
 
     /** Accept the pending initial-load provider and switch to MCP mode.
      *  Called by App.jsx either automatically (no local edits) or after user consent
-     *  (local edits made → "switch?" affordance). Resolves once the first poll paints. */
+     *  (local edits made → "switch?" affordance). Runs a 'switch' attempt — the same
+     *  lifecycle as a reconnect: the parked provider stays private until its first
+     *  snapshot is applied; a failed first poll returns to the retry loop. Resolves
+     *  once the attempt has finished. */
     async switchToMcp() {
-      if (disposed || !pendingMcpProvider) return;
-      const p = pendingMcpProvider;
-      const result = pendingMcpResult;
+      if (disposed || !pendingMcpProvider || liveAttempt) return;
+      const adopted = { provider: pendingMcpProvider, result: { server: pendingMcpResult.server, capabilities: pendingMcpResult.caps } };
       pendingMcpProvider = null;
       pendingMcpResult = null;
-      wasConnected = true;
-      savedServer = result.server;
-      savedCaps = result.caps;
-      savedFlags = { escalations: !!result.caps.escalations, artifacts: !!result.caps.artifacts, columns: !!result.caps.columns, tags: !!result.caps.tags, realtime: !!result.caps.realtime };
-      provider = p;
-      establishedProviders.add(p);
-      const indicator = result.caps.canWrite
-        ? mcpIndicator(result.server.name)
-        : `${mcpIndicator(result.server.name)} (read-only)`;
-      state = {
-        provider: 'mcp',
-        reconnecting: false,
-        serverReachable: false,
-        indicator,
-        fallback: false,
-        server: result.server,
-        capabilities: result.caps,
-        featureFlags: savedFlags,
-        error: null,
-      };
-      emit();
-      await startPolling();
+      await runAttempt('switch', adopted);
     },
   };
 }
@@ -755,7 +805,7 @@ export function reconcileSpineModel(prev, next) {
  */
 export function createMcpConnectionFromConfig({ config, applyModel, authToken, fetchFn, schedule, cancel, pollIntervalMs, includeArchived } = {}) {
   // The controller passes its degrade sink as `hooks.onFatal` when it builds the
-  // provider (see activate); thread it through so a mid-session fatal error on any op
+  // provider (see runAttempt); thread it through so a mid-session fatal error on any op
   // routes back to degradeOnFatal.
   const makeProvider = (hooks = {}) => createMCPProvider({
     baseUrl: config.mcp.url,
