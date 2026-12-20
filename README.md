@@ -37,3 +37,16 @@ The in-repo mock spine harness (`src/lib/spine-mcp-test-server.js`) is contracte
 ## Token handling
 
 Bearer tokens are held in memory by default and forgotten on reload. "Remember on this device" is opt-in and stores the token in this browser's localStorage. Tokens are only ever sent to the spine URL you configured.
+
+## Private-name check
+
+`npm run check:private-names` (`scripts/check-private-names.mjs`) scans the content and path of every tracked file at HEAD (`--index` scans the staged content instead) and exits non-zero on any hit, printing `path:line` and the kind of hit.
+
+- **Account name.** Always checked. It is derived at runtime from `USERNAME`, else the last part of `USERPROFILE` or the home folder, is never stored in a file, and is printed only as `<account name>`.
+- **Other names.** Read from the JSON file named by the `PRIVATE_NAMES_FILE` env var, else `.private-names.local` in the repo root (ignored by the `*.local` rule; never commit it):
+
+  ```json
+  { "words": ["Examplename"], "patterns": ["X:\\private\\"], "exclude_paths": ["package-lock.json", "docs/vendor/*.md"] }
+  ```
+
+  `words` match whole words, case-insensitive. `patterns` match case-insensitive literal substrings. `exclude_paths` are repo-relative paths or simple globs (`*`, `**`, `?`; a trailing `/` skips a folder). With no file, only the account name is checked and a one-line note says so. A malformed file exits 2 with a message.
