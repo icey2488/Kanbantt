@@ -75,10 +75,23 @@ fifth tab, loaded only when opened.
   older than the evidence a copy already has is ignored for that copy, so an
   older "checked" result never clears a newer drift; the drift card says how
   many copies kept their newer result. "In step" needs a check in the last
-  7 days that is not older than the copy's newest evidence. A report that
+  7 days that is not older than the copy's newest evidence, and that check
+  must name the revisions it compared: the checker's `CHECKED` line must
+  give the document's canonical revision and the copy's pinned revision as
+  they are in the snapshot. A check from an older export without those
+  revisions, or one that compared other revisions, shows "checked, revision
+  unbound", never green; the row shows what the checker compared. Two
+  results with the same time that disagree keep every problem and show
+  "evidence conflicted"; a result that cannot be ordered against older
+  finer-grained timestamps shows "evidence order ambiguous". A check time
+  more than 5 minutes in the future shows "future check time" and does not
+  count. A report that
   says exit 0 but lists conditions is treated as a failed feed, not as
-  clean; an imported report with malformed condition entries shows as
-  unreadable. The drift card's label comes from the checked result (exit
+  clean; an imported report with malformed condition entries, or with
+  `conditions: null`, shows as unreadable, and stays unreadable after a
+  remembered snapshot is reopened or the live board is added. A
+  `PIN_MISMATCH` from the checker that names no copy is shown on the drift
+  card only. The drift card's label comes from the checked result (exit
   code and conditions), never from the report's own exit name. A document
   shows as ratified only when its own approval status is ratified and the
   record names the document, the exact revision, a real decision date and
@@ -118,6 +131,13 @@ left alone.
 2. In the Dashboard tab, choose **Import snapshot** and pick the file.
 3. To update, build again and choose **Import newer**. Requests resolved since
    the last import drop off, and the change list shows what moved.
+   The builder does not read your previous snapshot. Drift results are
+   ordered only against the evidence the builder config's copies carry, so
+   rebuilding from an unchanged config with an older drift export can
+   replace a newer result. Build from the newest export, or copy each
+   copy's evidence fields (`evidence_at`, `last_verified`,
+   `previous_verified`, `evidence_revisions`) from the last snapshot into
+   the config first (`docs/DASHBOARD-ADAPTERS.md`, "Drift check").
 
 Format: `docs/DASHBOARD-SNAPSHOT-SPEC.md`.
 

@@ -3,10 +3,11 @@
 Status: **draft**, proposed with the Dashboard tab. Normative for
 `src/lib/dash-schema.js`. Not ratified and not under any cross-repo
 governance; changes are made here, beside the validator. Round-2 to
-round-4 review changes (request identity and its encoding, legacy owner-tag
+round-5 review changes (request identity and its encoding, legacy owner-tag
 rows, thread normalization, field normalization, the one time format,
 ratification format and status, drift coverage, dating and evidence order,
-the derived drift outcome, review revisions) were made to 1.0 in place,
+the derived drift outcome and its kept failure marker, revision-bound
+verification, review revisions) were made to 1.0 in place,
 because no consumer of 1.0 outside this repository was found. That has not
 been confirmed with the owner; if one exists, these changes need a version
 decision.
@@ -84,8 +85,8 @@ that validates cannot make a view throw. Text fields accept a string (a
 finite number is shown as text); anything else becomes `null` with a warning,
 and the rest of the record is kept. Time fields (every field below
 documented as a time, including `generated_at`, `fetched_at`, `at`,
-`created_at`, `deadline`, `due`, `last_verified`, `previous_verified` and
-`evidence_at`) accept one format: an
+`created_at`, `deadline`, `due`, `last_verified`, `previous_verified`,
+`evidence_at` and `future_verified`) accept one format: an
 ISO 8601 date and time with a zone, seconds optional,
 `YYYY-MM-DDTHH:MM[:SS[.fff]](Z|±HH:MM)`, whose calendar fields are real (the
 day exists in its month: `2026-02-30` is refused rather than rolled into
@@ -93,14 +94,19 @@ March). A bare year, a date alone, a time without a zone or any other text
 becomes `null` with a warning (`generated_at` refuses the document; an event
 or evidence entry without a valid `at` is skipped). Counts accept finite
 numbers only; a missing or malformed count stays `null`, never 0. A warning
-describes a bad value by its type, without converting it. The reader
-compares times to the millisecond (a longer fraction is accepted here and
-truncated); the drift checker's wire format allows at most milliseconds
+describes a bad value by its type, without converting it. A longer fraction
+than milliseconds is accepted here. Drift evidence times on a copy
+(`evidence_at`, `last_verified`, `previous_verified`) are compared at their
+full written precision (up to nine fraction digits), so `.0009Z` is later
+than `.000Z`; other times are compared to the millisecond. The drift
+checker's wire format allows at most milliseconds
 (`docs/DASHBOARD-ADAPTERS.md`). Fields the reader derives
 (`approval.claimed`, `approval.unbound`, `approval.raw`,
 `drift_report.clean`, `drift_report.outcome`, `drift_report.problem`) are
 computed by the validator and never taken from the file as given; see
-"Governance" for how a recorded claim is read back.
+"Governance" for how a recorded claim is read back. `drift_report.exit_problem`
+is the exception: it is a failure marker that is kept once set, so a
+report that was unreadable stays unreadable on every later reading.
 
 ### Unknown enum values
 
@@ -116,6 +122,8 @@ computed by the validator and never taken from the file as given; see
 | `components[].tests.status` | `unknown` (warning) |
 | `governance.documents[].approval.status` | `unknown` (warning; a text raw value is kept as `approval.raw`) |
 | `governance.pointers[].outcome` | kept, upper-cased, shown as a flag; absent, blank or not text → `VERIFICATION_UNAVAILABLE` (warning only when not text) |
+| `governance.documents[].copies[].evidence_conflict` | `conflicted` (warning); never green |
+| `governance.drift_report.exit_problem` | `marked` (warning); the report stays unreadable |
 
 ## Top level
 
@@ -344,7 +352,7 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
     `claimed` value other than `"ratified"` is dropped. An unknown `status`
     value warns. Which source may authoritatively assert ratification is an
     open owner decision.
-  - Copy: `{ repo, path, required, present, pinned_revision, current_revision, last_verified, previous_verified, evidence_at, condition, conditions[], diff }`.
+  - Copy: `{ repo, path, required, present, pinned_revision, current_revision, last_verified, previous_verified, evidence_at, future_verified, evidence_revisions, evidence_conflict, condition, conditions[], diff }`.
     `condition` is the first drift-check condition for the copy and
     `conditions` lists all of them (drift-check names: `DRIFT`,
     `MISSING_COPY`, `STALENESS`, `PIN_MISMATCH`, `HEADER_UNPARSEABLE`, ...).
@@ -356,11 +364,44 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
     shown labeled as a previous check and never counts as verification.
     `evidence_at` is the time of the newest dated drift evidence applied to
     the copy; a drift report older than it is ignored for that copy.
+    `future_verified` is the check time of a newest result that was dated
+    more than 5 minutes after the builder's clock; such a result verified
+    nothing, and the time is kept as history only.
+    `evidence_revisions` is `{ doc, canonical_sha, recorded_sha, copy_sha }`
+    or `null`: the revisions the drift checker's `CHECKED` line compared for
+    this copy in the newest applied run (`null` when the line carried none).
+    Each sha is a commit hash (7 to 64 hex digits, kept lowercase); any other
+    value is `null` with a warning. `doc` is the document the checker named
+    (`repo:path`). `evidence_conflict` is `conflicted` (a result at the same
+    instant as the stored evidence disagreed with it) or `ambiguous` (a
+    result in the same millisecond as finer-grained stored evidence, whose
+    order cannot be decided); any other present value is read as
+    `conflicted` with a warning. In both cases every condition from both
+    results is kept and `evidence_revisions` is `null` unless the results
+    agreed.
   - Flags shown: missing, drifted, stale, pin behind, superseded, pending
     amendment, approval unknown, header unparseable, unverified (no
-    verification in the last 7 days, or a `last_verified` older than
-    `evidence_at`). A copy is shown "in step" only with no flag, so it needs
-    a current dated check.
+    verification in the last 7 days, a `last_verified` older than
+    `evidence_at` at full precision, or a future check time), future check
+    time (`last_verified` or `evidence_at` more than 5 minutes after the
+    reader's clock, or a `future_verified`), evidence conflicted, evidence
+    order ambiguous, and checked, revision unbound. "Pin behind" uses the
+    revision rule below, so a short pin is not behind the full hash it
+    abbreviates.
+  - **In step** is shown only with no flag. Besides a current dated check,
+    that needs revision-bound evidence: the copy has no condition and its
+    `evidence_revisions` has a `canonical_sha` that is the document's
+    `canonical.revision` and a `recorded_sha` that is the copy's
+    `pinned_revision`, and its `doc`, when present, is the document's
+    canonical `repo:path`. Revisions compare by one rule: two full hashes
+    (40 or more hex digits) must be equal; otherwise a hash is the same
+    revision as a longer hash it abbreviates; non-hash text must be equal
+    after normalization. A copy with a current check and no condition whose
+    evidence has no revisions, other revisions, or none at all (a copy
+    written before this field existed) is flagged "checked, revision
+    unbound" and is never green. The comparison is made when the snapshot
+    is read, against the revisions in the snapshot, so a later change to the
+    canonical revision or the pin unbinds older evidence.
 - Pointer: `{ repo, file, pinned, ratified, outcome, last_verified, note }`
   with `outcome` from the amendment-governance checker (`CURRENT`,
   `STALE_PIN`, `AHEAD_OF_RATIFIED`, `DIVERGED_HISTORY`,
@@ -368,16 +409,27 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   `FETCH_FAILURE`). An absent or non-text `outcome` is
   `VERIFICATION_UNAVAILABLE`. A pointer not verified in the last 7 days is
   flagged `unverified`, including a `CURRENT` one.
-- `drift_report`: `{ exit, exit_name, at, conditions[], covered[], enrolled[], ignored[], clean, outcome, problem }` —
+- `drift_report`: `{ exit, exit_name, at, conditions[], covered[], enrolled[], ignored[], conflicted[], future[], exit_problem, clean, outcome, problem }` —
   the parsed drift-check run (wire contract in `docs/DASHBOARD-ADAPTERS.md`).
   `exit` is an integer 0..255 or `null` (anything else is `null` with a
   warning). `at` is the checker's own run time, or `null` when unknown.
   `conditions` is a list of objects, each with a nonblank text `condition`
-  and, when present, text `copy` and `doc`. `outcome`, `problem` and `clean`
-  are derived by the validator from those fields, never read from the file:
-  - `unreadable`: `conditions` is not a list, an entry is malformed, or the
-    file carries the parser's `exit_problem`; `problem` says which, with a
-    warning;
+  and, when present, text `copy` and `doc`. An omitted `conditions` is an
+  empty list (so exit 0 with no `conditions` is clean). `conditions: null`
+  is malformed, like a non-list. A condition with no `copy` (for example
+  the real checker's manifest-wide `PIN_MISMATCH declared=... actual=...`)
+  belongs to the report and attaches to no copy.
+  `exit_problem` is the failure marker: `null`, or one of `invalid`, `time`,
+  `conflict` (set by the parser), `conditions` (set by the reader when
+  `conditions` is null, not a list or has a malformed entry; the malformed
+  entries are dropped, with a warning giving their number) or `marked` (any
+  other present value except `false`, with a warning). Once set it is kept
+  on every later reading (a JSON round trip, a second validation, the live
+  overlay), so an unreadable report never becomes clean because its bad
+  entries were dropped. `outcome`, `problem` and `clean` are derived by the
+  validator from those fields, never read from the file:
+  - `unreadable`: `exit_problem` is set; `problem` is the text for the code,
+    with a warning;
   - `unknown`: no usable `exit`;
   - `contradictory`: `exit` 0 with condition entries;
   - `clean`: `exit` 0 and no condition entry;
@@ -388,19 +440,26 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   condition names (`CLEAN`, `exit 1: DRIFT`, `result unreadable (...)`, ...);
   the file's `exit_name` is kept as text but is never the label. A report
   that is not an object, or `covered`/`enrolled`/`ignored` entries that are
-  not text, warn. Four lists stay distinct: `covered` is observed coverage
+  not text, warn. The lists stay distinct: `covered` is observed coverage
   (copies the checker named in this run); `enrolled` is the builder config's
   list of copies the checker is meant to check, shown as "checked N of M" and
   never evidence that a copy was verified; `ignored` lists covered copies
   that already had newer evidence, so this run was not applied to them (a
-  warning); none is a feed topic.
+  warning); `conflicted` lists covered copies where this run disagreed with
+  evidence of the same time or could not be ordered against it (a
+  warning); `future` lists covered copies this run did not verify because
+  it is dated in the future (a warning); none is a feed topic.
 - A copy's `last_verified` comes only from a checker-emitted result for that
   copy in a run, dated with the checker's own run time, and never moves
   backwards: a run older than the copy's `evidence_at` is ignored for that
-  copy. A run with no run time verifies nothing (see
-  `docs/DASHBOARD-ADAPTERS.md`). Binding that verification to the canonical
-  and copy revisions the checker compared is not yet in this format: it
-  needs per-copy revision output from the checker (open design question).
+  copy. A run with no run time, or one dated more than 5 minutes after the
+  builder's clock, verifies nothing (see `docs/DASHBOARD-ADAPTERS.md`).
+  "In step" is also bound to the revisions the checker compared (above).
+- Ordering across rebuilds depends on the builder config: the builder does
+  not read an earlier snapshot, so a drift report is compared only with the
+  evidence the config's copies carry. Rebuilding from a config that does not
+  carry the newer evidence can apply an older export (see
+  `docs/DASHBOARD.md` and `docs/DASHBOARD-ADAPTERS.md`).
 
 The dashboard never syncs, advances a pin or marks anything ratified.
 

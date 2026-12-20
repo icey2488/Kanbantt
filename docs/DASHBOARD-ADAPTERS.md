@@ -66,15 +66,36 @@ per line (other lines, such as header and trailer rules, are ignored):
 === drift-check report ===
 at: 2026-12-17T08:00:00Z
 DRIFT doc=repo:path copy=repo:path canonical=repo:path reason=free text
-PIN_MISMATCH doc=repo:path copy=repo:path pinned=1111111
+PIN_MISMATCH declared=<40-hex> actual=<40-hex>
 MISSING_COPY doc=repo:path copy=repo:path
-CHECKED copy=repo:path
+CHECKED copy=<copy repo>:<path> doc=<source repo>:<path> canonical_sha=<40-hex> recorded_sha=<40-hex> copy_sha=<40-hex>
 exit: 1 (DRIFT)
 ```
 
 - `NAME key=value ...` is a condition. A value may contain spaces; the next
-  ` key=` ends it.
-- `CHECKED copy=repo:path` names a copy the run covered with no condition.
+  ` key=` ends it. A condition with a `copy=` key attaches to that copy; one
+  without (see `PIN_MISMATCH` below) belongs to the report only.
+- `CHECKED copy=... doc=... canonical_sha=... recorded_sha=... copy_sha=...`
+  names a copy the run covered with no condition, and the revisions the
+  checker compared for it: `canonical_sha` the canonical document's
+  revision, `recorded_sha` the revision the copy's manifest records (its
+  pin), `copy_sha` the copy's own content revision. This is the form the
+  drift-check tool is being changed to emit, one line per clean copy; that
+  change is in claunker-ops, not yet merged, and is under review
+  separately. This reader does not depend on the order of the keys. A
+  `CHECKED copy=repo:path` line without the revision keys (an older export)
+  is still accepted: the copy counts as covered and checked, but it can
+  never show "in step" (below). A revision value that is not a commit hash
+  (7 to 64 hex digits) is read as absent; hashes are kept lowercase. The
+  parser's output carries them as `checked: [{ copy, doc, canonical_sha,
+  recorded_sha, copy_sha }]`.
+- `PIN_MISMATCH` from the real drift-check tool is manifest-wide: it carries
+  `declared=` and `actual=` (the pin the manifest declares and the revision
+  actually found) and no `copy=`. It is not a per-copy result. It counts as
+  a condition of the report (so exit 0 beside it is a contradiction, and the
+  drift card shows `exit N: PIN_MISMATCH`) and attaches to no copy. A copy's
+  own pin state comes from its `CHECKED` revisions and from the snapshot's
+  `pinned_revision` against the canonical revision ("pin behind").
 - `at:` (also `ran_at:` or `generated_at:`) is when the checker ran. Every
   such line is validated. Its whole value must be a full ISO 8601 date and
   time with a zone whose day exists, with at most millisecond precision
@@ -90,7 +111,7 @@ exit: 1 (DRIFT)
   `N` must be an integer 0..255. Several exit lines are allowed only if they
   agree.
 
-Output: `{ exit, exit_name, at, conditions: [{ condition, copy, ...details }], covered: ['repo:path'], clean, exit_problem }`.
+Output: `{ exit, exit_name, at, conditions: [{ condition, copy, ...details }], covered: ['repo:path'], checked: [{ copy, doc, canonical_sha, recorded_sha, copy_sha }], clean, exit_problem }`.
 `covered` is observed coverage only: the copies the checker named in this
 run. `clean` is true only when the exit is 0 and no condition line is
 present. `exit_problem` is `invalid` (an exit that is not an integer
@@ -99,7 +120,8 @@ present. `exit_problem` is `invalid` (an exit that is not an integer
 condition lines); `exit` is then `null`. The same field names are used in
 the snapshot's `governance.drift_report` and read by the Governance view,
 which derives the result and its label again from the validated fields
-(`docs/DASHBOARD-SNAPSHOT-SPEC.md` "Governance").
+(`docs/DASHBOARD-SNAPSHOT-SPEC.md` "Governance"). A report object's
+`exit_problem`, once set, is kept by the reader on every later reading.
 
 `applyDriftReport(documents, report, opts)`:
 
@@ -107,8 +129,11 @@ which derives the result and its label again from the validated fields
   line, exit 9 or higher, an exit that is not an integer 0..255, a malformed
   time line, exit lines or run times that contradict each other, or exit 0
   with condition lines. A report object whose `at` is present but not a
-  valid drift time is refused the same way. It throws; the builder records
-  the feed as an error and no copy changes.
+  valid drift time is refused the same way, and so is one whose
+  `conditions` is `null`, not a list, or has an entry that is not an object
+  with a nonblank text `condition` (an omitted `conditions` is an empty
+  list). It throws; the builder records the feed as an error and no copy
+  changes.
 - Only copies the checker named in this run change (a condition line or a
   `CHECKED` line). Every other copy keeps its prior condition, diff and
   `last_verified`.
@@ -119,8 +144,34 @@ which derives the result and its label again from the validated fields
   condition, diff and `last_verified` stay as they are. The copy's key is
   added to `opts.ignored` and a warning to `opts.warnings` when those lists
   are given; the builder records the keys as `drift_report.ignored`, and the
-  reader warns about them. A run at the same instant is applied. So a
-  December 16 `CHECKED` never clears a December 18 `DRIFT`.
+  reader warns about them. So a December 16 `CHECKED` never clears a
+  December 18 `DRIFT`. Stored times are compared at their full written
+  precision: a run at `.000Z` is older than stored evidence at `.0009Z` in
+  an earlier millisecond, and cannot be ordered against it in the same
+  millisecond (next bullet).
+- **Equal times.** A run at the same instant as the copy's evidence whose
+  result is identical (the same condition names and the same compared
+  revisions) is a replay and changes nothing. One that disagrees keeps
+  every condition from both results (a problem is never dropped), keeps the
+  diff, sets `evidence_revisions` to `null`, and marks the copy
+  `evidence_conflict: "conflicted"`. A run in the same millisecond as a
+  stored time with finer digits (only a legacy copy can have one, since the
+  wire format stops at milliseconds) is handled the same way, whether or
+  not the results agree, and marked `"ambiguous"`. Both add the copy's key
+  to `opts.conflicted` (the builder writes `drift_report.conflicted`) and a
+  warning to `opts.warnings`. Either marker keeps the copy from showing in
+  step until a strictly newer run replaces it.
+- **Future times.** A run dated more than 5 minutes after `opts.now` (the
+  builder passes its own `--now` or clock; the default is the current
+  clock) verifies nothing. It is applied like an undated run (next bullet),
+  its time is kept on the copy as `future_verified` (history only), and the
+  copy's key goes to `opts.future` (the builder writes
+  `drift_report.future`). A stored evidence time more than 5 minutes in the
+  future is skipped when deciding whether a run is older, so it never
+  blocks a correctly dated report. The reader flags a copy whose
+  `last_verified` or `evidence_at` is more than 5 minutes after its own
+  clock, or that has a `future_verified`, as "future check time" and
+  unverified.
 - **Only a dated run verifies.** A run with no time line verifies nothing:
   a copy it names keeps its old condition, conditions and diff, gains any
   condition this run reported (a problem is never dropped), and has its
@@ -141,16 +192,35 @@ which derives the result and its label again from the validated fields
   copy the run saw is no longer marked absent. `MISSING_COPY` marks it
   absent.
 - `last_verified` and `evidence_at` are set only to the checker's own run
-  time (`report.at`), and `previous_verified` is removed, when a dated run is
-  applied. Neither the builder's clock nor a config date is used. The feed's
+  time (`report.at`), and `previous_verified`, `future_verified` and
+  `evidence_conflict` are removed, when a dated run is applied. Neither the
+  builder's clock nor a config date is used as a check time. The feed's
   `fetched_at` (its freshness) may still come from the config or the export
   file's modification time; that never verifies a copy.
+- **Revisions.** When a dated run is applied, the copy's
+  `evidence_revisions` is set from the run's `CHECKED` line for that copy:
+  `{ doc, canonical_sha, recorded_sha, copy_sha }`. Only lines whose `doc` is
+  absent or names the document's canonical `repo:path` are used. No such
+  line, two lines that disagree, or a line with no revision keys gives
+  `null`. The adapter does not decide whether the copy is in step; the
+  reader does (`governanceRows`, `docs/DASHBOARD-SNAPSHOT-SPEC.md`
+  "Governance"): only evidence whose `canonical_sha` is the document's
+  canonical revision and whose `recorded_sha` is the copy's pinned revision
+  in the snapshot is green. Anything else, including an older export with no
+  revision keys, shows "checked, revision unbound".
 - The drift source's `covers` (its feed topics) is always `["governance"]`
   unless the config sets `topics`. Copy names never become topics.
-- Not yet covered: binding a copy's verification to the canonical and copy
-  revisions the checker compared. The report carries revisions only as free
-  condition details (for example `pinned=`); the checker's real export was
-  not available when this was written.
+- **Ordering across rebuilds depends on the config.** The builder reads no
+  earlier snapshot. Each build starts from the copies in the builder config,
+  so "evidence never goes backwards" holds only against the evidence those
+  copies carry (`evidence_at`, `last_verified`, `previous_verified`,
+  `evidence_revisions`). Rebuilding from a config that does not carry the
+  newer result can apply an older export, and the new snapshot replaces the
+  old one on import. To keep ordering across builds, carry each copy's
+  evidence fields from the last snapshot into the config before rebuilding,
+  or build only from the newest export. Reading the previous snapshot in
+  the builder was not added: it would mean reading the `--out` path, which
+  is guarded only by a check before the build.
 
 The canonical documents, their required copies, pins and **approval records**
 come from the builder config, never from the report. The report says whether
