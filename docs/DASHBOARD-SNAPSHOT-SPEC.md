@@ -2,11 +2,13 @@
 
 Status: **draft**, proposed with the Dashboard tab. Normative for
 `src/lib/dash-schema.js`. Not ratified and not under any cross-repo
-governance; changes are made here, beside the validator. Round-2 review
-changes (request identity, field normalization, ratification format, drift
-coverage, review revisions) were made to 1.0 in place, because no consumer
-of 1.0 outside this repository was found. That has not been confirmed with
-the owner; if one exists, these changes need a version decision.
+governance; changes are made here, beside the validator. Round-2 and
+round-3 review changes (request identity and its encoding, legacy owner-tag
+rows, field normalization, the one time format, ratification format, drift
+coverage and dating, review revisions) were made to 1.0 in place, because no
+consumer of 1.0 outside this repository was found. That has not been
+confirmed with the owner; if one exists, these changes need a version
+decision.
 
 A snapshot is one JSON document that the Dashboard tab imports. It is assembled
 **outside the browser** by a builder (`scripts/dashboard/build-snapshot.mjs`, or
@@ -56,7 +58,11 @@ these feeds itself.
    - The builder refuses an `--out` destination inside this repository,
      checked by whole path segments on the real path (symlinks and junctions
      followed, case ignored on Windows). If the real path cannot be
-     determined, it refuses.
+     determined, it refuses. The check runs once, before the build, and the
+     write follows the same path afterwards, so the guarantee assumes the
+     folders on that path do not change while the builder runs. The builder
+     is a local CLI the owner runs; it is not a guard against a concurrent
+     writer replacing a folder with a link mid-run.
    - Public fixtures, tests and the demo are synthetic only.
 
 Errors (refuse the document): not a JSON object, wrong `kind`, malformed or
@@ -75,18 +81,26 @@ to a component not in the snapshot, groups nested deeper than 24 levels.
 Every field a view renders or calls a method on is type-checked, so a snapshot
 that validates cannot make a view throw. Text fields accept a string (a
 finite number is shown as text); anything else becomes `null` with a warning,
-and the rest of the record is kept. Time fields accept an ISO 8601 string;
-anything else becomes `null`. Counts accept finite numbers only; a missing or
-malformed count stays `null`, never 0. A warning describes a bad value by its
-type, without converting it. Fields the reader derives (`approval.claimed`,
-`approval.unbound`, `approval.raw`) are computed by the validator; values of
-those names in the imported file are discarded.
+and the rest of the record is kept. Time fields (every field below
+documented as a time, including `generated_at`, `fetched_at`, `at`,
+`created_at`, `deadline`, `due` and `last_verified`) accept one format: an
+ISO 8601 date and time with a zone, seconds optional,
+`YYYY-MM-DDTHH:MM[:SS[.fff]](Z|±HH:MM)`, whose calendar fields are real (the
+day exists in its month: `2026-02-30` is refused rather than rolled into
+March). A bare year, a date alone, a time without a zone or any other text
+becomes `null` with a warning (`generated_at` refuses the document; an event
+or evidence entry without a valid `at` is skipped). Counts accept finite
+numbers only; a missing or malformed count stays `null`, never 0. A warning
+describes a bad value by its type, without converting it. Fields the reader
+derives (`approval.claimed`, `approval.unbound`, `approval.raw`) are computed
+by the validator and never taken from the file as given; see "Governance"
+for how a recorded claim is read back.
 
 ### Unknown enum values
 
 | Field | Unknown value becomes |
 |---|---|
-| `sources[].status` | `missing` (warning) |
+| `sources[].status` | `missing` (warning, for any present value including `0` and `false`) |
 | `edges[].kind` | `unknown`: drawn in a neutral style, never read as a runtime, data or work dependency (warning) |
 | `requests[].kind` | `decision` (warning) |
 | `requests[].status` | `open` (warning). An ask that might need the owner is never hidden |
@@ -94,8 +108,8 @@ those names in the imported file are discarded.
 | `reviews[].phase` | `unknown` |
 | `findings[].severity` | `unknown` |
 | `components[].tests.status` | `unknown` (warning) |
-| `governance.documents[].approval.status` | `unknown` (a text raw value is kept as `approval.raw`) |
-| `governance.pointers[].outcome` | kept, upper-cased, shown as a flag; absent or not text → `VERIFICATION_UNAVAILABLE` (warning when not text) |
+| `governance.documents[].approval.status` | `unknown` (warning; a text raw value is kept as `approval.raw`) |
+| `governance.pointers[].outcome` | kept, upper-cased, shown as a flag; absent, blank or not text → `VERIFICATION_UNAVAILABLE` (warning only when not text) |
 
 ## Top level
 
@@ -181,21 +195,33 @@ followed by upstream/downstream tracing or the dependency index.
 - `assignee` is trimmed; an empty or whitespace-only assignee is no assignee.
 - `card_id`, `thread`, `sources[].source` and `sources[].ref` are trimmed text
   (a number is kept as text); blank is absent.
-- `unblocks` is computed by the reader from the dependency graph; a value in
-  the file is ignored.
+- **Legacy owner-tag rows.** A row with `id` `tag:<card_id>`, a `card_id`
+  and no `thread` was written by the live-board adapter before the owner-tag
+  thread existed. It is read as `thread: "owner-tag"`, before any merging,
+  so a resolved escalation on the same card never closes it. Escalation rows
+  keep their implicit no-thread identity.
+- `title` is text. `unblocks` is computed by the reader from the dependency
+  graph; a value in the file is dropped.
 - **Identity.** Two rows are the same ask only when they share an identity:
   - the card identity, `card_id` plus `thread`. `thread` is optional; asks on
     one card with different threads are different asks. The live board's
     owner-tag ask uses thread `owner-tag`, so a resolved escalation on the
     same card never closes it;
   - a source identity, `source + ref`.
-  Question text is never an identity: two rows with the same question and no
-  shared identity stay apart, however long or short the question.
+  Identities are compared field by field (the reader encodes the whole tuple,
+  never a separator-joined string), so `source "a:b", ref "c"` and
+  `source "a", ref "b:c"` are different, and so are card `k#x` and card `k`
+  with thread `x`. Question text is never an identity: two rows with the
+  same question and no shared identity stay apart, however long or short the
+  question.
 - **Merging.** Rows with the same card identity merge; two different card
-  identities never merge. A row without a `card_id` joins the one card group
-  that carries one of its source identities (two such groups is ambiguous:
-  it stays apart). Other rows without a `card_id` merge on a shared source
-  identity. A row with neither is its own ask.
+  identities never merge. Rows without a `card_id` that share a source
+  identity, directly or through other such rows, form one cluster. A cluster
+  joins the one card group that carries one of its source identities; when
+  two or more card groups do, it is ambiguous and stays apart (marked
+  `ambiguous`), closing neither card. A row with neither a `card_id` nor a
+  source is its own ask. The result does not depend on the order of the
+  rows.
 - Within a merged request, the newest of `resolved_at`/`updated_at`/
   `created_at` decides the status; on a tie, resolved wins. So a resolution in
   any feed clears the request on the next import, and a later re-raise
@@ -230,7 +256,9 @@ followed by upstream/downstream tracing or the dependency index.
   every snapshot, imported or built): commit hashes keep their full
   lowercase identity; a shorter hash is the same revision as the one longer
   hash it is a prefix of, and a short hash that is a prefix of two different
-  commits is ambiguous (not counted, and the phase is partial). Two commits
+  commits is ambiguous (not counted, and the phase is partial). Short hashes
+  are resolved among rows of the same component only, never against another
+  component's commits. Two commits
   that only share their first 7 digits are two revisions. Round labels `1`,
   `R1`, `v1`, `Round 1`, `rev 1` are one label. Other text is compared
   lowercased with whitespace collapsed.
@@ -287,12 +315,20 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
     equals `canonical.revision`, which must be present), a decision date
     (`at`) and an evidence reference (`evidence`). `document_id`, `revision`
     and `evidence` are compared after trimming and must not be blank. `at`
-    must be an ISO 8601 date and time with a zone, seconds optional:
-    `YYYY-MM-DDTHH:MM[:SS[.fff]](Z|±HH:MM)`, for example
-    `2026-12-01T09:30:00Z`; a bare year, a date alone or a time without a
-    zone does not bind. Otherwise the status is shown as `unknown`, with
-    what was claimed (`claimed: "ratified"`) and what was missing
-    (`unbound: [...]`), both computed by the validator.
+    must be a valid time ("Field types"), for example
+    `2026-12-01T09:30:00Z`; a bare year, a date alone, a time without a
+    zone or a day that does not exist (`2026-02-30`) does not bind.
+    Otherwise the status is shown as `unknown`, with what was claimed
+    (`claimed: "ratified"`) and what was missing (`unbound: [...]`), both
+    computed by the validator.
+  - **Revalidation.** The live overlay and a remembered snapshot run an
+    already-validated record through the validator again. A record with
+    status `unknown` and `claimed: "ratified"` (or a `raw` text that is not a
+    known status) is read as having recorded that claim, and the claim is
+    checked again from the binding fields exactly like a first-time record;
+    `unbound` and `raw` are always recomputed, never taken from the file. So
+    the explanation survives, and the file gains nothing it could not already
+    claim with `status`. An unknown `status` value warns.
   - Copy: `{ repo, path, required, present, pinned_revision, current_revision, last_verified, condition, conditions[], diff }`.
     `condition` is the first drift-check condition for the copy and
     `conditions` lists all of them (drift-check names: `DRIFT`,
@@ -313,12 +349,16 @@ Open unless `disposition` is one of `fixed`, `rejected`, `no code change`,
   the parsed drift-check run (wire contract in `docs/DASHBOARD-ADAPTERS.md`).
   `exit` is an integer 0..255 or `null` (anything else is `null` with a
   warning). `at` is the checker's own run time, or `null` when unknown.
+  `clean` is true only when `exit` is 0 and `conditions` is empty; a file
+  that says otherwise is read as not clean, with a warning. A report that is
+  not an object, or `covered`/`enrolled` entries that are not text, warn.
   Three lists stay distinct: `covered` is observed coverage (copies the
   checker named in this run); `enrolled` is the builder config's list of
   copies the checker is meant to check, shown as "checked N of M" and never
   evidence that a copy was verified; neither is a feed topic.
 - A copy's `last_verified` comes only from a checker-emitted result for that
-  copy in a run, dated with the checker's own run time. Binding that
+  copy in a run, dated with the checker's own run time. A run with no valid
+  run time verifies nothing (see `docs/DASHBOARD-ADAPTERS.md`). Binding that
   verification to the canonical and copy revisions the checker compared is
   not yet in this format: it needs per-copy revision output from the checker
   (open design question).

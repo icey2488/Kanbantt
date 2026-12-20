@@ -64,12 +64,16 @@ fifth tab, loaded only when opened.
   current versions, last verification and diffs. Copies are flagged missing,
   drifted, superseded, pending amendment or unverified. A copy counts as
   verified only when the drift checker reported on it in a run, dated with
-  the checker's own run time; being listed as enrolled in the builder config
-  is not enough, and the drift card shows how many enrolled copies the run
-  actually checked. A document shows as ratified only when its approval
-  record names the document, the exact revision, a decision date and time
-  with a zone, and a non-blank evidence reference; otherwise it shows as
-  unknown. Pointers show their checker outcome and an unverified flag when
+  the checker's own run time (a full date and time with a zone); being
+  listed as enrolled in the builder config is not enough, and the drift card
+  shows how many enrolled copies the run actually checked. A run with no
+  readable time verifies nothing: a copy it names keeps its old condition and
+  diff and shows as unverified. A report that says exit 0 but lists
+  conditions is treated as a failed feed, not as clean. A document shows as
+  ratified only when its approval record names the document, the exact
+  revision, a real decision date and time with a zone, and a non-blank
+  evidence reference; otherwise it shows as unknown, with what was missing,
+  also after the live board is added or a remembered snapshot is reopened. Pointers show their checker outcome and an unverified flag when
   not checked in the last 7 days. Copies are never synced from here.
 - **Repositories.** Default branch, latest change, open PRs with checks and
   reviews (or "unknown" when the snapshot has no PR data; a missing review
@@ -95,7 +99,9 @@ left alone.
    (see `docs/DASHBOARD-ADAPTERS.md`). The config must say whether the data
    is `live`, `synthetic` or `mixed`; the builder refuses a config that does
    not. Errors print as a fixed code (`error config-unreadable: ...`), never
-   with your paths or text.
+   with your paths or text. An `--out` inside this repository is refused;
+   the check runs before the build and assumes the folders on that path do
+   not change while the builder runs.
 2. In the Dashboard tab, choose **Import snapshot** and pick the file.
 3. To update, build again and choose **Import newer**. Requests resolved since
    the last import drop off, and the change list shows what moved.
