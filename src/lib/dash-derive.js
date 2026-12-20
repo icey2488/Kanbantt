@@ -3,7 +3,7 @@
 // the snapshot, and a number with no rows behind it comes back as null so the
 // views can print "unknown" instead of a zero that looks like a fact.
 
-import { LIFECYCLE, SEVERITIES, EDGE_KINDS, normalizeRevision, canonicalHashes, isHashRevision } from './dash-schema.js';
+import { LIFECYCLE, SEVERITIES, EDGE_KINDS, normalizeRevision, canonicalHashes, isHashRevision, requestThread } from './dash-schema.js';
 
 const DAY = 86400000;
 const HOUR = 3600000;
@@ -88,44 +88,72 @@ export function downstreamOf(snap, ids) {
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
-// Identities of one ask (spec "Request", review rounds 1 and 2). Only these
+// Identities of one ask (spec "Request", review rounds 1 to 3). Only these
 // make two rows "the same ask"; question text never does, because two
 // unrelated asks can share a question ("Approve?") and a resolution of one
 // must not hide the other.
 //   - card identity: card_id plus thread. A board escalation and a status-log
 //     row about the same card share it. A different thread on the same card
-//     ("owner-tag") is a different ask.
+//     ("owner-tag") is a different ask; a legacy "tag:<card>" row without a
+//     thread is the owner-tag thread (requestThread).
 //   - source identities: each source + ref the row was read from.
+// Every key is the JSON encoding of the full field tuple (review round 3:
+// joining fields with ":" or "#" let "a:b"+"c" and "a"+"b:c" collide and
+// hide an open ask), so two keys are equal only when every field is.
+const idKey = (...parts) => JSON.stringify(parts);
 export function cardIdentity(r) {
-  return r.card_id ? `card:${r.card_id}${r.thread ? `#${r.thread}` : ''}` : null;
+  if (r.card_id === null || r.card_id === undefined || String(r.card_id).trim() === '') return null;
+  return idKey('card', String(r.card_id).trim(), requestThread(r));
 }
 export function sourceIdentities(r) {
-  return (r.sources || []).filter((x) => x.source && x.ref).map((x) => `src:${x.source}:${x.ref}`);
+  const list = Array.isArray(r.sources) ? r.sources : [];
+  return [...new Set(list.filter((x) => x && x.source && x.ref).map((x) => idKey('src', String(x.source), String(x.ref))))].sort();
 }
 // The group key a row starts in: its card identity, else its first source
-// identity, else its own id (an identity-free row is never merged).
+// identity, else its own id.
 export function requestKey(r) {
-  return cardIdentity(r) || sourceIdentities(r)[0] || `id:${r.id}`;
+  return cardIdentity(r) || sourceIdentities(r)[0] || idKey('id', String(r.id ?? ''));
+}
+
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+// A total order on rows that does not depend on where they came from: id,
+// identities, then the whole row. Grouping and the "latest" pick run in this
+// order, so the same rows in any input order give the same result.
+function rowOrder(r) {
+  let whole = '';
+  try { whole = JSON.stringify(r) ?? ''; } catch { whole = ''; }
+  return [String(r.id ?? ''), cardIdentity(r) || '', sourceIdentities(r).join('\n'), whole];
+}
+function sortRows(rows) {
+  return rows.map((r) => ({ r, k: rowOrder(r) }))
+    .sort((a, b) => a.k.reduce((n, x, i) => n || cmp(x, b.k[i]), 0))
+    .map((x) => x.r);
 }
 
 // Merge duplicates. Rows merge only on a shared identity:
 //   1. rows with the same card identity form one group; two different card
 //      identities never merge, whatever else they share;
-//   2. a row without a card id joins the one card group that carries one of
-//      its source identities (two candidates is ambiguous: it stays apart);
-//   3. other rows without a card id merge with rows that share a source
-//      identity;
+//   2. rows without a card id that share a source identity, directly or
+//      through other such rows, form one cluster (review round 3: a row
+//      that shared one source with each of two groups joined whichever came
+//      first; a cluster is the same whatever the order);
+//   3. a cluster joins the one card group that carries one of its source
+//      identities; when two or more card groups do, it is ambiguous and
+//      stays apart as its own group, marked `ambiguous: true`, so it can
+//      close neither card;
 //   4. a row with no card id and no source is its own group.
 // Later evidence wins for status: a copy resolved after the newest open
 // sighting resolves the whole request (so a refresh clears it), while a
 // re-raise after a resolution reopens it. On equal times the resolved copy
 // wins (minute-precision logs often tie).
 export function dedupeRequests(requests) {
+  const rows = sortRows([...requests]);
   const groups = new Map();
+  const ambiguousKeys = new Set();
   const add = (k, r) => { if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); };
   const cardOfSource = new Map(); // source identity -> Set of card keys
   const loose = [];
-  for (const r of requests) {
+  for (const r of rows) {
     const ck = cardIdentity(r);
     if (!ck) { loose.push(r); continue; }
     add(ck, r);
@@ -134,20 +162,45 @@ export function dedupeRequests(requests) {
       cardOfSource.get(s).add(ck);
     }
   }
-  const srcGroup = new Map(); // source identity -> group key, for loose rows
+  // Clusters of loose rows: union-find over source identities, each root
+  // the smallest identity in its cluster.
+  const parent = new Map();
+  const find = (x) => {
+    let root = x;
+    while (parent.get(root) !== root) root = parent.get(root);
+    while (parent.get(x) !== root) { const next = parent.get(x); parent.set(x, root); x = next; }
+    return root;
+  };
+  const union = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra === rb) return;
+    if (ra < rb) parent.set(rb, ra); else parent.set(ra, rb);
+  };
+  let solo = 0;
+  const clustered = [];
   for (const r of loose) {
     const ids = sourceIdentities(r);
-    if (!ids.length) { add(`id:${r.id}`, r); continue; }
-    const cards = new Set();
-    for (const s of ids) for (const k of cardOfSource.get(s) || []) cards.add(k);
-    if (cards.size === 1) { add([...cards][0], r); continue; }
-    if (cards.size > 1) { add(`id:${r.id}`, r); continue; }
-    const k = ids.map((s) => srcGroup.get(s)).find(Boolean) || ids[0];
-    for (const s of ids) if (!srcGroup.has(s)) srcGroup.set(s, k);
-    add(k, r);
+    if (!ids.length) { add(idKey('row', String(r.id ?? ''), solo), r); solo += 1; continue; }
+    for (const s of ids) if (!parent.has(s)) parent.set(s, s);
+    for (const s of ids.slice(1)) union(ids[0], s);
+    clustered.push({ r, ids });
+  }
+  const clusters = new Map(); // root -> { rows, cards }
+  for (const { r, ids } of clustered) {
+    const root = find(ids[0]);
+    if (!clusters.has(root)) clusters.set(root, { rows: [], cards: new Set() });
+    const c = clusters.get(root);
+    c.rows.push(r);
+    for (const s of ids) for (const k of cardOfSource.get(s) || []) c.cards.add(k);
+  }
+  for (const [root, c] of clusters) {
+    if (c.cards.size === 1) { const [k] = c.cards; for (const r of c.rows) add(k, r); continue; }
+    for (const r of c.rows) add(root, r);
+    if (c.cards.size > 1) ambiguousKeys.add(root);
   }
   const out = [];
-  for (const [key, list] of groups) {
+  for (const [key, list] of [...groups].sort((a, b) => cmp(a[0], b[0]))) {
     const stamp = (r) => Math.max(t(r.resolved_at) || 0, t(r.updated_at) || 0, t(r.created_at) || 0);
     const sorted = [...list].sort((a, b) => stamp(b) - stamp(a) || (b.status === 'resolved') - (a.status === 'resolved'));
     const latest = sorted[0];
@@ -168,8 +221,9 @@ export function dedupeRequests(requests) {
       branch: pick('branch') || null,
       assignee: pick('assignee') || null,
       affects: [...new Set(list.flatMap((r) => r.affects))],
-      sources: dedupeSources(list.flatMap((r) => r.sources)),
+      sources: dedupeSources(list.flatMap((r) => r.sources || [])),
       duplicates: list.length - 1,
+      ...(ambiguousKeys.has(key) ? { ambiguous: true } : {}),
     });
   }
   return out;
@@ -178,7 +232,7 @@ export function dedupeRequests(requests) {
 function dedupeSources(list) {
   const seen = new Set();
   return list.filter((s) => {
-    const k = `${s.source}|${s.ref}|${s.url || ''}`;
+    const k = idKey(s?.source ?? null, s?.ref ?? null, s?.url || '');
     if (seen.has(k)) return false;
     seen.add(k);
     return true;

@@ -49,14 +49,28 @@ export class BuildError extends Error {
   constructor(code) { super(CLI_ERRORS[code] || CLI_ERRORS.internal); this.code = CLI_ERRORS[code] ? code : 'internal'; }
 }
 
+export const USAGE = [
+  'usage: build-snapshot.mjs --config <builder.json> --out <snapshot.json> [--no-git] [--now <iso>]',
+  '  --out inside this repository is refused, checked on the real path before the build.',
+  '  The check assumes the folders on that path do not change while the builder runs',
+  '  (a local tool the owner runs); it is not a guard against a concurrent writer.',
+].join('\n');
+
 function args(argv) {
   const out = { git: true };
+  // An option that takes a value needs one; a missing value or another
+  // option in its place is a bad argument (review round 3).
+  const value = (i) => {
+    const v = argv[i];
+    if (typeof v !== 'string' || !v || v.startsWith('--')) throw new BuildError('bad-argument');
+    return v;
+  };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--config') out.config = argv[++i];
-    else if (a === '--out') out.out = argv[++i];
+    if (a === '--config') out.config = value(++i);
+    else if (a === '--out') out.out = value(++i);
     else if (a === '--no-git') out.git = false;
-    else if (a === '--now') out.now = argv[++i];
+    else if (a === '--now') out.now = value(++i);
     else if (a === '--help' || a === '-h') out.help = true;
     else throw new BuildError('bad-argument');
   }
@@ -102,6 +116,10 @@ export function realLocation(p, fs = { lstatSync, realpathSync: realpathSync.nat
 // repository, by lexical path and by real path (so a symlink or junction
 // outside the checkout that points into it is caught). If either real path
 // cannot be resolved, refuse. Returns null when allowed, else an error code.
+// The check runs once, before the build, and the write follows the same
+// path later. The guarantee assumes the folders on that path do not change
+// while the builder runs (review round 3); this is a local CLI the owner
+// runs, not a guard against a concurrent writer (spec "Private data").
 export function outRefusal(root, out, fs) {
   if (isInside(root, out)) return 'out-inside-repo';
   const realRoot = realLocation(root, fs);
@@ -293,7 +311,7 @@ export function runCli(argv, io = { out: (s) => process.stdout.write(s), err: (s
   try {
     const a = args(argv);
     if (a.help || !a.config || !a.out) {
-      io.out('usage: build-snapshot.mjs --config <builder.json> --out <snapshot.json> [--no-git] [--now <iso>]\n');
+      io.out(`${USAGE}\n`);
       return a.help ? 0 : 2;
     }
     const outPath = resolve(a.out);
@@ -317,6 +335,16 @@ export function runCli(argv, io = { out: (s) => process.stdout.write(s), err: (s
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('build-snapshot.mjs')) {
+// Run only when this file is the entry script, compared as whole paths
+// (review round 3: a suffix test also matched another file whose name ends
+// the same way). isInside both ways is path equality, case-insensitive on
+// Windows. A link to this file is followed (Node loads modules by real path).
+export function isEntryScript(argv1, self = fileURLToPath(import.meta.url)) {
+  if (typeof argv1 !== 'string' || argv1 === '') return false;
+  const same = (p) => isInside(self, p) && isInside(p, self);
+  if (same(argv1)) return true;
+  try { return same(realpathSync.native(argv1)); } catch { return false; }
+}
+if (isEntryScript(process.argv[1])) {
   process.exitCode = runCli(process.argv);
 }

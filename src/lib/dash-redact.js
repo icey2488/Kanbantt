@@ -13,12 +13,17 @@
 //   \\host\C$\Users\<name>, \\host\Users\<name>, //host/C$/Users/<name>, //host/Users/<name>
 //   a user name that contains spaces ("C:\Users\Sample Person\x"), quoted or not.
 
-// The user-name segment runs to the next path separator, quote, line break or
-// punctuation that error messages wrap paths in. Spaces are part of the
-// segment (Windows and macOS allow them in account folders), so an unquoted
-// path with no separator after the name redacts to the end of that phrase:
-// over-redaction is the safe direction.
-const SEG = String.raw`[^\\/'"\x60:;,()<>|\r\n\t]+`;
+// The user-name segment runs to the next path separator or line break. Every
+// other character is part of it, including spaces, commas, apostrophes,
+// parentheses and semicolons, which account folder names can contain
+// (review round 3: a name with a comma kept the text after the comma). So a
+// path with no separator after the name redacts to the end of the line, and
+// a closing quote may go with it: over-redaction is the safe direction. One
+// exception keeps a second Windows path on the same line visible to its own
+// rule: the segment stops before the start of another drive path ("C:\" or
+// "C:/"; a Windows folder name cannot contain a colon). A second POSIX or UNC
+// path starts with a separator, so the segment already stops there.
+const SEG = String.raw`(?:(?![A-Za-z]:[\\/])[^\\/\r\n])+`;
 const WIN_HOME = new RegExp(String.raw`([A-Za-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+)${SEG}`, 'gi');
 const POSIX_HOME = new RegExp(String.raw`(/(?:home|Users)/)${SEG}`, 'gi');
 // UNC shares, either slash style, with or without an admin share (C$).

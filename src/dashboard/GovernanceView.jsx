@@ -21,12 +21,16 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
   const feed = feedState(snap, 'governance', now);
   const rep = snap.governance.drift_report;
   const nameOf = (id) => snap.components.find((c) => c.id === id)?.name || id;
+  // Exit 0 with condition lines is a contradiction, never CLEAN (review round 3).
+  const repLabel = !rep ? null
+    : (rep.exit === 0 && rep.conditions.length ? 'contradictory result (exit 0 with conditions)'
+      : (rep.exit_name || (rep.exit === 0 ? 'CLEAN' : rep.exit == null ? 'result unknown' : `exit ${rep.exit}`)));
 
   return (
     <div>
       <Card style={{ marginBottom: 16, display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center' }}>
         <span style={{ fontFamily: F.body, fontSize: 13, color: C.text }}>
-          Drift check: {rep ? <><b>{rep.exit_name || (rep.exit === 0 ? 'CLEAN' : rep.exit == null ? 'result unknown' : `exit ${rep.exit}`)}</b> {rep.at ? <Muted>· ran {ago(rep.at, now)} ago</Muted> : <Muted>· run time unknown</Muted>}
+          Drift check: {rep ? <><b>{repLabel}</b> {rep.at ? <Muted>· ran {ago(rep.at, now)} ago</Muted> : <Muted>· run time unknown</Muted>}
             {/* Enrollment is not evidence: only copies the checker named in this run are verified. */}
             {rep.enrolled.length > 0 && <Muted> · checked {rep.enrolled.filter((k) => rep.covered.includes(k)).length} of {rep.enrolled.length} enrolled copies</Muted>}</> : <Muted>no report in this snapshot</Muted>}
         </span>

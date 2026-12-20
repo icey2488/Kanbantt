@@ -57,15 +57,31 @@ export const MAX_EXIT_CODE = 255;
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isStr = (v) => typeof v === 'string';
-const isIso = (v) => isStr(v) && !Number.isNaN(Date.parse(v));
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
-const blank = (v) => !isStr(v) || !v.trim();
-// The documented decision-timestamp format (spec "Governance"): an ISO 8601
-// date and time with seconds optional and a Z or numeric offset, e.g.
-// 2026-12-01T09:30:00Z. A bare year or a date without a zone is not enough
-// to bind a ratification (review round 2).
-const ISO_DATETIME = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,9})?)?(Z|[+-]([01]\d|2[0-3]):?[0-5]\d)$/;
-export const isIsoDateTime = (v) => isStr(v) && ISO_DATETIME.test(v.trim()) && !Number.isNaN(Date.parse(v.trim()));
+// The one time format (spec "Field types"): an ISO 8601 date and time with
+// seconds optional and a Z or numeric offset, e.g. 2026-12-01T09:30:00Z. A
+// bare year, a date alone or a time without a zone is refused (review round
+// 2 for ratification dates; review round 3 for every time field and the
+// drift checker's `at:`). The calendar fields must also read back unchanged:
+// Date.parse rolls 2026-02-30 over into March, so the day is checked against
+// the month (review round 3).
+const ISO_DATETIME = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$/;
+export function isCalendarDate(y, m, d) {
+  const Y = Number(y);
+  const M = Number(m);
+  const D = Number(d);
+  if (!Number.isInteger(Y) || !Number.isInteger(M) || !Number.isInteger(D) || M < 1 || M > 12 || D < 1 || D > 31) return false;
+  const dt = new Date(0);
+  dt.setUTCFullYear(Y, M - 1, D);
+  return dt.getUTCFullYear() === Y && dt.getUTCMonth() === M - 1 && dt.getUTCDate() === D;
+}
+export function isIsoDateTime(v) {
+  if (!isStr(v)) return false;
+  const s = v.trim();
+  const m = s.match(ISO_DATETIME);
+  return !!m && isCalendarDate(m[1], m[2], m[3]) && !Number.isNaN(Date.parse(s));
+}
+const isIso = isIsoDateTime;
 // Describe an untrusted value for a warning without calling its methods: a
 // JSON object such as {"toString": 1} throws when converted with String()
 // (review round 2: a request status object threw during validation).
@@ -380,7 +396,9 @@ function normSource(x, i, w) {
   }
   const id = isStr(x.id) && x.id ? x.id : `source-${i}`;
   const status = SOURCE_STATUSES.includes(x.status) ? x.status : 'missing';
-  if (x.status && status !== x.status) w.push(`source ${id}: unknown status ${show(x.status)}`);
+  // Any present value that is not a known status warns, falsy ones too
+  // (review round 3: 0 and false became "missing" silently).
+  if (x.status !== undefined && x.status !== null && status !== x.status) w.push(`source ${id}: unknown status ${show(x.status)}`);
   const out = texts(x, ['label', 'error', 'coverage'], `source ${id}`, w);
   return {
     ...out,
@@ -453,6 +471,21 @@ function ident(v, where, w) {
   return isStr(s) && s.trim() ? s.trim() : null;
 }
 
+// The live board's owner-tag ask carries this thread (spec "Request").
+export const OWNER_TAG_THREAD = 'owner-tag';
+// A request row written before the owner-tag thread existed: the live board
+// adapter emitted id "tag:<card>" with the card id and no thread. Such a row
+// is read as the owner-tag thread, so a resolved escalation on the same card
+// (no thread) never closes it (review round 3). Escalation rows keep their
+// implicit no-thread identity. Used by the validator and by dedupeRequests.
+export function requestThread(r) {
+  if (!isObj(r)) return null;
+  const thread = isStr(r.thread) && r.thread.trim() ? r.thread.trim() : null;
+  if (thread) return thread;
+  const card = isStr(r.card_id) || isNum(r.card_id) ? String(r.card_id).trim() : '';
+  return card && r.id === `tag:${card}` ? OWNER_TAG_THREAD : null;
+}
+
 function normRequest(r, w) {
   const where = `request ${r.id}`;
   const kind = REQUEST_KINDS.includes(r.kind) ? r.kind : 'decision';
@@ -464,21 +497,27 @@ function normRequest(r, w) {
   const assignee = isStr(r.assignee) && r.assignee.trim() ? r.assignee.trim() : null;
   const sources = objects(subList(r.sources, `${where}.sources`, w), `${where}.sources`, w)
     .map((s) => ({ ...texts(s, ['url'], `${where}.sources`, w), source: ident(s.source, `${where}.sources.source`, w), ref: ident(s.ref, `${where}.sources.ref`, w) }));
-  return {
-    ...isos(texts(r, ['question', 'recommendation', 'requester', 'doc', 'branch'], where, w), ['created_at', 'updated_at', 'resolved_at', 'deadline'], where, w),
+  const card = ident(r.card_id, `${where}.card_id`, w);
+  const out = {
+    ...isos(texts(r, ['question', 'title', 'recommendation', 'requester', 'doc', 'branch'], where, w), ['created_at', 'updated_at', 'resolved_at', 'deadline'], where, w),
     kind,
     status,
     // A numeric card id is kept as text (review round 2: it was dropped).
-    card_id: ident(r.card_id, `${where}.card_id`, w),
+    card_id: card,
     // Asks on one card with different threads are different asks (spec
     // "Request"): the live board's owner tag is thread "owner-tag", so a
-    // resolved escalation on the same card never closes it.
-    thread: ident(r.thread, `${where}.thread`, w),
+    // resolved escalation on the same card never closes it. A legacy
+    // "tag:<card>" row without a thread is read as that thread.
+    thread: ident(r.thread, `${where}.thread`, w) || requestThread({ id: r.id, card_id: card }),
     options: strList(r.options),
     affects: strList(r.affects),
     sources,
     assignee,
   };
+  // `unblocks` is computed by the reader; a value in the file is ignored
+  // (spec "Request"; review round 3: it was carried through).
+  delete out.unblocks;
+  return out;
 }
 
 function normReview(r, w) {
@@ -549,9 +588,27 @@ function normRepo(r, w) {
 // field must be nonblank after trimming, and the decision date must be an ISO
 // 8601 date-time with a zone (isIsoDateTime). Otherwise it is unknown.
 // `claimed`, `unbound` and `raw` are derived here from the validation result;
-// values of those names in the imported record are discarded, so a view can
-// rely on their types (review round 2: an imported `unbound` object reached
-// .join()).
+// values of those names in the imported record are never trusted as
+// diagnostics, so a view can rely on their types (review round 2: an
+// imported `unbound` object reached .join()).
+//
+// Revalidation keeps the explanation (review round 3: the live overlay and a
+// remembered snapshot run an already-normalized record through here again,
+// and `unbound` disappeared). A record this function produced has status
+// "unknown" with the original claim in `claimed` (a rejected ratification)
+// or `raw` (status text that is not a known status). That claim is read back
+// as the record's status and checked again from the binding fields, exactly
+// like a first-time record; `unbound` and `raw` are always recomputed. This
+// grants nothing a file could not already claim with `status`: a claim of
+// "ratified" still needs every binding field.
+export function recordedApprovalStatus(a) {
+  if (!isObj(a)) return undefined;
+  if (a.status === 'unknown') {
+    if (a.claimed === 'ratified') return 'ratified';
+    if (isStr(a.raw) && a.raw.trim() && !APPROVAL_STATUSES.includes(a.raw)) return a.raw;
+  }
+  return a.status;
+}
 function normApproval(a, doc, w) {
   if (!isObj(a)) return { status: 'unknown' };
   const rest = { ...a };
@@ -559,7 +616,10 @@ function normApproval(a, doc, w) {
   delete rest.unbound;
   delete rest.raw;
   const where = `document ${doc.id}.approval`;
-  const status = APPROVAL_STATUSES.includes(a.status) ? a.status : 'unknown';
+  const recorded = recordedApprovalStatus(a);
+  const status = APPROVAL_STATUSES.includes(recorded) ? recorded : 'unknown';
+  // Any present value that is not a known status warns (review round 3).
+  if (recorded !== undefined && recorded !== null && status !== recorded) w.push(`${where}: unknown status ${show(recorded)}, shown as unknown`);
   const out = {
     ...rest,
     status,
@@ -568,7 +628,7 @@ function normApproval(a, doc, w) {
     at: iso(a.at, `${where}.at`, w) ?? null,
     evidence: ident(a.evidence, `${where}.evidence`, w),
   };
-  if (status !== a.status && isStr(a.status)) out.raw = show(a.status);
+  if (status !== recorded && isStr(recorded)) out.raw = show(recorded);
   if (status === 'ratified') {
     const missing = [];
     const canonRev = isStr(doc.canonical?.revision) ? doc.canonical.revision.trim() : '';
@@ -600,32 +660,50 @@ function normCopy(c, docId, w) {
 // Exit codes are integers 0..255; anything else is unknown (null) with a
 // warning, and the view shows "result unknown" (review round 2).
 function normDriftReport(r, w) {
-  if (!isObj(r)) return undefined;
+  if (r === undefined || r === null) return undefined;
+  // Review round 3: a non-object report was dropped without a word.
+  if (!isObj(r)) { w.push('governance.drift_report is not an object; ignored'); return undefined; }
   let exit = null;
   if (Number.isInteger(r.exit) && r.exit >= 0 && r.exit <= MAX_EXIT_CODE) exit = r.exit;
   else if (r.exit !== undefined && r.exit !== null) w.push(`drift_report.exit ${show(r.exit)} is not an exit code; result unknown`);
+  const conditions = objects(subList(r.conditions, 'drift_report.conditions', w), 'drift_report.conditions', w)
+    .map((c) => texts(c, ['condition', 'copy', 'doc'], 'drift_report.conditions', w));
+  // Clean only when the run exited 0 and reported no condition (review
+  // round 3: exit 0 alongside DRIFT lines read as clean).
+  const clean = r.clean === true && exit === 0 && conditions.length === 0;
+  if (r.clean === true && !clean) w.push('drift_report.clean is true but the exit code or conditions say otherwise; not clean');
   return {
     ...r,
     exit,
     exit_name: txt(r.exit_name, 'drift_report.exit_name', w) ?? null,
     at: iso(r.at, 'drift_report.at', w) ?? null,
-    conditions: objects(subList(r.conditions, 'drift_report.conditions', w), 'drift_report.conditions', w)
-      .map((c) => texts(c, ['condition', 'copy', 'doc'], 'drift_report.conditions', w)),
+    conditions,
     // Copies the checker reported on in this run (observed coverage), and the
     // copies the config enrolled. Distinct lists; neither is a feed topic.
-    covered: strList(r.covered),
-    enrolled: strList(r.enrolled),
-    clean: r.clean === true,
+    covered: strListWarn(r.covered, 'drift_report.covered', w),
+    enrolled: strListWarn(r.enrolled, 'drift_report.enrolled', w),
+    clean,
   };
+}
+
+// strList with a warning when entries were dropped or the value is not a
+// list (review round 3: malformed coverage entries vanished silently).
+function strListWarn(v, where, w) {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) { w.push(`${where} is not a list; ignored`); return []; }
+  const out = strList(v);
+  if (out.length !== v.length) w.push(`${where}: skipped ${v.length - out.length} entr${v.length - out.length === 1 ? 'y' : 'ies'} that are not text`);
+  return out;
 }
 
 function normPointer(p, w) {
   const out = isos(texts(p, ['repo', 'file', 'pinned', 'ratified', 'note'], 'pointer', w), ['last_verified'], 'pointer', w);
   // The view upper-cases and lower-cases the outcome; a missing or non-text
-  // outcome is "verification unavailable" (review round 2: it threw).
+  // outcome is "verification unavailable" (review round 2: it threw). Blank
+  // text is "absent", not "not text" (review round 3).
   let outcome = POINTER_OUTCOME_UNKNOWN;
   if (isStr(p.outcome) && p.outcome.trim()) outcome = p.outcome.trim().toUpperCase();
-  else if (p.outcome !== undefined && p.outcome !== null && p.outcome !== '') w.push(`pointer ${show(out.repo)}: outcome is not text; shown as ${POINTER_OUTCOME_UNKNOWN}`);
+  else if (p.outcome !== undefined && p.outcome !== null && !isStr(p.outcome)) w.push(`pointer ${show(out.repo)}: outcome is not text; shown as ${POINTER_OUTCOME_UNKNOWN}`);
   return { ...out, outcome };
 }
 

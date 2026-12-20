@@ -4,10 +4,12 @@
 // never open a file, a socket or a URL themselves. docs/DASHBOARD-ADAPTERS.md
 // is the spec each adapter follows.
 
-import { normalizeRevision, canonicalHashes, isHashRevision, MAX_EXIT_CODE } from './dash-schema.js';
+import {
+  normalizeRevision, canonicalHashes, isHashRevision, MAX_EXIT_CODE, isIsoDateTime, isCalendarDate, OWNER_TAG_THREAD,
+} from './dash-schema.js';
 
 // One revision rule for the adapter and the reader (review round 2).
-export { normalizeRevision };
+export { normalizeRevision, OWNER_TAG_THREAD };
 
 // ------------------------------------------------------------------ CSV ----
 
@@ -67,16 +69,23 @@ const get = (row, ...names) => {
 // `covered` is observed coverage only: copies the checker itself named in
 // this run. A config's enrolled copies are a separate list and never count as
 // covered (review round 2).
-// `exit_problem` is set when the exit line cannot be trusted (review round 2):
-// 'invalid' (not an integer 0..255), or 'conflict' (two exit lines that
-// disagree). Either is a feed failure in applyDriftReport.
+// `exit_problem` is set when the result cannot be trusted, and is a feed
+// failure in applyDriftReport:
+//   'invalid'   an exit line that is not an integer 0..255 (review round 2);
+//   'conflict'  two exit lines that disagree (review round 2), two run times
+//               that disagree, or exit 0 alongside condition lines (review
+//               round 3: that read as clean).
+// `clean` is true only for exit 0 with no condition line.
+// `at` is set only from a full ISO 8601 date-time with a zone whose calendar
+// fields are real (isIsoDateTime, review round 3): a bare year, a date alone
+// or 2026-02-30 is not a checker time, and the run is then undated.
 export const DRIFT_FAILURE_EXIT = 9; // exit >= 9: the checker itself failed
 
 export function parseDriftReport(text) {
   const conditions = [];
   const covered = new Set();
   const exits = [];
-  let at = null;
+  const times = new Set();
   for (const raw of String(text).split(/\r\n|\r|\n/)) {
     const line = raw.trim();
     const e = line.match(/^exit:\s*(.*)$/i);
@@ -87,7 +96,7 @@ export function parseDriftReport(text) {
       continue;
     }
     const t = line.match(/^(?:at|ran_at|generated_at):\s*(\S+)\s*$/i);
-    if (t) { const p = Date.parse(t[1]); if (!Number.isNaN(p)) at = new Date(p).toISOString(); continue; }
+    if (t) { if (isIsoDateTime(t[1])) times.add(new Date(Date.parse(t[1])).toISOString()); continue; }
     const c = line.match(/^([A-Z_]{4,})\s+(.*)$/);
     if (!c) continue;
     const detail = {};
@@ -109,8 +118,11 @@ export function parseDriftReport(text) {
     if (names.length > 1) problem = 'conflict';
     else exitName = names[0] || null;
   }
+  if (!problem && times.size > 1) problem = 'conflict';
+  if (!problem && exit === 0 && conditions.length) problem = 'conflict';
   if (problem) { exit = null; exitName = null; }
-  return { exit, exit_name: exitName, at, conditions, covered: [...covered], clean: exit === 0, exit_problem: problem };
+  const at = times.size === 1 ? [...times][0] : null;
+  return { exit, exit_name: exitName, at, conditions, covered: [...covered], clean: !problem && exit === 0 && conditions.length === 0, exit_problem: problem };
 }
 
 // Attach a drift-check run to the copies of governance documents.
@@ -125,18 +137,32 @@ export function parseDriftReport(text) {
 //   - A covered copy gets every condition the run reported for it (a copy can
 //     be both DRIFT and PIN_MISMATCH); a covered copy with none is cleared,
 //     including any stored diff from an earlier drifted run.
-//   - last_verified is set to the checker's own run time (report.at) only.
-//     With no run time in the report it is left unchanged: neither the
-//     builder's clock nor a config date is substituted.
+//   - Only a dated run verifies (review round 3). With a valid checker time
+//     (report.at), a named copy takes exactly the conditions this run
+//     reported; one with none is cleared, including its old diff, and
+//     last_verified is set to report.at.
+//   - An undated run (no at:, or one that is not a full ISO date-time with a
+//     zone) verifies nothing: a named copy keeps its old conditions and diff
+//     and gains any condition this run reported (problems are never
+//     dropped), and its last_verified is cleared, so an earlier run's date
+//     never makes it look current. Neither the builder's clock nor a config
+//     date is substituted.
+const DRIFT_PROBLEM_TEXT = {
+  conflict: 'contradictory result: exit lines or run times disagree, or exit 0 with condition lines',
+  invalid: 'exit is not an integer 0..255',
+};
 export function applyDriftReport(documents, report) {
   if (report.exit_problem) {
-    throw new Error(`drift check result unreadable (${report.exit_problem === 'conflict' ? 'contradictory exit lines' : 'exit is not an integer 0..255'}); copies left unchanged`);
+    throw new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT[report.exit_problem] || 'unreadable'}); copies left unchanged`);
   }
   if (!Number.isInteger(report.exit) || report.exit < 0 || report.exit >= DRIFT_FAILURE_EXIT) {
     throw new Error(`drift check did not complete (${report.exit === null || report.exit === undefined ? 'no exit line' : `exit ${report.exit} ${report.exit_name || ''}`.trim()}); copies left unchanged`);
   }
-  const at = report.at || null;
   const conditions = Array.isArray(report.conditions) ? report.conditions : [];
+  if (report.exit === 0 && conditions.length) {
+    throw new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT.conflict}); copies left unchanged`);
+  }
+  const at = isIsoDateTime(report.at) ? new Date(Date.parse(report.at)).toISOString() : null;
   const covered = new Set([...(report.covered || []), ...conditions.map((x) => x.copy).filter(Boolean)]);
   return documents.map((d) => ({
     ...d,
@@ -146,12 +172,25 @@ export function applyDriftReport(documents, report) {
       const hits = conditions.filter((x) => x.copy === key);
       const names = [...new Set(hits.map((h) => h.condition))];
       const missing = names.includes('MISSING_COPY');
+      if (!at) {
+        const kept = [...new Set([c.condition, ...(Array.isArray(c.conditions) ? c.conditions : [])].filter(Boolean))];
+        const all = [...new Set([...kept, ...names])];
+        const out = {
+          ...c,
+          condition: all[0] || null,
+          conditions: all,
+          drift_detail: hits.length ? hits : (c.drift_detail ?? null),
+          last_verified: null,
+        };
+        if (missing) out.present = false;
+        return out;
+      }
       const out = {
         ...c,
         condition: names[0] || null,
         conditions: names,
         drift_detail: hits.length ? hits : null,
-        last_verified: at || c.last_verified,
+        last_verified: at,
       };
       if (!names.length) delete out.diff; // clean now: an old diff is stale
       if (missing) out.present = false;
@@ -229,10 +268,14 @@ function phaseWords(text) {
 //     with no revision is never a retry (it cannot be placed).
 //   - any other seat -> unclassified
 //   - phase: the design-round column means design; otherwise the packet and
-//     subject words (an implementation word wins); otherwise implementation
-//     when a commit hash is recorded; otherwise unknown.
-// Revisions keep their full identity (normalizeRevision); a short hash that
-// abbreviates exactly one longer hash in the log takes its identity.
+//     subject words (an implementation word wins, with or without a Commit
+//     cell: review round 3); otherwise implementation when a commit hash is
+//     recorded; otherwise unknown.
+// Revisions keep their full identity (normalizeRevision). A short hash takes
+// the identity of the one longer hash it abbreviates among rows of the same
+// component (review round 3: never a hash from another component or repo).
+// A short hash that abbreviates two or more stays as written, is ambiguous,
+// and is never a retry; reviewRounds excludes it and marks the phase partial.
 export function reviewRowsFromLog(rows, opts = {}) {
   const lower = (l) => (l || []).map((s) => String(s).toLowerCase());
   const reviewSeats = lower(opts.reviewSeats);
@@ -258,22 +301,38 @@ export function reviewRowsFromLog(rows, opts = {}) {
     const subject = get(r, 'Subject');
     const named = phaseWords(packet) || phaseWords(subject);
     const isDesign = !!designRound || named === 'design';
-    const phase = isDesign ? 'design' : (commit ? 'implementation' : 'unknown');
+    const phase = isDesign ? 'design' : (named === 'implementation' || commit ? 'implementation' : 'unknown');
     // A design revision is the design round label when present; otherwise the
     // commit; otherwise the packet's hash suffix (packets are named per sent
     // revision, so a new packet hash means a new revision).
     const hash = (packet.match(/-([0-9a-f]{6,})$/i) || [])[1] || '';
     const revision = normalizeRevision(isDesign ? (designRound || commit || hash) : (commit || hash));
     const counts = { critical: num(get(r, 'Critical')), high: num(get(r, 'High')), medium: num(get(r, 'Medium')), low: num(get(r, 'Low')) };
-    parsed.push({ r, index, seat, s, at, verdict, packet, subject, phase, revision, counts, isReviewSeat });
+    const component = componentFor(packet, subject);
+    parsed.push({ r, index, seat, s, at, verdict, packet, subject, phase, revision, counts, isReviewSeat, component });
   });
-  const { map: canon } = canonicalHashes(parsed.map((p) => p.revision));
-  const ident = (rev) => (isHashRevision(rev) ? canon.get(rev.toLowerCase()) || rev : rev);
+  // Short hashes resolve within one component only (rows with no component
+  // form their own pool).
+  const pools = new Map();
+  for (const p of parsed) {
+    const k = p.component ?? null;
+    if (!pools.has(k)) pools.set(k, []);
+    pools.get(k).push(p.revision);
+  }
+  const canonByPool = new Map([...pools].map(([k, revs]) => [k, canonicalHashes(revs)]));
+  const ident = (rev, component) => {
+    if (!isHashRevision(rev)) return { rev, ambiguous: false };
+    const { map, ambiguous } = canonByPool.get(component ?? null);
+    const h = rev.toLowerCase();
+    if (ambiguous.has(h)) return { rev, ambiguous: true };
+    return { rev: map.get(h) || rev, ambiguous: false };
+  };
   // Pass 2: classify, in log order.
   const seen = new Set();
   return parsed.map((p) => {
     const artifact = artifactOf(p.packet, get(p.r, 'Artifact', 'Artifact ID', 'Doc ID'));
-    const revision = p.revision ? ident(p.revision) : null;
+    const resolved = p.revision ? ident(p.revision, p.component) : { rev: null, ambiguous: false };
+    const revision = resolved.rev;
     let kind;
     let reason;
     if (ownerSeats.includes(p.s)) kind = 'owner';
@@ -284,8 +343,10 @@ export function reviewRowsFromLog(rows, opts = {}) {
     else {
       const hasCounts = Object.values(p.counts).some((n) => n !== null);
       kind = classifyVerdict(p.verdict, { hasCounts });
-      if (kind === 'review' && revision) {
-        const key = `${artifact}|${p.phase}|${revision}|${p.s}`;
+      // An ambiguous short hash could name either commit, so it is never a
+      // retry of anything (review round 3).
+      if (kind === 'review' && revision && !resolved.ambiguous) {
+        const key = JSON.stringify([p.component ?? null, artifact, p.phase, revision, p.s]);
         if (seen.has(key)) kind = 'retry';
         seen.add(key);
       }
@@ -294,7 +355,7 @@ export function reviewRowsFromLog(rows, opts = {}) {
       // Row position keeps ids unique when one seat has two rows on one date.
       id: `${get(p.r, 'Task ID') || p.packet || 'row'}|${p.seat}|${get(p.r, 'Date', 'Timestamp')}|${p.index}`,
       at: p.at,
-      component: componentFor(p.packet, p.subject),
+      component: p.component,
       artifact, packet: p.packet, revision, seat: p.seat, model: get(p.r, 'Model'), phase: p.phase, kind, verdict: p.verdict,
       ...(reason ? { reason } : {}),
       round: get(p.r, 'Round') || null,
@@ -430,8 +491,9 @@ export function requestsFromStatusLines(rows, opts = {}) {
 // escalation's resolution never merges with it or closes it (spec "Request").
 // Sources name the card and the signal (`<card>#escalation`,
 // `<card>#owner-tag`) for the same reason.
+// OWNER_TAG_THREAD is defined beside the validator (dash-schema.js), which
+// also reads a legacy "tag:<card>" row without a thread as that thread.
 const ESC_RESOLVED = ['approved', 'denied', 'resolved'];
-export const OWNER_TAG_THREAD = 'owner-tag';
 export function requestsFromBoard(cards, { ownerTag = 'needs-me', owner = 'me', componentFor = () => null } = {}) {
   const out = [];
   const tag = String(ownerTag || '').toLowerCase();
@@ -522,9 +584,10 @@ export function zoneOffset(zone, y, mo, d) {
 export function toIso(v, zone = 'America/Los_Angeles') {
   if (!v) return null;
   const text = String(v).trim();
+  // Text with its own zone must be a full, real ISO date-time (review round
+  // 3: Date.parse rolled 2026-02-30 into March).
   if (/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:?\d{2})$/.test(text)) {
-    const p = Date.parse(text);
-    return Number.isNaN(p) ? null : new Date(p).toISOString();
+    return isIsoDateTime(text) ? new Date(Date.parse(text)).toISOString() : null;
   }
   let y; let mo; let d; let h; let mi; let sec;
   let m = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?(?:\s*(?:PT|PST|PDT))?$/i);
@@ -534,6 +597,8 @@ export function toIso(v, zone = 'America/Los_Angeles') {
     if (!m) return null;
     [, mo, d, y, h = '12', mi = '00', sec = '00'] = m;
   }
+  // The day must exist in its month and the clock must be a real time.
+  if (!isCalendarDate(y, mo, d) || Number(h) > 23 || Number(mi) > 59 || Number(sec || 0) > 59) return null;
   const off = /^[+-]\d{2}:\d{2}$/.test(zone) ? zone : zoneOffset(zone, y, mo, d);
   const iso = `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}T${String(h).padStart(2, '0')}:${mi}:${sec || '00'}${off}`;
   const p = Date.parse(iso);
