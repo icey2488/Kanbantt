@@ -199,7 +199,10 @@ export function demoSnapshot(revision = 1, now = Date.now()) {
       },
     ],
     governance: {
-      drift_report: { at: at(-1 * H), exit: 1, exit_name: 'DRIFT', conditions: [], clean: false, source: 'demo-drift' },
+      drift_report: {
+        at: at(-1 * H), exit: 1, exit_name: 'DRIFT', clean: false, source: 'demo-drift',
+        conditions: [{ condition: 'DRIFT', copy: 'orchard-ui:docs/POLICY.md' }, { condition: 'MISSING_COPY', copy: 'orchard-ui:docs/API-CONTRACT.md' }],
+      },
       documents: [
         {
           id: 'DOC-POLICY', title: 'Job policy', canonical: { repo: 'orchard-docs', path: 'POLICY.md', revision: 'abc1234' },

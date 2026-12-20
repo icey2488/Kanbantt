@@ -95,7 +95,9 @@ const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').tr
 //   - card identity: card_id plus thread. A board escalation and a status-log
 //     row about the same card share it. A different thread on the same card
 //     ("owner-tag") is a different ask; a legacy "tag:<card>" row without a
-//     thread is the owner-tag thread (requestThread).
+//     thread is the owner-tag thread (requestThread). A numeric thread is
+//     the same thread as its text (normalizeThread, the validator's rule;
+//     review round 4).
 //   - source identities: each source + ref the row was read from.
 // Every key is the JSON encoding of the full field tuple (review round 3:
 // joining fields with ":" or "#" let "a:b"+"c" and "a"+"b:c" collide and
@@ -533,13 +535,33 @@ export function governanceRows(snap, now = Date.now(), { verifyHours = 168 } = {
       if (conds.has('STALENESS')) cf.add('stale');
       if (conds.has('PIN_MISMATCH') || (c.pinned_revision && d.canonical?.revision && c.pinned_revision !== d.canonical.revision)) cf.add('pin behind');
       if (conds.has('HEADER_UNPARSEABLE')) cf.add('header unparseable');
+      // "In step" needs current evidence (review round 4): a dated check in
+      // the window that is not older than the newest evidence applied to the
+      // copy. previous_verified is history only and never verifies.
       const ver = t(c.last_verified);
-      if (!ok(ver) || now - ver > verifyHours * HOUR) cf.add('unverified');
+      const evidence = t(c.evidence_at);
+      if (!ok(ver) || now - ver > verifyHours * HOUR || (ok(evidence) && evidence > ver)) cf.add('unverified');
       return { ...c, flags: [...cf] };
     });
     for (const c of copies) if (c.required !== false) for (const f of c.flags) flags.add(f);
     return { ...d, copies, flags: [...flags] };
   });
+}
+
+// The drift report's shown label, from the validated outcome only (review
+// round 4: the view showed an imported exit_name, and CLEAN followed an
+// imported `clean`). The imported exit_name is never shown as the label.
+export function driftReportLabel(rep) {
+  if (!rep) return null;
+  const names = [...new Set((rep.conditions || []).map((c) => c.condition))];
+  switch (rep.outcome) {
+    case 'clean': return 'CLEAN';
+    case 'unreadable': return `result unreadable (${rep.problem || 'malformed report'})`;
+    case 'contradictory': return 'contradictory result (exit 0 with conditions)';
+    case 'failed': return `checker failed (exit ${rep.exit})`;
+    case 'conditions': return names.length ? `exit ${rep.exit}: ${names.join(', ')}` : `exit ${rep.exit} (no condition lines)`;
+    default: return 'result unknown';
+  }
 }
 
 export function pointerRows(snap, now = Date.now(), { verifyHours = 168 } = {}) {

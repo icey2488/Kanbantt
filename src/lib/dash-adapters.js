@@ -6,10 +6,11 @@
 
 import {
   normalizeRevision, canonicalHashes, isHashRevision, MAX_EXIT_CODE, isIsoDateTime, isCalendarDate, OWNER_TAG_THREAD,
+  DRIFT_FAILURE_EXIT,
 } from './dash-schema.js';
 
 // One revision rule for the adapter and the reader (review round 2).
-export { normalizeRevision, OWNER_TAG_THREAD };
+export { normalizeRevision, OWNER_TAG_THREAD, DRIFT_FAILURE_EXIT };
 
 // ------------------------------------------------------------------ CSV ----
 
@@ -72,20 +73,32 @@ const get = (row, ...names) => {
 // `exit_problem` is set when the result cannot be trusted, and is a feed
 // failure in applyDriftReport:
 //   'invalid'   an exit line that is not an integer 0..255 (review round 2);
+//   'time'      a run-time line (at:, ran_at:, generated_at:) whose value is
+//               not a drift time (isDriftTime) (review round 4: one valid
+//               time beside a malformed one was accepted);
 //   'conflict'  two exit lines that disagree (review round 2), two run times
 //               that disagree, or exit 0 alongside condition lines (review
 //               round 3: that read as clean).
 // `clean` is true only for exit 0 with no condition line.
-// `at` is set only from a full ISO 8601 date-time with a zone whose calendar
-// fields are real (isIsoDateTime, review round 3): a bare year, a date alone
-// or 2026-02-30 is not a checker time, and the run is then undated.
-export const DRIFT_FAILURE_EXIT = 9; // exit >= 9: the checker itself failed
+// `at` is set only when every run-time line is a drift time and they all
+// name the same instant. A report with no run-time line is undated.
+
+// A drift time: a full ISO 8601 date-time with a zone whose calendar fields
+// are real (isIsoDateTime, review round 3), with at most millisecond
+// precision. The wire format stops at milliseconds because that is the
+// precision times are compared at (review round 4: two different
+// sub-millisecond times compared as equal), so a longer fraction is refused
+// rather than silently rounded.
+export function isDriftTime(v) {
+  return isIsoDateTime(v) && !/\.\d{4,}/.test(String(v));
+}
 
 export function parseDriftReport(text) {
   const conditions = [];
   const covered = new Set();
   const exits = [];
   const times = new Set();
+  let badTime = false;
   for (const raw of String(text).split(/\r\n|\r|\n/)) {
     const line = raw.trim();
     const e = line.match(/^exit:\s*(.*)$/i);
@@ -95,8 +108,14 @@ export function parseDriftReport(text) {
       exits.push(m && code <= MAX_EXIT_CODE ? { exit: code, name: m[2] ? m[2].toUpperCase() : null } : { invalid: true });
       continue;
     }
-    const t = line.match(/^(?:at|ran_at|generated_at):\s*(\S+)\s*$/i);
-    if (t) { if (isIsoDateTime(t[1])) times.add(new Date(Date.parse(t[1])).toISOString()); continue; }
+    // Every run-time line is validated, whatever follows the colon.
+    const t = line.match(/^(?:at|ran_at|generated_at):(.*)$/i);
+    if (t) {
+      const v = t[1].trim();
+      if (isDriftTime(v)) times.add(new Date(Date.parse(v)).toISOString());
+      else badTime = true;
+      continue;
+    }
     const c = line.match(/^([A-Z_]{4,})\s+(.*)$/);
     if (!c) continue;
     const detail = {};
@@ -111,6 +130,7 @@ export function parseDriftReport(text) {
   let exitName = null;
   let problem = null;
   if (exits.some((x) => x.invalid)) problem = 'invalid';
+  else if (badTime) problem = 'time';
   else if (new Set(exits.map((x) => x.exit)).size > 1) problem = 'conflict';
   else if (exits.length) {
     exit = exits[0].exit;
@@ -121,7 +141,7 @@ export function parseDriftReport(text) {
   if (!problem && times.size > 1) problem = 'conflict';
   if (!problem && exit === 0 && conditions.length) problem = 'conflict';
   if (problem) { exit = null; exitName = null; }
-  const at = times.size === 1 ? [...times][0] : null;
+  const at = !badTime && times.size === 1 ? [...times][0] : null;
   return { exit, exit_name: exitName, at, conditions, covered: [...covered], clean: !problem && exit === 0 && conditions.length === 0, exit_problem: problem };
 }
 
@@ -141,17 +161,34 @@ export function parseDriftReport(text) {
 //     (report.at), a named copy takes exactly the conditions this run
 //     reported; one with none is cleared, including its old diff, and
 //     last_verified is set to report.at.
-//   - An undated run (no at:, or one that is not a full ISO date-time with a
-//     zone) verifies nothing: a named copy keeps its old conditions and diff
-//     and gains any condition this run reported (problems are never
-//     dropped), and its last_verified is cleared, so an earlier run's date
-//     never makes it look current. Neither the builder's clock nor a config
-//     date is substituted.
+//   - An undated run (no run-time line at all) verifies nothing: a named
+//     copy keeps its old conditions and diff and gains any condition this
+//     run reported (problems are never dropped). Its last_verified is
+//     cleared, so an earlier run's date never makes it look current, and
+//     the earlier valid check time moves to previous_verified, kept as
+//     history only (review round 4). Neither the builder's clock nor a
+//     config date is substituted. A run-time line that is present but not a
+//     drift time is a feed failure (exit_problem 'time'), not an undated run.
+//   - Evidence never goes backwards (review round 4: a December 16 CHECKED
+//     cleared a December 18 DRIFT, its diff and its last_verified). Each copy
+//     keeps evidence_at, the time of the newest dated evidence applied to it
+//     (else its last_verified or previous_verified, for a copy written before
+//     evidence_at existed). A dated run older than that is ignored for that
+//     copy: nothing on the copy changes, and the copy key is recorded in
+//     opts.ignored (when given) and a warning in opts.warnings (when given).
+//     A run at the same instant is applied.
 const DRIFT_PROBLEM_TEXT = {
   conflict: 'contradictory result: exit lines or run times disagree, or exit 0 with condition lines',
   invalid: 'exit is not an integer 0..255',
+  time: 'a run-time line is not a full ISO 8601 date-time with a zone, to at most milliseconds',
 };
-export function applyDriftReport(documents, report) {
+const ms = (v) => (isIsoDateTime(v) ? Date.parse(v) : NaN);
+// The newest evidence time already applied to a copy, or NaN when none.
+export function copyEvidenceTime(c) {
+  const times = [c.evidence_at, c.last_verified, c.previous_verified].map(ms).filter(Number.isFinite);
+  return times.length ? Math.max(...times) : NaN;
+}
+export function applyDriftReport(documents, report, opts = {}) {
   if (report.exit_problem) {
     throw new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT[report.exit_problem] || 'unreadable'}); copies left unchanged`);
   }
@@ -162,8 +199,15 @@ export function applyDriftReport(documents, report) {
   if (report.exit === 0 && conditions.length) {
     throw new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT.conflict}); copies left unchanged`);
   }
-  const at = isIsoDateTime(report.at) ? new Date(Date.parse(report.at)).toISOString() : null;
+  // A hand-made report object follows the same time rule as the text.
+  if (report.at !== undefined && report.at !== null && !isDriftTime(report.at)) {
+    throw new Error(`drift check result unreadable (${DRIFT_PROBLEM_TEXT.time}); copies left unchanged`);
+  }
+  const at = report.at ? new Date(Date.parse(report.at)).toISOString() : null;
+  const atMs = at ? Date.parse(at) : NaN;
   const covered = new Set([...(report.covered || []), ...conditions.map((x) => x.copy).filter(Boolean)]);
+  const ignored = Array.isArray(opts.ignored) ? opts.ignored : null;
+  const warnings = Array.isArray(opts.warnings) ? opts.warnings : null;
   return documents.map((d) => ({
     ...d,
     copies: (d.copies || []).map((c) => {
@@ -175,6 +219,7 @@ export function applyDriftReport(documents, report) {
       if (!at) {
         const kept = [...new Set([c.condition, ...(Array.isArray(c.conditions) ? c.conditions : [])].filter(Boolean))];
         const all = [...new Set([...kept, ...names])];
+        const previous = isIsoDateTime(c.last_verified) ? c.last_verified : (isIsoDateTime(c.previous_verified) ? c.previous_verified : null);
         const out = {
           ...c,
           condition: all[0] || null,
@@ -182,8 +227,15 @@ export function applyDriftReport(documents, report) {
           drift_detail: hits.length ? hits : (c.drift_detail ?? null),
           last_verified: null,
         };
+        if (previous) out.previous_verified = previous; else delete out.previous_verified;
         if (missing) out.present = false;
         return out;
+      }
+      const prior = copyEvidenceTime(c);
+      if (Number.isFinite(prior) && atMs < prior) {
+        if (ignored) ignored.push(key);
+        if (warnings) warnings.push(`copy ${key}: drift result from ${at} is older than the evidence already applied (${new Date(prior).toISOString()}); ignored`);
+        return c;
       }
       const out = {
         ...c,
@@ -191,7 +243,9 @@ export function applyDriftReport(documents, report) {
         conditions: names,
         drift_detail: hits.length ? hits : null,
         last_verified: at,
+        evidence_at: at,
       };
+      delete out.previous_verified; // current evidence replaces the history
       if (!names.length) delete out.diff; // clean now: an old diff is stale
       if (missing) out.present = false;
       else if (c.present === false) delete out.present; // the run saw it
@@ -241,8 +295,9 @@ export function artifactOf(packet, explicit) {
 }
 
 // Packet and subject words that mark a phase. Whole words only (review round
-// 2: /design/ matched "redesign" and "design-system-impl"); an
-// implementation word wins over a design word in the same name.
+// 2: /design/ matched "redesign" and "design-system-impl"); within one text,
+// an implementation word wins over a design word. Across the two texts the
+// packet name comes first (see reviewRowsFromLog).
 const words = (s) => String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 const IMPL_WORDS = ['impl', 'implementation', 'code'];
 function phaseWords(text) {
@@ -267,10 +322,14 @@ function phaseWords(text) {
 //     same seat already reviewed the same artifact + phase + revision. A row
 //     with no revision is never a retry (it cannot be placed).
 //   - any other seat -> unclassified
-//   - phase: the design-round column means design; otherwise the packet and
-//     subject words (an implementation word wins, with or without a Commit
-//     cell: review round 3); otherwise implementation when a commit hash is
-//     recorded; otherwise unknown.
+//   - phase: the design-round column means design; otherwise the packet
+//     name's phase words; only when the packet name has none, the subject's
+//     phase words (within one text an implementation word wins over a
+//     design word, with or without a Commit cell: review round 3). So a
+//     design word in the packet name wins over "Code review" in the subject
+//     (review round 4 asked that the docs, packet and code agree on this).
+//     Otherwise implementation when a commit hash is recorded; otherwise
+//     unknown.
 // Revisions keep their full identity (normalizeRevision). A short hash takes
 // the identity of the one longer hash it abbreviates among rows of the same
 // component (review round 3: never a hash from another component or repo).

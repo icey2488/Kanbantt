@@ -478,12 +478,27 @@ export const OWNER_TAG_THREAD = 'owner-tag';
 // is read as the owner-tag thread, so a resolved escalation on the same card
 // (no thread) never closes it (review round 3). Escalation rows keep their
 // implicit no-thread identity. Used by the validator and by dedupeRequests.
+//
+// One normalization for a thread value on every path (review round 4: the
+// validator kept a numeric thread 7 as "7" while the raw path ignored it, so
+// raw deduplication merged an open thread-7 ask with a threadless ask on the
+// same card): trimmed text, or a finite number as text; anything else, or
+// blank, is no thread.
+export function normalizeThread(v) {
+  if (isNum(v)) return String(v);
+  return isStr(v) && v.trim() ? v.trim() : null;
+}
 export function requestThread(r) {
   if (!isObj(r)) return null;
-  const thread = isStr(r.thread) && r.thread.trim() ? r.thread.trim() : null;
+  const thread = normalizeThread(r.thread);
   if (thread) return thread;
   const card = isStr(r.card_id) || isNum(r.card_id) ? String(r.card_id).trim() : '';
   return card && r.id === `tag:${card}` ? OWNER_TAG_THREAD : null;
+}
+
+function threadOf(r, card, where, w) {
+  if (r.thread !== undefined && r.thread !== null && !isStr(r.thread) && !isNum(r.thread)) w.push(`${where}.thread is not text; ignored`);
+  return requestThread({ id: r.id, card_id: card, thread: r.thread });
 }
 
 function normRequest(r, w) {
@@ -507,8 +522,10 @@ function normRequest(r, w) {
     // Asks on one card with different threads are different asks (spec
     // "Request"): the live board's owner tag is thread "owner-tag", so a
     // resolved escalation on the same card never closes it. A legacy
-    // "tag:<card>" row without a thread is read as that thread.
-    thread: ident(r.thread, `${where}.thread`, w) || requestThread({ id: r.id, card_id: card }),
+    // "tag:<card>" row without a thread is read as that thread. The same
+    // requestThread/normalizeThread rule runs on raw rows in dedupeRequests
+    // (review round 4).
+    thread: threadOf(r, card, where, w),
     options: strList(r.options),
     affects: strList(r.affects),
     sources,
@@ -592,22 +609,40 @@ function normRepo(r, w) {
 // diagnostics, so a view can rely on their types (review round 2: an
 // imported `unbound` object reached .join()).
 //
+// Status comes only from the record's own `status` (review round 4: an
+// explicit "unknown" became ratified when an imported `claimed: "ratified"`
+// sat beside complete binding fields). Ratified is shown only when the
+// record's own status is "ratified" and it binds. An explicit "unknown"
+// stays unknown whatever `claimed` says.
+//
 // Revalidation keeps the explanation (review round 3: the live overlay and a
 // remembered snapshot run an already-normalized record through here again,
 // and `unbound` disappeared). A record this function produced has status
 // "unknown" with the original claim in `claimed` (a rejected ratification)
-// or `raw` (status text that is not a known status). That claim is read back
-// as the record's status and checked again from the binding fields, exactly
-// like a first-time record; `unbound` and `raw` are always recomputed. This
-// grants nothing a file could not already claim with `status`: a claim of
-// "ratified" still needs every binding field.
+// or `raw` (status text that is not a known status).
+//   - `raw` text that is not a known status is read back as the recorded
+//     status text, so it is shown again as unknown with the same `raw`. It
+//     can never become a known status (a known value is not read back).
+//   - `claimed: "ratified"` on an "unknown" record is kept only as the
+//     explanation; it never changes the status. `unbound` is recomputed from
+//     the record's binding fields, so an empty `unbound` means every binding
+//     field is present while the approval stays unknown.
+// `unbound` and `raw` are always recomputed, never taken from the file.
 export function recordedApprovalStatus(a) {
   if (!isObj(a)) return undefined;
-  if (a.status === 'unknown') {
-    if (a.claimed === 'ratified') return 'ratified';
-    if (isStr(a.raw) && a.raw.trim() && !APPROVAL_STATUSES.includes(a.raw)) return a.raw;
-  }
+  if (a.status === 'unknown' && isStr(a.raw) && a.raw.trim() && !APPROVAL_STATUSES.includes(a.raw)) return a.raw;
   return a.status;
+}
+// Binding fields a ratification needs that this record lacks (spec
+// "Governance"): an empty list means the record binds.
+function unboundFields(out, doc) {
+  const missing = [];
+  const canonRev = isStr(doc.canonical?.revision) ? doc.canonical.revision.trim() : '';
+  if (out.document_id !== doc.id) missing.push('document id');
+  if (!canonRev || out.revision !== canonRev) missing.push('exact revision');
+  if (!isIsoDateTime(out.at)) missing.push('decision date');
+  if (!out.evidence) missing.push('evidence reference');
+  return missing;
 }
 function normApproval(a, doc, w) {
   if (!isObj(a)) return { status: 'unknown' };
@@ -630,16 +665,17 @@ function normApproval(a, doc, w) {
   };
   if (status !== recorded && isStr(recorded)) out.raw = show(recorded);
   if (status === 'ratified') {
-    const missing = [];
-    const canonRev = isStr(doc.canonical?.revision) ? doc.canonical.revision.trim() : '';
-    if (out.document_id !== doc.id) missing.push('document id');
-    if (!canonRev || out.revision !== canonRev) missing.push('exact revision');
-    if (!isIsoDateTime(out.at)) missing.push('decision date');
-    if (!out.evidence) missing.push('evidence reference');
+    const missing = unboundFields(out, doc);
     if (missing.length) {
       w.push(`document ${doc.id}: ratification is not bound to ${missing.join(', ')}; shown as unknown`);
       return { ...out, status: 'unknown', claimed: 'ratified', unbound: missing };
     }
+  } else if (status === 'unknown' && a.status === 'unknown' && a.claimed === 'ratified') {
+    // An earlier reading rejected a ratification claim. The claim stays as
+    // the explanation only; the status stays unknown (review round 4).
+    const missing = unboundFields(out, doc);
+    if (!missing.length) w.push(`document ${doc.id}: approval status is unknown; a ratification claim beside it is not a ratification`);
+    return { ...out, claimed: 'ratified', unbound: missing };
   }
   return out;
 }
@@ -648,8 +684,13 @@ function normCopy(c, docId, w) {
   const where = `document ${docId} copy`;
   let diff = c.diff;
   if (diff !== undefined && diff !== null && !isStr(diff)) { w.push(`${where}: diff is not text; ignored`); diff = null; }
+  // last_verified: the current dated check. previous_verified: the last valid
+  // check time kept as history when the newest result was undated (review
+  // round 4); never current verification. evidence_at: the time of the
+  // newest drift evidence applied to the copy; an older report is ignored
+  // for it (review round 4).
   return {
-    ...isos(texts(c, ['repo', 'path', 'pinned_revision', 'current_revision', 'condition'], where, w), ['last_verified'], where, w),
+    ...isos(texts(c, ['repo', 'path', 'pinned_revision', 'current_revision', 'condition'], where, w), ['last_verified', 'previous_verified', 'evidence_at'], where, w),
     conditions: strList(c.conditions),
     diff,
     required: c.required === false ? false : (c.required === true ? true : undefined),
@@ -659,6 +700,29 @@ function normCopy(c, docId, w) {
 
 // Exit codes are integers 0..255; anything else is unknown (null) with a
 // warning, and the view shows "result unknown" (review round 2).
+//
+// `outcome` and `clean` are derived here from the validated fields, never
+// taken from the file (review round 4: a report with exit 0, clean: true and
+// a malformed conditions entry kept clean: true after the entry was dropped,
+// and the view showed an imported exit_name beside it):
+//   'unreadable'    conditions is not a list, or an entry is not an object
+//                   with a nonblank text `condition` (and text `copy`/`doc`
+//                   when present), or the file carries a parser
+//                   exit_problem. `problem` says which.
+//   'unknown'       no usable exit code.
+//   'contradictory' exit 0 with condition entries (review round 3).
+//   'clean'         exit 0 and no condition entry.
+//   'failed'        exit 9 or higher: the checker itself failed.
+//   'conditions'    exit 1..8.
+// `clean` is true only for outcome 'clean'. The imported `exit_name` is kept
+// as text but is never the shown label (driftReportLabel in dash-derive.js).
+export const DRIFT_OUTCOMES = ['clean', 'conditions', 'failed', 'contradictory', 'unreadable', 'unknown'];
+// exit >= 9: the checker itself failed (docs/DASHBOARD-ADAPTERS.md, "Drift
+// check"). One constant for the adapter and the reader.
+export const DRIFT_FAILURE_EXIT = 9;
+const isCondition = (c) => isObj(c) && isStr(c.condition) && c.condition.trim() !== ''
+  && (c.copy === undefined || c.copy === null || isStr(c.copy))
+  && (c.doc === undefined || c.doc === null || isStr(c.doc));
 function normDriftReport(r, w) {
   if (r === undefined || r === null) return undefined;
   // Review round 3: a non-object report was dropped without a word.
@@ -666,13 +730,25 @@ function normDriftReport(r, w) {
   let exit = null;
   if (Number.isInteger(r.exit) && r.exit >= 0 && r.exit <= MAX_EXIT_CODE) exit = r.exit;
   else if (r.exit !== undefined && r.exit !== null) w.push(`drift_report.exit ${show(r.exit)} is not an exit code; result unknown`);
-  const conditions = objects(subList(r.conditions, 'drift_report.conditions', w), 'drift_report.conditions', w)
-    .map((c) => texts(c, ['condition', 'copy', 'doc'], 'drift_report.conditions', w));
-  // Clean only when the run exited 0 and reported no condition (review
-  // round 3: exit 0 alongside DRIFT lines read as clean).
-  const clean = r.clean === true && exit === 0 && conditions.length === 0;
+  let problem = null;
+  let conditions = [];
+  if (r.conditions !== undefined && r.conditions !== null && !Array.isArray(r.conditions)) problem = 'conditions is not a list';
+  else if (Array.isArray(r.conditions)) {
+    conditions = r.conditions.filter(isCondition).map((c) => ({ ...c, condition: c.condition.trim() }));
+    const bad = r.conditions.length - conditions.length;
+    if (bad) problem = `${bad} malformed condition entr${bad === 1 ? 'y' : 'ies'}`;
+  }
+  if (!problem && r.exit_problem !== undefined && r.exit_problem !== null && r.exit_problem !== false) problem = `the checker result was marked unreadable (${show(r.exit_problem)})`;
+  let outcome;
+  if (problem) outcome = 'unreadable';
+  else if (exit === null) outcome = 'unknown';
+  else if (exit === 0) outcome = conditions.length ? 'contradictory' : 'clean';
+  else outcome = exit >= DRIFT_FAILURE_EXIT ? 'failed' : 'conditions';
+  if (problem) w.push(`drift_report: ${problem}; result unreadable, not clean`);
+  const clean = outcome === 'clean';
+  // Review round 3: exit 0 alongside DRIFT lines read as clean.
   if (r.clean === true && !clean) w.push('drift_report.clean is true but the exit code or conditions say otherwise; not clean');
-  return {
+  const out = {
     ...r,
     exit,
     exit_name: txt(r.exit_name, 'drift_report.exit_name', w) ?? null,
@@ -682,8 +758,16 @@ function normDriftReport(r, w) {
     // copies the config enrolled. Distinct lists; neither is a feed topic.
     covered: strListWarn(r.covered, 'drift_report.covered', w),
     enrolled: strListWarn(r.enrolled, 'drift_report.enrolled', w),
+    // Copies whose newer evidence was kept because this run was older
+    // (review round 4; dash-adapters.js applyDriftReport).
+    ignored: strListWarn(r.ignored, 'drift_report.ignored', w),
     clean,
+    outcome,
+    problem,
   };
+  delete out.exit_problem;
+  if (out.ignored.length) w.push(`drift_report: this run is older than evidence already applied for ${out.ignored.length} cop${out.ignored.length === 1 ? 'y' : 'ies'}; the newer result was kept`);
+  return out;
 }
 
 // strList with a warning when entries were dropped or the value is not a

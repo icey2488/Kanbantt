@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useTheme, F, useNarrow } from '../theme.js';
-import { governanceRows, pointerRows, feedState } from '../lib/dash-derive.js';
+import { governanceRows, pointerRows, feedState, driftReportLabel } from '../lib/dash-derive.js';
 import { Section, Pill, Card, Empty, Muted } from './ui.jsx';
 import { fmtDate, ago } from './format.js';
 
@@ -21,10 +21,9 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
   const feed = feedState(snap, 'governance', now);
   const rep = snap.governance.drift_report;
   const nameOf = (id) => snap.components.find((c) => c.id === id)?.name || id;
-  // Exit 0 with condition lines is a contradiction, never CLEAN (review round 3).
-  const repLabel = !rep ? null
-    : (rep.exit === 0 && rep.conditions.length ? 'contradictory result (exit 0 with conditions)'
-      : (rep.exit_name || (rep.exit === 0 ? 'CLEAN' : rep.exit == null ? 'result unknown' : `exit ${rep.exit}`)));
+  // The label comes from the validated outcome, never from an imported
+  // exit_name or clean (review round 4).
+  const repLabel = driftReportLabel(rep);
 
   return (
     <div>
@@ -32,7 +31,8 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
         <span style={{ fontFamily: F.body, fontSize: 13, color: C.text }}>
           Drift check: {rep ? <><b>{repLabel}</b> {rep.at ? <Muted>· ran {ago(rep.at, now)} ago</Muted> : <Muted>· run time unknown</Muted>}
             {/* Enrollment is not evidence: only copies the checker named in this run are verified. */}
-            {rep.enrolled.length > 0 && <Muted> · checked {rep.enrolled.filter((k) => rep.covered.includes(k)).length} of {rep.enrolled.length} enrolled copies</Muted>}</> : <Muted>no report in this snapshot</Muted>}
+            {rep.enrolled.length > 0 && <Muted> · checked {rep.enrolled.filter((k) => rep.covered.includes(k)).length} of {rep.enrolled.length} enrolled copies</Muted>}
+            {rep.ignored.length > 0 && <Muted> · older than newer evidence for {rep.ignored.length} {rep.ignored.length === 1 ? 'copy' : 'copies'} (kept the newer result)</Muted>}</> : <Muted>no report in this snapshot</Muted>}
         </span>
         <Pill tone={feed.state === 'ok' ? 'ok' : 'warn'}>governance feed {feed.state}</Pill>
         <Muted>Copies are never synced from here. Approval shows only what was recorded.</Muted>
@@ -57,7 +57,7 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
             </div>
             {d.approval.status === 'ratified' && <div style={{ marginTop: 6 }}><Muted>Ratified revision {d.approval.revision} · evidence: {d.approval.evidence}</Muted></div>}
             {d.approval.status !== 'ratified' && d.approval.evidence && <div style={{ marginTop: 6 }}><Muted>Approval record: {d.approval.evidence}</Muted></div>}
-            {d.approval.claimed === 'ratified' && <div style={{ marginTop: 4 }}><Muted style={{ color: C.amber }}>Marked ratified, but the record is not bound to {(d.approval.unbound || []).join(', ')}; shown as unknown.</Muted></div>}
+            {d.approval.claimed === 'ratified' && <div style={{ marginTop: 4 }}><Muted style={{ color: C.amber }}>{approvalClaimText(d.approval)}</Muted></div>}
             {d.amendment && <div style={{ marginTop: 4 }}><Muted>Amendment: {d.amendment.id || 'unnamed'} ({d.amendment.status}){d.amendment.branch ? ` on ${d.amendment.branch}` : ''}</Muted></div>}
             {d.affects.length > 0 && (
               <div style={{ marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -80,7 +80,9 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
                         <td style={tdS(C)}>{c.required === false ? 'optional' : 'required'}</td>
                         <td style={tdS(C)}><code style={{ fontFamily: F.mono, fontSize: 11 }}>{c.pinned_revision || '—'}</code></td>
                         <td style={tdS(C)}><code style={{ fontFamily: F.mono, fontSize: 11 }}>{c.present === false ? 'absent' : (c.current_revision || '—')}</code></td>
-                        <td style={tdS(C)}>{c.last_verified ? `${ago(c.last_verified, now)} ago` : <Muted>never</Muted>}</td>
+                        <td style={tdS(C)}>{c.last_verified ? `${ago(c.last_verified, now)} ago`
+                          : c.previous_verified ? <Muted>not verified (latest result undated); previous check {ago(c.previous_verified, now)} ago</Muted>
+                            : <Muted>never</Muted>}</td>
                         <td style={tdS(C)}>{c.flags.length ? c.flags.map((f) => <Pill key={f} tone={FLAG_TONE[f] || 'warn'}>{f}</Pill>) : <Pill tone="ok">in step</Pill>}
                           {c.conditions?.length > 1 && <div><Muted>{c.conditions.join(', ')}</Muted></div>}</td>
                       </tr>
@@ -127,9 +129,19 @@ export default function GovernanceView({ snap, now, matches, onOpenComponent }) 
   );
 }
 
+// An empty `unbound` means every binding field is present but the record's
+// own status is unknown (review round 4), so the claim is still not shown as
+// ratified.
+function approvalClaimText(a) {
+  const missing = a.unbound || [];
+  return missing.length
+    ? `Marked ratified, but the record is not bound to ${missing.join(', ')}; shown as unknown.`
+    : "Marked ratified, but the record's own status is unknown; shown as unknown.";
+}
+
 function approvalTitle(a) {
   if (a.status === 'ratified') return `Ratified revision ${a.revision} on ${fmtDate(a.at)}; evidence: ${a.evidence}`;
-  if (a.claimed === 'ratified') return `Marked ratified without a bound record (missing: ${(a.unbound || []).join(', ')})`;
+  if (a.claimed === 'ratified') return approvalClaimText(a);
   return a.evidence || 'No approval record';
 }
 

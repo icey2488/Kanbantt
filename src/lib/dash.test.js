@@ -6,11 +6,12 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import {
   parseSnapshotText, validateSnapshot, migrateSnapshot, MAX_SNAPSHOT_BYTES, SNAPSHOT_KIND, groupCycles, isIsoDateTime,
+  normalizeThread,
 } from './dash-schema.js';
 import {
   waitingOnMe, dedupeRequests, reviewRounds, lifecycle, openFindings, feedState, governanceRows,
   pointerRows, classifyBranch, repoRows, staleWork, changesSince, componentSummary, scoreRequest, sourceHealth,
-  groupAncestors,
+  groupAncestors, driftReportLabel,
 } from './dash-derive.js';
 import { layout, trace, decisionImpact, allEdges, fitView, zoomAt, zoomLevel, searchComponents } from './dash-graph.js';
 import { parseDashHash, buildDashHash, clearDashHash, safeHref } from './dash-links.js';
@@ -18,7 +19,7 @@ import { redactText, sanitizeError } from './dash-redact.js';
 import { demoSnapshot } from './dash-demo.js';
 import {
   parseCsv, csvObjects, parseDriftReport, applyDriftReport, reviewRowsFromLog, requestsFromStatusLines,
-  requestsFromBoard, branchesFromGit, toIso, classifyVerdict, normalizeRevision, artifactOf,
+  requestsFromBoard, branchesFromGit, toIso, classifyVerdict, normalizeRevision, artifactOf, isDriftTime,
 } from './dash-adapters.js';
 import { VIEW_IDS, BOARD_VIEWS, restoreView } from './views.js';
 import { applyLiveOverlay, uniqueIds } from './dash-overlay.js';
@@ -1584,8 +1585,17 @@ test('R3-3 dates: an impossible ratification date does not bind', () => {
   assert.equal(doc('2026-02-28T12:00:00Z').status, 'ratified');
 });
 
-test('R3-3 dates: a drift report at: must be a full ISO date-time; a bare year, a date alone or an impossible day leaves the run undated', () => {
-  for (const at of ['2026', '2026-12-17', '2026-02-30T08:00:00Z', 'yesterday']) assert.equal(parseDriftReport(`at: ${at}\nCHECKED copy=r:p\nexit: 0 (CLEAN)`).at, null, at);
+// Review round 4 replaced the round-3 rule ("a malformed at: leaves the run
+// undated"): every run-time line must be valid, else the report is a feed
+// failure. Only a report with no run-time line is undated.
+test('R3-3 dates: a drift report at: must be a full ISO date-time; a bare year, a date alone or an impossible day is a feed failure', () => {
+  const docs = [{ id: 'D', copies: [{ repo: 'r', path: 'p' }] }];
+  for (const at of ['2026', '2026-12-17', '2026-02-30T08:00:00Z', 'yesterday']) {
+    const rep = parseDriftReport(`at: ${at}\nCHECKED copy=r:p\nexit: 0 (CLEAN)`);
+    assert.equal(rep.at, null, at);
+    assert.equal(rep.exit_problem, 'time', at);
+    assert.throws(() => applyDriftReport(docs, rep), /unreadable/, at);
+  }
   assert.equal(parseDriftReport('ran_at: 2026-12-17T08:00:00+01:00\nexit: 0').at, '2026-12-17T07:00:00.000Z');
 });
 
@@ -1613,13 +1623,17 @@ test('R3-3 dates: other time fields and the adapters use the same rule', () => {
 test('R3-4 drift: an undated CHECKED line on a previously drifted copy stays not-green; its condition and diff stay', () => {
   const recent = isoAt(NOW - 2 * 86400000);
   const docs = [{ id: 'D', copies: [{ repo: 'r', path: 'p', pinned_revision: 'a1', current_revision: 'a1', condition: 'DRIFT', conditions: ['DRIFT'], diff: '-a\n+b', last_verified: recent }] }];
-  for (const text of ['CHECKED copy=r:p\nexit: 0 (CLEAN)', 'at: 2026-12-17\nCHECKED copy=r:p\nexit: 0 (CLEAN)', 'at: 2026\nCHECKED copy=r:p\nexit: 0']) {
+  for (const text of ['CHECKED copy=r:p\nexit: 0 (CLEAN)', 'CHECKED copy=r:p\nexit: 0']) {
     const c = applyDriftReport(docs, parseDriftReport(text))[0].copies[0];
     assert.equal(c.condition, 'DRIFT', text);
     assert.equal(c.diff, '-a\n+b', text);
     assert.equal(c.last_verified, null, `${text}: the earlier date is not carried over`);
     const flags = governanceRows(validateSnapshot(minimal({ governance: { documents: [{ id: 'D', copies: [c] }] } })).snapshot, NOW)[0].copies[0].flags;
     assert.ok(flags.includes('drifted') && flags.includes('unverified'), `${text}: ${flags}`);
+  }
+  // Since review round 4 a malformed at: line is a feed failure, not undated.
+  for (const text of ['at: 2026-12-17\nCHECKED copy=r:p\nexit: 0 (CLEAN)', 'at: 2026\nCHECKED copy=r:p\nexit: 0']) {
+    assert.throws(() => applyDriftReport(docs, parseDriftReport(text)), /unreadable/, text);
   }
   // An undated run's condition lines are added, never dropped.
   const added = applyDriftReport([{ id: 'D', copies: [{ repo: 'r', path: 'p', condition: 'STALENESS' }] }], parseDriftReport('DRIFT copy=r:p\nexit: 1 (DRIFT)'))[0].copies[0];
@@ -1789,4 +1803,204 @@ test('R3 validator: imported unblocks is ignored, title is text-checked, and fal
   assert.ok(!has(/outcome is not text/), 'blank outcome is absent, not "not text"');
   assert.equal(r.snapshot.governance.pointers[0].outcome, 'VERIFICATION_UNAVAILABLE');
   assert.ok(validateSnapshot(minimal({ governance: { drift_report: 'x' } })).warnings.some((w) => /drift_report is not an object/.test(w)));
+});
+
+// ---- R4-1: out-of-order drift evidence -------------------------------------
+
+test('R4-1 drift: an older report never overwrites newer evidence; Dec 18 DRIFT then Dec 16 CHECKED stays drifted with the Dec 18 time', () => {
+  const docs = [{ id: 'D', copies: [{ repo: 'r', path: 'p', pinned_revision: 'a1', current_revision: 'a1', diff: '-a\n+b' }] }];
+  const dec18 = applyDriftReport(docs, parseDriftReport('at: 2026-12-18T08:00:00Z\nDRIFT copy=r:p\nexit: 1 (DRIFT)'));
+  const c18 = dec18[0].copies[0];
+  assert.deepEqual([c18.condition, c18.last_verified, c18.evidence_at, c18.diff], ['DRIFT', '2026-12-18T08:00:00.000Z', '2026-12-18T08:00:00.000Z', '-a\n+b']);
+  const warnings = [];
+  const ignored = [];
+  const after = applyDriftReport(dec18, parseDriftReport('at: 2026-12-16T08:00:00Z\nCHECKED copy=r:p\nexit: 0 (CLEAN)'), { warnings, ignored })[0].copies[0];
+  assert.deepEqual(after, c18, 'the older CHECKED changed nothing: condition, diff and last_verified stay');
+  assert.deepEqual(ignored, ['r:p']);
+  assert.ok(warnings.some((w) => /older than the evidence already applied/.test(w)), warnings.join());
+  const now = Date.parse('2026-12-19T00:00:00Z');
+  const v = validateSnapshot(minimal({ governance: { documents: [{ id: 'D', copies: [after] }], drift_report: { exit: 0, at: '2026-12-16T08:00:00Z', covered: ['r:p'], ignored } } }));
+  const copy = governanceRows(v.snapshot, now)[0].copies[0];
+  assert.ok(copy.flags.includes('drifted'), copy.flags.join());
+  assert.equal(copy.last_verified, '2026-12-18T08:00:00.000Z');
+  assert.equal(copy.evidence_at, '2026-12-18T08:00:00.000Z');
+  assert.ok(v.warnings.some((w) => /older than evidence already applied for 1 copy/.test(w)), v.warnings.join());
+  // A copy written before evidence_at existed: its last_verified is the bar.
+  const legacy = [{ id: 'D', copies: [{ repo: 'r', path: 'p', condition: 'DRIFT', last_verified: '2026-12-18T08:00:00Z', diff: 'x' }] }];
+  assert.deepEqual(applyDriftReport(legacy, parseDriftReport('at: 2026-12-16T08:00:00Z\nCHECKED copy=r:p\nexit: 0'))[0].copies[0], legacy[0].copies[0]);
+  // Newer evidence still applies and clears; the same instant applies too.
+  const dec19 = applyDriftReport(dec18, parseDriftReport('at: 2026-12-19T08:00:00Z\nCHECKED copy=r:p\nexit: 0 (CLEAN)'))[0].copies[0];
+  assert.deepEqual([dec19.condition, dec19.last_verified, dec19.evidence_at, 'diff' in dec19], [null, '2026-12-19T08:00:00.000Z', '2026-12-19T08:00:00.000Z', false]);
+  const same = applyDriftReport(dec18, parseDriftReport('at: 2026-12-18T09:00:00+01:00\nDRIFT copy=r:p\nPIN_MISMATCH copy=r:p\nexit: 1'))[0].copies[0];
+  assert.deepEqual(same.conditions, ['DRIFT', 'PIN_MISMATCH']);
+  // "In step" needs current evidence: a check older than the newest evidence is unverified.
+  const behind = { repo: 'r', path: 'p', pinned_revision: 'a1', current_revision: 'a1', last_verified: '2026-12-18T00:00:00Z', evidence_at: '2026-12-18T08:00:00Z' };
+  const flags = (c) => governanceRows(validateSnapshot(minimal({ governance: { documents: [{ id: 'D', copies: [c] }] } })).snapshot, now)[0].copies[0].flags;
+  assert.deepEqual(flags(behind), ['unverified']);
+  assert.deepEqual(flags({ ...behind, last_verified: '2026-12-18T08:00:00Z' }), [], 'current evidence: in step');
+});
+
+test('R4-1 builder: a drift export older than the evidence in the config leaves that copy unchanged and is recorded', () => withTmp((dir) => {
+  writeTmp(join(dir, 'drift.txt'), 'at: 2026-12-16T08:00:00Z\nCHECKED copy=r2:a.md\nCHECKED copy=r3:b.md\nexit: 0 (CLEAN)\n');
+  const newer = { repo: 'r2', path: 'a.md', condition: 'DRIFT', conditions: ['DRIFT'], diff: '-a\n+b', last_verified: '2026-12-18T08:00:00Z', evidence_at: '2026-12-18T08:00:00Z' };
+  const older = { repo: 'r3', path: 'b.md', condition: 'DRIFT', last_verified: '2026-12-01T00:00:00Z' };
+  const snap = buildSnapshot({ data_class: 'live', governance: { documents: [{ id: 'D', copies: [newer, older] }] }, inputs: { drift_report: { path: 'drift.txt' } } }, { base: dir, now: '2026-12-19T00:00:00Z', useGit: false });
+  const [a, b] = snap.governance.documents[0].copies;
+  assert.deepEqual(a, newer);
+  assert.equal(b.condition, null);
+  assert.equal(b.last_verified, '2026-12-16T08:00:00.000Z');
+  assert.deepEqual(snap.governance.drift_report.ignored, ['r2:a.md']);
+  assert.equal(snap.sources.find((s) => s.id === 'drift-check').status, 'ok');
+  const v = validateSnapshot(snap);
+  assert.equal(v.ok, true, v.errors.join());
+  assert.ok(v.warnings.some((w) => /older than evidence already applied for 1 copy/.test(w)));
+}));
+
+// ---- R4-2: undated latest result -------------------------------------------
+
+test('R4-2 drift: when the newest result is undated the copy is unverified, and the previous valid check is kept as history only', () => {
+  const docs = [{ id: 'D', copies: [{ repo: 'r', path: 'p', pinned_revision: 'a1', current_revision: 'a1' }] }];
+  const dated = applyDriftReport(docs, parseDriftReport('at: 2026-12-17T08:00:00Z\nCHECKED copy=r:p\nexit: 0'));
+  const undated = applyDriftReport(dated, parseDriftReport('CHECKED copy=r:p\nexit: 0'))[0].copies[0];
+  assert.equal(undated.last_verified, null);
+  assert.equal(undated.previous_verified, '2026-12-17T08:00:00.000Z');
+  const twice = applyDriftReport([{ id: 'D', copies: [undated] }], parseDriftReport('CHECKED copy=r:p\nexit: 0'))[0].copies[0];
+  assert.equal(twice.previous_verified, '2026-12-17T08:00:00.000Z', 'a second undated run keeps the same history');
+  const v = validateSnapshot(minimal({ governance: { documents: [{ id: 'D', copies: [twice] }] } })).snapshot;
+  assert.equal(v.governance.documents[0].copies[0].previous_verified, '2026-12-17T08:00:00.000Z');
+  assert.deepEqual(governanceRows(v, Date.parse('2026-12-17T09:00:00Z'))[0].copies[0].flags, ['unverified'], 'previous_verified never verifies');
+  // An older dated run after the undated one is still ignored.
+  assert.deepEqual(applyDriftReport([{ id: 'D', copies: [twice] }], parseDriftReport('at: 2026-12-16T08:00:00Z\nCHECKED copy=r:p\nexit: 0'))[0].copies[0], twice);
+  // A newer dated run verifies again and drops the history.
+  const again = applyDriftReport([{ id: 'D', copies: [twice] }], parseDriftReport('at: 2026-12-18T08:00:00Z\nCHECKED copy=r:p\nexit: 0'))[0].copies[0];
+  assert.equal(again.last_verified, '2026-12-18T08:00:00.000Z');
+  assert.equal('previous_verified' in again, false);
+  // A copy never verified has no history to keep.
+  assert.equal('previous_verified' in applyDriftReport(docs, parseDriftReport('CHECKED copy=r:p\nexit: 0'))[0].copies[0], false);
+  const bad = validateSnapshot(minimal({ governance: { documents: [{ id: 'D', copies: [{ repo: 'r', path: 'p', previous_verified: '2026-12-17', evidence_at: 5 }] }] } }));
+  assert.equal(bad.snapshot.governance.documents[0].copies[0].previous_verified, null);
+  assert.equal(bad.snapshot.governance.documents[0].copies[0].evidence_at, null);
+  assert.ok(bad.warnings.some((w) => /previous_verified is not an ISO 8601 time/.test(w)));
+});
+
+// ---- R4-3: run-time lines --------------------------------------------------
+
+test('R4-3 drift: every run-time line is validated, and times are compared to the millisecond the wire format allows', () => {
+  const docs = [{ id: 'D', copies: [{ repo: 'r', path: 'p' }] }];
+  for (const text of [
+    'at: 2026-12-17T08:00:00Z\nran_at: not a time\nCHECKED copy=r:p\nexit: 0',
+    'at: 2026-12-17T08:00:00Z\ngenerated_at:\nCHECKED copy=r:p\nexit: 0',
+    'at: 2026-12-17T08:00:00Z (local)\nCHECKED copy=r:p\nexit: 0',
+    'at: 2026-12-17T08:00:00.0001Z\nCHECKED copy=r:p\nexit: 0',
+    'at: 2026-12-17T08:00:00.0001Z\nat: 2026-12-17T08:00:00.0002Z\nCHECKED copy=r:p\nexit: 0',
+  ]) {
+    const rep = parseDriftReport(text);
+    assert.equal(rep.exit_problem, 'time', text);
+    assert.equal(rep.at, null, text);
+    assert.equal(rep.clean, false, text);
+    assert.throws(() => applyDriftReport(docs, rep), /unreadable/, text);
+  }
+  assert.equal(isDriftTime('2026-12-17T08:00:00.123Z'), true);
+  assert.equal(isDriftTime('2026-12-17T08:00:00.1234Z'), false);
+  assert.equal(parseDriftReport('at: 2026-12-17T08:00:00.123Z\nran_at: 2026-12-17T09:00:00.123+01:00\nexit: 0').at, '2026-12-17T08:00:00.123Z', 'one instant written two ways agrees');
+  assert.equal(parseDriftReport('at: 2026-12-17T08:00:00.123Z\nat: 2026-12-17T08:00:00.124Z\nexit: 0').exit_problem, 'conflict');
+  // A hand-made report object follows the same rule.
+  assert.throws(() => applyDriftReport(docs, { exit: 0, at: '2026-12-17T08:00:00.0001Z', conditions: [], covered: ['r:p'] }), /unreadable/);
+  assert.throws(() => applyDriftReport(docs, { exit: 0, at: '2026-12-17', conditions: [], covered: ['r:p'] }), /unreadable/);
+});
+
+// ---- R4-4: malformed imported conditions -----------------------------------
+
+test('R4-4 imported drift report: malformed condition entries are an unreadable result, never clean; the label comes from the validated outcome', () => {
+  const v = (rep) => validateSnapshot(minimal({ governance: { drift_report: rep } }));
+  const rep = (x) => v(x).snapshot.governance.drift_report;
+  const sol = v({ exit: 0, clean: true, exit_name: 'CLEAN', conditions: ['DRIFT'] });
+  const r = sol.snapshot.governance.drift_report;
+  assert.deepEqual([r.clean, r.outcome], [false, 'unreadable']);
+  assert.match(driftReportLabel(r), /^result unreadable/);
+  assert.ok(sol.warnings.some((w) => /malformed condition entr/.test(w)));
+  for (const conditions of [[{ copy: 'r:p' }], [{ condition: '  ', copy: 'r:p' }], [{ condition: 'DRIFT', copy: 7 }], [{ condition: 'DRIFT', doc: {} }], [null], 'DRIFT']) {
+    const x = rep({ exit: 1, clean: true, conditions });
+    assert.deepEqual([x.outcome, x.clean], ['unreadable', false], JSON.stringify(conditions));
+  }
+  // The imported exit_name and clean never become the label.
+  assert.equal(driftReportLabel(rep({ exit: 1, exit_name: 'CLEAN', clean: true, conditions: [{ condition: 'DRIFT', copy: 'r:p' }] })), 'exit 1: DRIFT');
+  assert.equal(driftReportLabel(rep({ exit: 0, exit_name: 'DRIFT', conditions: [] })), 'CLEAN');
+  assert.equal(rep({ exit: 0, clean: false, conditions: [] }).clean, true, 'clean follows the validated outcome');
+  assert.equal(driftReportLabel(rep({ exit: 0, conditions: [{ condition: 'DRIFT', copy: 'r:p' }] })), 'contradictory result (exit 0 with conditions)');
+  assert.equal(driftReportLabel(rep({ exit: 9, exit_name: 'CLEAN' })), 'checker failed (exit 9)');
+  assert.equal(driftReportLabel(rep({ exit_name: 'CLEAN', clean: true })), 'result unknown');
+  // A parser problem carried in the file is unreadable; a forged outcome is recomputed.
+  assert.equal(rep({ exit: null, exit_problem: 'conflict' }).outcome, 'unreadable');
+  const forged = rep({ exit: 1, conditions: [{ condition: 'DRIFT', copy: 'r:p' }], outcome: 'clean', problem: 'x' });
+  assert.deepEqual([forged.outcome, forged.problem, forged.clean], ['conditions', null, false]);
+  // The parser's own output still reads as itself.
+  assert.equal(rep(parseDriftReport(DRIFT_REPORT)).outcome, 'conditions');
+  assert.equal(rep(parseDriftReport('at: 2026-12-17T08:00:00Z\nexit: 0 (CLEAN)')).outcome, 'clean');
+});
+
+// ---- R4-5: thread normalization --------------------------------------------
+
+test('R4-5 request threads: one normalization, so an open thread-7 ask and a resolved threadless ask on one card stay separate on both paths', () => {
+  assert.deepEqual([7, ' 7 ', '', '  ', null, {}, true].map(normalizeThread), ['7', '7', null, null, null, null, null]);
+  const open7 = req({ id: 'A', card_id: 'k1', thread: 7, status: 'open', created_at: '2026-12-10T00:00:00Z', updated_at: '2026-12-10T00:00:00Z' });
+  const resolved = req({ id: 'B', card_id: 'k1', status: 'resolved', created_at: '2026-12-01T00:00:00Z', resolved_at: '2026-12-15T00:00:00Z' });
+  const check = (list, path) => {
+    assert.equal(list.length, 2, path);
+    assert.equal(list.find((x) => x.id === 'A').status, 'open', path);
+    assert.equal(list.find((x) => x.id === 'B').status, 'resolved', path);
+  };
+  check(dedupeRequests([open7, resolved]), 'raw');
+  check(dedupeRequests([resolved, open7]), 'raw, reversed');
+  const v = validateSnapshot(minimal({ requests: [open7, resolved] }));
+  assert.equal(v.snapshot.requests.find((x) => x.id === 'A').thread, '7');
+  check(dedupeRequests(v.snapshot.requests), 'validated');
+  assert.deepEqual(waitingOnMe(v.snapshot, NOW).mine.map((x) => x.id), ['A']);
+  // 7 and "7" are one thread on both paths.
+  const text7 = { ...open7, id: 'C', thread: '7' };
+  assert.equal(dedupeRequests([open7, text7]).length, 1);
+  assert.equal(dedupeRequests(validateSnapshot(minimal({ requests: [open7, text7] })).snapshot.requests).length, 1);
+  // A thread that is neither text nor a number warns and is no thread.
+  const odd = validateSnapshot(minimal({ requests: [req({ id: 'D', card_id: 'k2', thread: { x: 1 } })] }));
+  assert.equal(odd.snapshot.requests[0].thread, null);
+  assert.ok(odd.warnings.some((w) => /request D\.thread is not text/.test(w)));
+});
+
+// ---- R4-6: approval status -------------------------------------------------
+
+test('R4-6 approval: an explicit "unknown" stays unknown beside claimed "ratified" and complete binding fields; diagnostics are recomputed', () => {
+  const gov = (approval) => ({ governance: { documents: [{ id: 'D', canonical: { repo: 'r', path: 'P.md', revision: '2222222' }, approval, copies: [] }] } });
+  const ap = (s) => s.governance.documents[0].approval;
+  const bound = { document_id: 'D', revision: '2222222', at: '2026-12-01T09:30:00Z', evidence: 'record R-1' };
+  const r = validateSnapshot(minimal(gov({ status: 'unknown', claimed: 'ratified', unbound: ['x'], ...bound })));
+  assert.deepEqual([ap(r.snapshot).status, ap(r.snapshot).claimed, ap(r.snapshot).unbound], ['unknown', 'ratified', []]);
+  assert.ok(r.warnings.some((w) => /a ratification claim beside it is not a ratification/.test(w)));
+  assert.ok(governanceRows(r.snapshot, NOW)[0].flags.includes('approval unknown'));
+  // Revalidation, a JSON round trip and the live overlay keep it unknown.
+  for (const s of [validateSnapshot(r.snapshot).snapshot, parseSnapshotText(JSON.stringify(r.snapshot)).snapshot, applyLiveOverlay(r.snapshot, { cards: [], now: NOW })]) {
+    assert.deepEqual([ap(s).status, ap(s).unbound], ['unknown', []]);
+  }
+  // Ratified only when the record's own status is ratified and it binds.
+  assert.equal(ap(validateSnapshot(minimal(gov({ status: 'ratified', ...bound }))).snapshot).status, 'ratified');
+  // A claim other than "ratified" is not carried.
+  const other = ap(validateSnapshot(minimal(gov({ status: 'unknown', claimed: 'proposed', ...bound }))).snapshot);
+  assert.deepEqual(['claimed' in other, 'unbound' in other, other.status], [false, false, 'unknown']);
+  // A partly bound claim still lists exactly what is missing.
+  const part = ap(validateSnapshot(minimal(gov({ status: 'unknown', claimed: 'ratified', ...bound, evidence: ' ' }))).snapshot);
+  assert.deepEqual([part.status, part.unbound], ['unknown', ['evidence reference']]);
+});
+
+// ---- R4-7: phase precedence across packet and subject ----------------------
+
+test('R4-7 phase: the packet name decides before the subject; with a blank Commit cell a design packet with a "Code review" subject is design', () => {
+  const csv = [
+    'Date,Packet,Commit,Subject,Seat,Verdict',
+    '12/1/2026 10:00:00,widget-design-r2,,Code review,seat-A,Approve',
+    '12/1/2026 10:00:00,widget-r2,,Code review,seat-A,Approve',
+    '12/1/2026 10:00:00,widget-impl-r2,,Design review,seat-A,Approve',
+    '12/1/2026 10:00:00,widget-r3,,Design review,seat-A,Approve',
+    '12/1/2026 10:00:00,widget-design-impl,,Design review,seat-A,Approve',
+  ].join('\n');
+  const rows = reviewRowsFromLog(csvObjects(csv), { reviewSeats: ['seat-A'], componentFor: () => 'CMP-A' });
+  assert.deepEqual(rows.map((x) => x.phase), ['design', 'implementation', 'implementation', 'design', 'implementation']);
 });

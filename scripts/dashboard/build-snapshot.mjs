@@ -261,12 +261,17 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
   attempt(dr, { id: 'drift-check', label: 'Drift check report', covers: ['governance'], stale_after_hours: 24 }, null, () => {
     const report = parseDriftReport(readText(base, dr.path));
     if (report.at) driftAt = report.at;
+    // Copies whose config already carries newer evidence than this run keep
+    // it; their keys are recorded in drift_report.ignored, and the reader
+    // warns about them (review round 4).
+    const ignored = [];
     snap.governance.documents = applyDriftReport(
       snap.governance.documents.map((d) => ({ ...d, copies: d.copies || [] })),
       report,
+      { ignored },
     );
     const enrolled = Array.isArray(dr.enrolled) ? dr.enrolled.filter((x) => typeof x === 'string' && x) : [];
-    snap.governance.drift_report = { exit: report.exit, exit_name: report.exit_name, at: report.at, conditions: report.conditions, covered: report.covered, enrolled, clean: report.clean };
+    snap.governance.drift_report = { exit: report.exit, exit_name: report.exit_name, at: report.at, conditions: report.conditions, covered: report.covered, enrolled, ignored, clean: report.clean };
   });
   if (dr) sources[sources.length - 1].fetched_at = driftAt;
   const rl = inputs.review_log;
