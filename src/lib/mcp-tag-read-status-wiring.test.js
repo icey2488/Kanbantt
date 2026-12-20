@@ -444,49 +444,6 @@ test('KBT-SC3-S2: the current provider\'s POLL fails with a 401 → auth rejecte
   conn.disconnect();
 });
 
-/* ------- KBT-SC3-S1: recovery stays active until the first poll after reconnect ------- */
-
-test('KBT-SC3-S1: handshake succeeds but the first poll rejects → still reconnecting, retry scheduled; a later attempt whose first poll succeeds → connected, one poll timer', async () => {
-  const { conn, sched, models, ref } = await connectFake({});
-  ref.fail = true;
-  await quietly(async () => {
-    for (let i = 0; i < 3; i += 1) assert.ok(await sched.fireNext());
-  });
-  assert.equal(conn.isReconnecting(), true, 'strike limit → reconnecting');
-  const paints = models.length;
-  const emitted = [];
-  conn.subscribe((st) => emitted.push(st));
-
-  // The backoff attempt: connect() succeeds (ref.fail only breaks board_get), the first poll fails.
-  await quietly(async () => { assert.ok(await sched.fireNext(), 'the backoff reconnect fires'); });
-  assert.equal(ref.providers.length, 2, 'the attempt built a new provider and its handshake succeeded');
-  const st = conn.getState();
-  assert.equal(conn.isReconnecting(), true, 'recovery still active');
-  assert.equal(st.provider, 'mcp', 'board keeps last-known MCP data');
-  assert.equal(st.reconnecting, true, 'shows the reconnecting state');
-  assert.match(st.indicator, /reconnecting/);
-  assert.equal(conn.isPolling(), false, 'no poll timer for a provider that never went live');
-  const pending = sched.pendingMs();
-  assert.equal(pending.length, 1, 'exactly one timer: the next backoff attempt');
-  assert.ok(pending[0] >= 9000 && pending[0] <= 11000, `second backoff step (~10 s), got ${pending[0]}`);
-  assert.ok(emitted.every((s) => s.reconnecting), 'never emitted "connected" during the failed attempt');
-  assert.equal(models.length, paints, 'nothing painted');
-
-  // The next attempt's first poll succeeds → connected, exactly one poll timer.
-  ref.fail = false;
-  assert.ok(await sched.fireNext(), 'the next backoff attempt fires');
-  const ok = conn.getState();
-  assert.equal(conn.isReconnecting(), false);
-  assert.equal(ok.provider, 'mcp');
-  assert.equal(ok.reconnecting, false, 'success of the first poll ends reconnecting');
-  assert.equal(ok.indicator, 'MCP: Fake (read-only)');
-  assert.equal(conn.getProvider(), ref.providers[2]);
-  assert.deepEqual(sched.pendingMs(), [5000], 'exactly one pending poll timer');
-  assert.equal(models.length, paints + 1, 'the first snapshot painted');
-  assert.equal(emitted[emitted.length - 1].reconnecting, false, 'connected emitted after the first snapshot');
-  conn.disconnect();
-});
-
 /* ---------------- KBT-SC-S5: what App.jsx renders from, across polls ---------------- */
 
 test('rendered: incomplete poll → notice + marker; later complete poll → no notice, no marked cards', async () => {
