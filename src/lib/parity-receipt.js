@@ -29,15 +29,41 @@ export const WATCHED_PATHS = Object.freeze([
   'mcp-connection.js',
 ]);
 
-export function computeWatchedPathDigest(baseDir = __dirname) {
+/**
+ * Line-ending normalisation (KBT-LH1-S2): every CRLF pair becomes LF before hashing, so
+ * the SAME committed content digests the same in any checkout — core.autocrlf=true
+ * (CRLF working files), an LF checkout, or a file an editor rewrote with LF. Shared by
+ * the writer (writeReceipt) and the guard (computeWatchedPathDigest), so they can never
+ * disagree on the rule. Byte-level, no decoding: only a 0x0D directly followed by 0x0A
+ * is dropped; a lone CR and every other byte are kept.
+ */
+export function normalizeEol(buf) {
+  const src = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), 'utf8');
+  if (!src.includes(0x0d)) return src;
+  const out = Buffer.allocUnsafe(src.length);
+  let n = 0;
+  for (let i = 0; i < src.length; i += 1) {
+    if (src[i] === 0x0d && src[i + 1] === 0x0a) continue;
+    out[n] = src[i];
+    n += 1;
+  }
+  return out.subarray(0, n);
+}
+
+/** The digest of [{ rel, content }] in order, each content EOL-normalised. Pure. */
+export function digestContents(entries) {
   const hash = createHash('sha256');
-  for (const rel of WATCHED_PATHS) {
+  for (const { rel, content } of entries) {
     hash.update(rel);
     hash.update('\0');
-    hash.update(readFileSync(join(baseDir, rel)));
+    hash.update(normalizeEol(content));
     hash.update('\0');
   }
   return hash.digest('hex');
+}
+
+export function computeWatchedPathDigest(baseDir = __dirname) {
+  return digestContents(WATCHED_PATHS.map((rel) => ({ rel, content: readFileSync(join(baseDir, rel)) })));
 }
 
 export const RECEIPT_PATH = join(__dirname, 'parity-receipt.json');
