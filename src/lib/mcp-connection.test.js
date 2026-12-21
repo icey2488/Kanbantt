@@ -552,6 +552,9 @@ test('mid-session drop never renders local dataset: provider=mcp through reconne
   });
   conn.subscribe((st) => stateSnapshots.push(st.provider));
   await conn.connect();
+  // Only the states SINCE connection count: the initial connect shows "Local (MCP
+  // connecting…)" before its first snapshot (KBT-LH1-S6/N5).
+  stateSnapshots.length = 0;
 
   ctl.fail = 'unreachable';
   await sched.fireNext(); await sched.fireNext(); await sched.fireNext();
@@ -839,6 +842,9 @@ test('FIX A: a connect that RESOLVES AFTER teardown invokes nothing (no applyMod
   });
   conn.subscribe(() => { notifies += 1; });
   const p = conn.connect();      // activate is parked awaiting deferConnect
+  // The attempt start ("Local (MCP connecting…)", KBT-LH1-S6/N5) notified BEFORE the
+  // teardown; only notifies after it count.
+  notifies = 0;
   conn.disconnect();             // teardown BEFORE connect resolves
   resolveConnect();              // the late connect completion arrives
   await p;                       // let activate run its post-await disposed guard

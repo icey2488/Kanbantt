@@ -37,6 +37,14 @@
  * straight to auth-rejected). A superseded attempt's late result (after teardown) is
  * discarded and its candidate disconnected.
  *
+ * KBT-LH1: each first-poll call (board_get, card_list) carries the same timeout as the
+ * handshake (pingTimeoutMs), so a hanging first poll fails the attempt instead of
+ * holding it live forever. The recovery PATH is the board's current mode: a board that
+ * shows MCP data (mid-session) recovers as `MCP: <name> (reconnecting…)`; a board on
+ * Local (initial load, after a user op's unreachable fallback, after auth-rejected)
+ * recovers on the Local retry path and never shows an MCP state until a snapshot is
+ * applied. Retry now / retry() work in every state where they can do something.
+ *
  * realtime:false (v1 is tools-only) → NO subscription. The board POLLS
  * board_get/card_list at a configurable interval; the server's `column_id` rides
  * through untouched (the provider never recomputes it).
@@ -46,9 +54,9 @@ import { createMCPProvider } from './spine-mcp-provider.js';
 import { toBoardTags } from './spine-tag-catalog.js';
 import { readTagCatalogKeys } from './spine-tag-read-status.js';
 
-// The "Retry now" control's state view (disabled + "reconnecting…" while an attempt is
-// live). Kept dependency-free so App.jsx can import it without loading the SDK.
-export { retryControl, RETRY_LABEL, RETRY_BUSY_LABEL } from './mcp-retry-control.js';
+// The "Retry now" control's state view (disabled + "reconnecting…" / "connecting…" while
+// an attempt is live). Kept dependency-free so App.jsx can import it without loading the SDK.
+export { retryControl, RETRY_LABEL, RETRY_BUSY_LABEL, RETRY_CONNECTING_LABEL } from './mcp-retry-control.js';
 
 export const LOCAL_INDICATOR = 'Local';
 export const MCP_UNAVAILABLE_INDICATOR = 'Local (MCP unavailable)';
@@ -113,9 +121,9 @@ export function toBoardColumns(columns) {
     }));
 }
 
-function withTimeout(promise, ms, schedule, cancel) {
+function withTimeout(promise, ms, schedule, cancel, message = 'mcp ping timeout') {
   return new Promise((resolve, reject) => {
-    const h = schedule(() => reject(Object.assign(new Error('mcp ping timeout'), { code: 'timeout' })), ms);
+    const h = schedule(() => reject(Object.assign(new Error(message), { code: 'timeout' })), ms);
     promise.then(
       (v) => { cancel(h); resolve(v); },
       (e) => { cancel(h); reject(e); },
@@ -199,6 +207,10 @@ export function createMcpConnection({
   const pollsInFlight = new Set();
   let pendingFatals = []; // { err, source, waitFor: Set<rec> }
   let unreachableStrikes = 0;
+  // A poll's STRIKE_LIMIT-th strike was counted, but entering reconnecting waits until no
+  // parked fatal of the current provider is still unresolved: a parked user operation's
+  // unreachable takes precedence (instant Local) over the poll's strike (KBT-LH1-S1/N4).
+  let strikeLimitReached = false;
   // Poll generation (KBT-SC-S1): bumped each time a poll STARTS (and on promotion).
   // ONE rule for publishing, recording and clearing strikes: only the newest started
   // poll of the current provider counts (KBT-SC3-S4).
@@ -210,7 +222,10 @@ export function createMcpConnection({
 
   // Reconnect state: the controller cycles through a backoff retry loop on both
   // mid-session poll failures and initial-load failures. wasConnected distinguishes
-  // which recovery path applies (resume polling vs surface "switch?" affordance).
+  // which recovery path applies (resume polling vs surface "switch?" affordance): it is
+  // true only while the board holds a live-or-last-known MCP model, and is reset when
+  // the board falls to Local (auth-rejected, a user op's unreachable fallback,
+  // teardown), so recovery never flips between Local and MCP-reconnecting (KBT-LH1-N3).
   // `reconnecting` stays true through every attempt of the loop — only an applied
   // first snapshot (promote) or the initial-load park ends it (KBT-SC3-S1).
   let reconnecting = false;       // are we in a backoff retry loop?
@@ -289,6 +304,27 @@ export function createMcpConnection({
       capabilities: null,
       featureFlags: LOCAL_FLAGS,
       error: error || null,
+    };
+  }
+
+  // A connection attempt from a Local board is live (KBT-LH1-S6/N5): the initial connect,
+  // a Local retry-loop attempt, the switch, an explicit retry from auth-rejected or from
+  // Local (MCP unavailable). ONE label for all of them — "connecting…" — on the indicator
+  // and on the (disabled) Retry now button. `reconnecting` stays true inside the Local
+  // retry loop; `fallback` is false only for the first connect from a pristine Local
+  // board (no retry control shown there: nothing has failed yet).
+  function connectingState({ reconnecting: inLoop = false, fallback = true, error = null } = {}) {
+    return {
+      provider: 'local',
+      reconnecting: inLoop,
+      attempting: true,
+      serverReachable: false,
+      indicator: LOCAL_CONNECTING_INDICATOR,
+      fallback,
+      server: null,
+      capabilities: null,
+      featureFlags: LOCAL_FLAGS,
+      error,
     };
   }
 
@@ -373,12 +409,16 @@ export function createMcpConnection({
     liveAttempt = null;
     stopReconnect();
     unreachableStrikes = 0;
+    strikeLimitReached = false;
     pendingFatals = [];
     stopPolling();
     discardPending();
     closeProvider(provider);
     provider = null;
     authRejected = true;
+    // The board is Local now (no MCP model is kept): a later retry that fails recovers on
+    // the Local retry path, never as MCP-reconnecting (KBT-LH1-N3).
+    wasConnected = false;
     state = authRejectedState({ code: 'auth', message: (err && err.message) || 'authentication failed' });
     emit();
   }
@@ -392,29 +432,22 @@ export function createMcpConnection({
   }
 
   // Show that an attempt is running (the Retry now button disables on state.attempting).
+  // A mid-session reconnect keeps showing the last-known MCP board as reconnecting; every
+  // attempt from a Local board shows "Local (MCP connecting…)" until its snapshot is
+  // applied or it fails — including the first connect from a pristine Local board
+  // (KBT-LH1-S6/N5).
   function showAttemptStart(a) {
-    if (a.kind === 'reconnect') {
-      state = { ...(wasConnected ? reconnectingMcpState() : initialRetryingState(state.error)), attempting: true };
+    if (a.kind === 'reconnect' && wasConnected) {
+      state = { ...reconnectingMcpState(), attempting: true };
+    } else if (a.kind === 'reconnect') {
+      state = connectingState({ reconnecting: true, error: state.error });
     } else if (a.kind === 'switch') {
-      state = {
-        provider: 'local',
-        reconnecting: false,
-        attempting: true,
-        serverReachable: false,
-        indicator: LOCAL_CONNECTING_INDICATOR,
-        fallback: true,
-        server: null,
-        capabilities: null,
-        featureFlags: LOCAL_FLAGS,
-        error: null,
-      };
+      state = connectingState();
     } else {
-      // 'connect': from a pristine Local state nothing visible changes (no retry control
-      // is shown), so the flag is set without a notify; from a retry-loop or auth-
-      // rejected state the control must disable, so notify.
+      // 'connect': pristine Local (nothing failed yet) → no retry control; from auth-
+      // rejected or Local (MCP unavailable) the control stays shown, disabled.
       const pristine = state.provider === 'local' && !state.fallback && !state.reconnecting && !state.serverReachable;
-      state = { ...state, attempting: true };
-      if (pristine) return;
+      state = connectingState({ fallback: !pristine });
     }
     emit();
   }
@@ -446,10 +479,16 @@ export function createMcpConnection({
       }
       // The first poll, on the PRIVATE candidate. Nothing can reach it meanwhile:
       // getProvider() is null and pollNow() is a no-op without a current provider.
+      // Each first-poll call has the handshake's timeout (KBT-LH1-N2): a hanging
+      // board_get or card_list fails the attempt (candidate closed, next backoff armed)
+      // instead of holding it live — and Retry now disabled — forever.
       const flags = flagsOf(res.capabilities);
       const incArch = readIncludeArchived();
-      const boardOut = await a.candidate.getBoard();
-      const { cards } = await a.candidate.list({ includeDeleted: false, includeArchived: incArch });
+      const boardOut = await withTimeout(a.candidate.getBoard(), pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (board_get)');
+      const { cards } = await withTimeout(
+        a.candidate.list({ includeDeleted: false, includeArchived: incArch }),
+        pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (card_list)',
+      );
       if (!isLive(a)) { closeProvider(a.candidate); return; }
       // Apply the first snapshot BEFORE the candidate becomes the provider.
       applyModel(buildModel(boardOut && boardOut.board, cards, incArch, boardOut, flags));
@@ -477,12 +516,15 @@ export function createMcpConnection({
     savedCaps = caps;
     savedFlags = flags;
     unreachableStrikes = 0;
+    strikeLimitReached = false;
     pollGeneration += 1; // anything older still in flight is superseded
     const p = a.candidate;
     provider = p;
     state = connectedState(res.server, caps, flags);
-    emit();
+    // Arm the poll timer BEFORE notifying (KBT-LH1 Neon): a subscriber that sees
+    // "connected" always sees a polling board.
     scheduleNext(pollLoop, p);
+    emit();
   }
 
   // Initial-load recovery: park the handshaken provider and let App.jsx decide.
@@ -550,7 +592,10 @@ export function createMcpConnection({
    */
   function degradeOnFatal(err, source) {
     if (disposed) return;
-    if (source !== undefined && source !== provider) return;
+    // Only the CURRENT provider's fatal counts (KBT-LH1 Neon): with no current provider
+    // (an attempt running, reconnecting, Local) or an unnamed/other source — including a
+    // fatal raised while a candidate was still being built (source still null) — ignore.
+    if (!provider || source !== provider) return;
     if (fatalKindOf(err) === 'auth') { authReject(err); return; }
     if (reconnecting) return;
     if (state.provider !== 'mcp' || !provider) return;
@@ -566,7 +611,12 @@ export function createMcpConnection({
     // Strike tolerance is poll-only per spec; a user-op failure is synchronous
     // evidence the spine is gone, not a transient network blip.
     unreachableStrikes = 0;
+    strikeLimitReached = false;
     pendingFatals = [];
+    // The board is Local (MCP unavailable) now: an explicit retry from here recovers on
+    // the Local retry path (KBT-LH1-S5/N1, KBT-LH1-N3).
+    wasConnected = false;
+    closeProvider(provider);
     setLocal(true, { code: 'unreachable', message: (err && err.message) || 'connection lost' });
   }
 
@@ -646,12 +696,16 @@ export function createMcpConnection({
     unreachableStrikes += 1;
     if (unreachableStrikes < POLL_UNREACHABLE_STRIKE_LIMIT) return;
     unreachableStrikes = 0;
-    enterReconnecting();
+    // Not reconnecting YET: the poll's settle decides, after any parked user-op fatal
+    // (which wins) has had its verdict (KBT-LH1-S1/N4).
+    strikeLimitReached = true;
   }
   /** A poll settled: a parked fatal no poll claimed, once every poll it waited on has
-   *  settled, was a user operation's failure → the user-op verdict (KBT-SC4-S5). */
+   *  settled, was a user operation's failure → the user-op verdict (KBT-SC4-S5). That
+   *  verdict takes precedence over a strike limit reached by the same polls: only when
+   *  no parked fatal of the current provider is left does the strike limit enter
+   *  RECONNECTING (KBT-LH1-S1/N4). */
   function settlePendingFatals(rec) {
-    if (!pendingFatals.length) return;
     const ready = [];
     pendingFatals = pendingFatals.filter((f) => {
       f.waitFor.delete(rec);
@@ -664,6 +718,11 @@ export function createMcpConnection({
       userOpUnreachable(f.err);
       return;
     }
+    if (!strikeLimitReached) return;
+    if (pendingFatals.some((f) => f.source === provider)) return; // still undecided
+    strikeLimitReached = false;
+    if (disposed || reconnecting || state.provider !== 'mcp' || !provider) return;
+    enterReconnecting();
   }
   function scheduleNext(loop, loopProvider) {
     // Guard: do not re-arm during reconnect (state.reconnecting true) or after teardown.
@@ -708,9 +767,48 @@ export function createMcpConnection({
     return getState();
   }
 
+  /** Local (MCP unavailable): a user op's unreachable dropped the board to Local; there
+   *  is no retry loop, so only an explicit retry reconnects (KBT-LH1-S5/N1). */
+  const isLocalUnavailable = () => wantsMcp && !reconnecting && !authRejected && !provider
+    && !pendingMcpProvider && state.provider === 'local' && state.fallback && !state.serverReachable;
+
+  /**
+   * Manual "retry now" affordance — the ONE retry action, the same in every state:
+   *  - an attempt is live → nothing (owner decision: no second attempt, no cancel; the
+   *    button is disabled meanwhile);
+   *  - a backoff wait (mid-session reconnecting OR the Local retry loop) → cancel the
+   *    pending timer and run the attempt now, resetting the step count; the attempt
+   *    keeps the loop's path (never collapses MCP-reconnecting to Local) (KBT-LH1-N3);
+   *  - auth-rejected or Local (MCP unavailable) → a fresh connect attempt (the token may
+   *    have been updated in memory); on failure it enters the Local retry loop;
+   *  - anything else (pristine Local, connected, server reachable) → nothing; the
+   *    button is not shown there (see retryControl).
+   * Resolves with the state after.
+   */
+  function retryNow() {
+    if (disposed || liveAttempt) return Promise.resolve(getState());
+    if (reconnecting) {
+      if (reconnectHandle != null) { cancel(reconnectHandle); reconnectHandle = null; }
+      reconnectAttempt = 0;
+      return runAttempt('reconnect').then(getState);
+    }
+    if (authRejected || isLocalUnavailable()) return activate();
+    return Promise.resolve(getState());
+  }
+
+  /** connect()/retry(): a fresh connect attempt (from Local, the Local retry loop,
+   *  auth-rejected or Local (MCP unavailable)). During MID-SESSION reconnecting it is
+   *  the same as retryNow — a no-op while an attempt is live, otherwise the next
+   *  reconnect attempt now — so it never collapses the board to Local (KBT-LH1-N3). */
+  function connectOrRetry() {
+    if (disposed || liveAttempt) return Promise.resolve(getState());
+    if (reconnecting && wasConnected) return retryNow();
+    return activate();
+  }
+
   return {
-    connect: activate,
-    retry: activate,
+    connect: connectOrRetry,
+    retry: connectOrRetry,
     disconnect() {
       // Idempotent teardown (FIX A): flip disposed FIRST so every in-flight continuation
       // (attempt, poll, subscriber notify, applyModel, degradeOnFatal) early-returns,
@@ -740,19 +838,8 @@ export function createMcpConnection({
     isAttempting: () => liveAttempt != null,
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
 
-    /** Manual "retry now" affordance. While an attempt is live it does NOTHING (owner
-     *  decision: no second attempt, no cancel; the button is disabled meanwhile). In the
-     *  backoff wait it cancels the pending timer and runs the attempt now, resetting the
-     *  step count. From AUTH_REJECTED it is the explicit retry: a fresh connect (the
-     *  token may have been updated in memory). Resolves with the state after. */
-    retryNow() {
-      if (disposed || liveAttempt) return Promise.resolve(getState());
-      if (authRejected) return activate();
-      if (!reconnecting) return Promise.resolve(getState());
-      if (reconnectHandle != null) { cancel(reconnectHandle); reconnectHandle = null; }
-      reconnectAttempt = 0;
-      return runAttempt('reconnect').then(getState);
-    },
+    /** Manual "retry now" affordance (see retryNow above). */
+    retryNow,
 
     /** Called by App.jsx when the user makes a local card mutation while the initial-load
      *  retry is active. The connection itself is stateless on this — App.jsx tracks
