@@ -583,11 +583,14 @@ function SpineChip({ state, onRetryNow }) {
   // Coral when: auth rejected (credential failure — distinct from unreachable)
   const isAmber = !isAuthRejected && ((active && reconnecting) || (!active && (fallback || serverReachable)));
   const tint = active && !reconnecting ? C.mint : isAuthRejected ? C.coral : isAmber ? C.amber : C.textDim;
-  const Icon = reconnecting ? RefreshCw : active ? Cloud : (fallback || serverReachable) ? AlertTriangle : Cloud;
-  // "retry now" appears during any retry-loop state (mid-session reconnecting, initial-load
-  // retrying, or auth-rejected — auth-rejected retry is explicit-only, never auto). While a
-  // connection attempt is live it is disabled and reads "reconnecting…": the controller
-  // ignores Retry now then (one attempt at a time; see retryControl).
+  // A live connection attempt (including the first connect from pristine Local, which
+  // reads "Local (MCP connecting…)") shows the spinning refresh icon (KBT-LH1-S6/N5).
+  const Icon = (reconnecting || state.attempting) ? RefreshCw : active ? Cloud : (fallback || serverReachable) ? AlertTriangle : Cloud;
+  // "retry now" appears in every state where it does something (mid-session reconnecting,
+  // initial-load retrying, auth-rejected, Local (MCP unavailable) — the last two explicit-
+  // only, never auto). While a connection attempt is live it is disabled and reads
+  // "reconnecting…" (MCP board) or "connecting…" (Local board): the controller ignores
+  // Retry now then (one attempt at a time; see retryControl, KBT-LH1-S5/N1, S6/N5).
   const retry = retryControl(state);
   const canRetry = retry.visible && onRetryNow;
   const chipTitle = isAuthRejected
@@ -601,7 +604,7 @@ function SpineChip({ state, onRetryNow }) {
         color: C.text, fontFamily: F.mono, fontSize: 10, letterSpacing: '0.06em',
         textTransform: 'uppercase', whiteSpace: 'nowrap',
       }}>
-      <Icon size={12} strokeWidth={2} color={tint} style={reconnecting ? { animation: 'spin 1.5s linear infinite' } : undefined} />
+      <Icon size={12} strokeWidth={2} color={tint} style={(reconnecting || state.attempting) ? { animation: 'spin 1.5s linear infinite' } : undefined} />
       {!narrow && state.indicator}
       {canRetry && (
         <button disabled={retry.disabled} aria-disabled={retry.disabled}
@@ -6772,11 +6775,20 @@ export default function App() {
               <AlertTriangle size={12} strokeWidth={2} color={C.amber} />
               Connection lost — showing last-known data. Writes disabled until reconnected.
             </span>
-            <button onClick={handleSpineRetry} style={{
-              background: 'transparent', border: `1px solid ${C.amber}88`, borderRadius: 4,
-              color: C.amber, padding: '2px 8px', cursor: 'pointer',
-              fontFamily: F.mono, fontSize: 10, letterSpacing: '0.05em', textTransform: 'uppercase',
-            }}>Retry now</button>
+            {/* Same enable rule as the chip's control (KBT-LH1-S5/N1): disabled while an
+                attempt is live, when Retry now would do nothing. */}
+            {(() => {
+              const rc = retryControl(spineState);
+              return (
+                <button disabled={rc.disabled} aria-disabled={rc.disabled}
+                  onClick={() => { if (!rc.disabled) handleSpineRetry(); }} style={{
+                    background: 'transparent', border: `1px solid ${C.amber}88`, borderRadius: 4,
+                    color: C.amber, padding: '2px 8px', cursor: rc.disabled ? 'default' : 'pointer',
+                    opacity: rc.disabled ? 0.6 : 1,
+                    fontFamily: F.mono, fontSize: 10, letterSpacing: '0.05em', textTransform: 'uppercase',
+                  }}>{rc.disabled ? rc.label : 'Retry now'}</button>
+              );
+            })()}
           </div>
         )}
         {/* SERVER REACHABLE banner: initial-load recovery, user made local edits → switch? */}
