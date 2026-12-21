@@ -72,12 +72,19 @@ function scheduler() {
  *    real provider's handshake);
  *  - ref.boardGates (array) → getBoard() parks; FAIL / FAIL_AUTH make it fail through
  *    onFatal (the real provider's call() choke point: onFatal BEFORE the throw);
- *  - ref.failBoard ('auth' | 'unreachable') → getBoard() fails through onFatal at once.
+ *  - ref.failBoard ('auth' | 'unreachable') → getBoard() fails through onFatal at once;
+ *  - ref.listGates / ref.failList → the same for list() (card_list);
+ *  - ref.fatalOnBuild → onFatal fires during makeProvider, before it returns.
  * Write ops (WRITE_OPS keys) record their name in p.writes; opFatal(kind) is a user op
  * failing through onFatal.
  */
 function factory(ref, caps) {
   return (hooks = {}) => {
+    // ref.fatalOnBuild ('auth' | 'unreachable') → onFatal fires WHILE the provider is
+    // being built (the controller's candidate variable is still null then).
+    if (ref.fatalOnBuild && typeof hooks.onFatal === 'function') {
+      hooks.onFatal(Object.assign(new Error(`early ${ref.fatalOnBuild}`), { code: ref.fatalOnBuild, fatalKind: ref.fatalOnBuild }));
+    }
     const fatal = (kind) => {
       const err = Object.assign(new Error(`fake ${kind}`), { code: kind, fatalKind: kind });
       if (typeof hooks.onFatal === 'function') hooks.onFatal(err);
@@ -113,6 +120,15 @@ function factory(ref, caps) {
       return { board: { columns: COLUMNS } };
     };
     p.list = async () => {
+      p.listCalls = (p.listCalls || 0) + 1;
+      if (ref.failList) fatal(ref.failList);
+      if (Array.isArray(ref.listGates)) {
+        const d = deferred();
+        ref.listGates.push(d);
+        const out = await d.promise;
+        if (out === FAIL) fatal('unreachable');
+        if (out === FAIL_AUTH) fatal('auth');
+      }
       ref.snap += 1;
       return { cards: [{ id: `snap-${ref.snap}`, title: 'T', column_id: 'todo' }] };
     };
@@ -125,7 +141,7 @@ function factory(ref, caps) {
 }
 
 function setup({ caps = FULL_CAPS, includeArchived } = {}) {
-  const ref = { providers: [], connectGates: null, boardGates: null, failConnect: null, failBoard: null, inFlightConnects: 0, maxConnects: 0, snap: 0 };
+  const ref = { providers: [], connectGates: null, boardGates: null, listGates: null, failConnect: null, failBoard: null, failList: null, fatalOnBuild: null, inFlightConnects: 0, maxConnects: 0, snap: 0 };
   const sched = scheduler();
   const log = [];
   const conn = mc.createMcpConnection({
@@ -579,4 +595,593 @@ test('switchToMcp: the parked provider stays private through its first poll; a f
   assert.equal(conn.isPolling(), false);
   assert.equal(sched.count('backoff'), 1);
   conn.disconnect();
+});
+
+/* ======================= KBT-LH1 (lifecycle hardening, round 2) ======================= */
+
+const ENABLED = Object.freeze({ visible: true, disabled: false, label: 'retry' });
+const states = (log, from = 0) => log.slice(from).filter((e) => e.type === 'state').map((e) => e.st);
+const downErr = () => Object.assign(new Error('down'), { code: 'unreachable' });
+
+/** After a timed-out first poll of a MID-SESSION reconnect: the full sequence. */
+function assertTimedOutReconnect(conn, sched, candidate, label) {
+  const st = conn.getState();
+  assert.equal(st.provider, 'mcp', `${label}: the board keeps its last-known MCP data`);
+  assert.equal(st.reconnecting, true, `${label}: still reconnecting`);
+  assert.equal(st.attempting, false, `${label}: the attempt has ended`);
+  assert.equal(conn.isAttempting(), false, `${label}: no live attempt`);
+  assert.ok(candidate.disconnects >= 1, `${label}: the timed-out candidate was closed`);
+  assert.equal(conn.getProvider(), null, `${label}: the candidate never became the provider`);
+  assert.equal(conn.isPolling(), false, `${label}: no poll timer`);
+  assert.equal(sched.count('poll'), 0, `${label}: no poll timer armed`);
+  assert.equal(sched.count('backoff'), 1, `${label}: exactly one backoff timer armed`);
+  assert.equal(sched.count('ping'), 0, `${label}: no timeout left pending`);
+  assert.deepEqual(mc.retryControl(st), ENABLED, `${label}: Retry now re-enabled`);
+}
+
+/** The next backoff attempt succeeds: connected, one poll timer, a fresh snapshot. */
+async function assertRecoversOnNextBackoff(conn, sched, ref, log) {
+  ref.boardGates = null;
+  ref.listGates = null;
+  const before = applies(log);
+  await sched.fire('backoff');
+  assert.ok(isConnected(conn.getState()), 'the next attempt recovers');
+  assert.equal(conn.getProvider(), last(ref.providers));
+  assert.equal(sched.count('poll'), 1, 'exactly one poll timer');
+  assert.equal(sched.count('backoff'), 0, 'no backoff left');
+  assert.equal(applies(log), before + 1, 'a fresh snapshot was applied');
+}
+
+/* ---- item 1: KBT-LH1-N2 — the first poll has the handshake's timeout ---- */
+
+test('KBT-LH1-N2: a HANGING first-poll board_get times out → candidate closed, still reconnecting, exactly one backoff, Retry now re-enabled; the next attempt recovers with one poll timer', async () => {
+  const { conn, sched, ref, log, run, candidate } = await firstPollWindow();
+  assert.deepEqual(mc.retryControl(conn.getState()), { visible: true, disabled: true, label: mc.RETRY_BUSY_LABEL }, 'attempt live: Retry now disabled');
+  assert.equal(sched.count('ping'), 1, 'the hanging board_get carries a timeout');
+  const before = applies(log);
+
+  await quietly(async () => { await sched.fire('ping'); await run; });
+  assertTimedOutReconnect(conn, sched, candidate, 'board_get timeout');
+
+  // The hung call answering late changes nothing.
+  ref.boardGates[0].resolve();
+  await settle();
+  assert.equal(applies(log), before, 'the late board_get result is not applied');
+  assert.equal(conn.getState().reconnecting, true);
+  assert.equal(sched.count('backoff'), 1, 'still exactly one backoff timer');
+
+  await assertRecoversOnNextBackoff(conn, sched, ref, log);
+  conn.disconnect();
+});
+
+test('KBT-LH1-N2: a HANGING first-poll card_list (board_get answered) times out → the same sequence; the next attempt recovers with one poll timer', async () => {
+  const { conn, sched, ref, log } = await reconnectingCtx();
+  ref.listGates = [];
+  const run = sched.fire('backoff');
+  await settle(() => ref.listGates.length === 1);
+  assert.equal(ref.listGates.length, 1, 'handshake and board_get done, card_list parked');
+  const candidate = last(ref.providers);
+  assert.equal(candidate.boardCalls, 1, 'board_get answered');
+  assert.equal(conn.isAttempting(), true);
+  assert.equal(mc.retryControl(conn.getState()).disabled, true, 'attempt live: Retry now disabled');
+  assert.equal(sched.count('ping'), 1, 'the hanging card_list carries a timeout');
+  const before = applies(log);
+
+  await quietly(async () => { await sched.fire('ping'); await run; });
+  assertTimedOutReconnect(conn, sched, candidate, 'card_list timeout');
+
+  ref.listGates[0].resolve();
+  await settle();
+  assert.equal(applies(log), before, 'the late card_list result is not applied');
+
+  await assertRecoversOnNextBackoff(conn, sched, ref, log);
+  conn.disconnect();
+});
+
+test('KBT-LH1-N2: initial connect whose first-poll board_get hangs times out → Local retrying, one backoff, Retry now enabled; recovery via the switch', async () => {
+  const { conn, sched, ref } = setup();
+  ref.boardGates = [];
+  const p = conn.connect();
+  await settle(() => ref.boardGates.length === 1);
+  const candidate = ref.providers[0];
+  assert.equal(sched.count('ping'), 1, 'the first poll carries a timeout');
+  await quietly(async () => { await sched.fire('ping'); await p; });
+
+  const st = conn.getState();
+  assert.equal(st.provider, 'local');
+  assert.equal(st.reconnecting, true);
+  assert.equal(st.indicator, mc.LOCAL_RETRYING_INDICATOR);
+  assert.equal(st.error && st.error.code, 'timeout');
+  assert.ok(candidate.disconnects >= 1, 'candidate closed');
+  assert.equal(conn.getProvider(), null);
+  assert.equal(sched.count('backoff'), 1, 'exactly one backoff timer');
+  assert.equal(sched.count('poll'), 0);
+  assert.deepEqual(mc.retryControl(st), ENABLED, 'Retry now re-enabled');
+
+  ref.boardGates = null;
+  await sched.fire('backoff');
+  assert.equal(conn.getState().serverReachable, true);
+  await conn.switchToMcp();
+  assert.ok(isConnected(conn.getState()));
+  assert.equal(sched.count('poll'), 1, 'exactly one poll timer');
+  conn.disconnect();
+});
+
+/** On the Local path after a timed-out first poll: Local retrying, the full sequence. */
+function assertTimedOutLocal(conn, sched, candidate, label) {
+  const st = conn.getState();
+  assert.equal(st.provider, 'local', `${label}: Local`);
+  assert.equal(st.reconnecting, true, `${label}: in the Local retry loop`);
+  assert.equal(st.indicator, mc.LOCAL_RETRYING_INDICATOR, `${label}: Local retrying`);
+  assert.equal(st.error && st.error.code, 'timeout', `${label}: the timeout is the error`);
+  assert.equal(st.attempting, false, `${label}: the attempt has ended`);
+  assert.equal(conn.isAttempting(), false, `${label}: no live attempt`);
+  assert.ok(candidate.disconnects >= 1, `${label}: the timed-out candidate was closed`);
+  assert.equal(conn.getProvider(), null, `${label}: never the provider`);
+  assert.equal(sched.count('poll'), 0, `${label}: no poll timer`);
+  assert.equal(sched.count('backoff'), 1, `${label}: exactly one backoff timer`);
+  assert.equal(sched.count('ping'), 0, `${label}: no timeout left pending`);
+  assert.deepEqual(mc.retryControl(st), ENABLED, `${label}: Retry now re-enabled`);
+}
+
+test('KBT-LH1-N2: initial connect whose first-poll card_list hangs (board_get answered) times out → the full Local sequence; a hanging switch first poll too; then recovery with one poll timer and a fresh snapshot', async () => {
+  const { conn, sched, ref, log } = setup();
+  ref.listGates = [];
+  const p = conn.connect();
+  await settle(() => ref.listGates.length === 1);
+  const candidate = ref.providers[0];
+  assert.equal(candidate.boardCalls, 1, 'board_get answered');
+  assert.equal(sched.count('ping'), 1, 'the hanging card_list carries a timeout');
+  await quietly(async () => { await sched.fire('ping'); await p; });
+  assertTimedOutLocal(conn, sched, candidate, 'initial card_list timeout');
+  ref.listGates[0].resolve();
+  await settle();
+  assert.equal(applies(log), 0, 'the late card_list result is not applied');
+
+  // The background attempt parks the server as reachable; the SWITCH's first poll hangs.
+  ref.listGates = null;
+  await sched.fire('backoff');
+  assert.equal(conn.getState().serverReachable, true);
+  const parked = last(ref.providers);
+  ref.boardGates = [];
+  const sw = conn.switchToMcp();
+  await settle(() => ref.boardGates.length === 1);
+  assert.equal(sched.count('ping'), 1, 'the switch first poll carries a timeout');
+  assert.deepEqual(mc.retryControl(conn.getState()), { visible: true, disabled: true, label: mc.RETRY_CONNECTING_LABEL }, 'switch live: disabled');
+  await quietly(async () => { await sched.fire('ping'); await sw; });
+  assertTimedOutLocal(conn, sched, parked, 'switch board_get timeout');
+
+  // Recovery: the next background attempt finds it reachable, the switch succeeds.
+  ref.boardGates = null;
+  await sched.fire('backoff');
+  assert.equal(conn.getState().serverReachable, true);
+  await conn.switchToMcp();
+  assert.ok(isConnected(conn.getState()), 'connected');
+  assert.equal(conn.getProvider(), last(ref.providers));
+  assert.equal(sched.count('poll'), 1, 'exactly one poll timer');
+  assert.equal(sched.count('backoff'), 0, 'no backoff left');
+  assert.equal(applies(log), 1, 'a fresh snapshot was applied');
+  conn.disconnect();
+});
+
+/* ---- item 2: KBT-LH1-S5/N1 — Retry now from Local (MCP unavailable); button ⇔ action ---- */
+
+/** Local (MCP unavailable): connected, then a user op fails unreachable (no poll in flight). */
+async function localUnavailableCtx() {
+  const ctx = setup();
+  await ctx.conn.connect();
+  await assert.rejects(ctx.conn.getProvider().opFatal('unreachable'));
+  const st = ctx.conn.getState();
+  assert.equal(st.indicator, mc.MCP_UNAVAILABLE_INDICATOR, 'Local (MCP unavailable)');
+  assert.equal(st.reconnecting, false);
+  assert.equal(ctx.sched.count('backoff'), 0, 'no automatic retry loop');
+  return ctx;
+}
+
+test('KBT-LH1-S5/N1: in Local (MCP unavailable) Retry now starts a fresh single attempt; a second Retry now while it runs does nothing; success connects with one poll timer', async () => {
+  const { conn, sched, ref } = await localUnavailableCtx();
+  assert.deepEqual(mc.retryControl(conn.getState()), ENABLED, 'the button is enabled');
+  const made = ref.providers.length;
+  ref.connectGates = [];
+  const p = conn.retryNow();
+  await settle(() => ref.connectGates.length === 1);
+  assert.equal(ref.providers.length, made + 1, 'Retry now started an attempt');
+  assert.equal(conn.isAttempting(), true);
+  assert.deepEqual(mc.retryControl(conn.getState()), { visible: true, disabled: true, label: mc.RETRY_CONNECTING_LABEL });
+  await conn.retryNow();
+  await conn.retry();
+  await settle();
+  assert.equal(ref.providers.length, made + 1, 'no second attempt');
+  assert.equal(ref.maxConnects, 1, 'never two handshakes');
+  ref.connectGates[0].resolve();
+  await p;
+  assert.ok(isConnected(conn.getState()));
+  assert.equal(sched.count('poll'), 1, 'exactly one poll timer');
+  conn.disconnect();
+});
+
+/* Button ⇔ action, per controller state (KBT-LH1-S5/N1). */
+
+/** Enabled, and Retry now starts exactly one attempt (parked on its handshake).
+ *  Returns { p } — the attempt's promise WRAPPED: an async function returning the bare
+ *  promise would adopt it, and awaiting the helper would wait for the parked attempt. */
+async function retryActs(ctx, label) {
+  const { conn, ref } = ctx;
+  assert.deepEqual(mc.retryControl(conn.getState()), ENABLED, `${label}: enabled`);
+  const made = ref.providers.length;
+  ref.connectGates = [];
+  const p = conn.retryNow();
+  await settle(() => ref.connectGates.length === 1);
+  assert.equal(ref.providers.length, made + 1, `${label}: Retry now started one attempt`);
+  assert.equal(conn.isAttempting(), true, `${label}: the attempt is live`);
+  return { p };
+}
+/** Not enabled, and Retry now changes nothing. */
+async function retryInert(ctx, label, expectControl) {
+  const { conn, ref } = ctx;
+  const ctl = mc.retryControl(conn.getState());
+  if (expectControl) assert.deepEqual(ctl, expectControl, `${label}: control`);
+  else assert.deepEqual(ctl, { visible: false, disabled: true, label: 'retry' }, `${label}: no control`);
+  const made = ref.providers.length;
+  const before = conn.getState();
+  await conn.retryNow();
+  await settle();
+  const after = conn.getState();
+  assert.equal(ref.providers.length, made, `${label}: Retry now started nothing`);
+  for (const k of ['provider', 'reconnecting', 'attempting', 'indicator', 'serverReachable', 'fallback']) {
+    assert.deepEqual(after[k], before[k], `${label}: ${k} unchanged`);
+  }
+}
+const BUSY_MCP = Object.freeze({ visible: true, disabled: true, label: 'reconnecting…' });
+const BUSY_LOCAL = Object.freeze({ visible: true, disabled: true, label: 'connecting…' });
+
+test('KBT-LH1-S5/N1 button ⇔ action: no MCP target → no control, Retry now inert', async () => {
+  const sched = scheduler();
+  const conn = mc.createMcpConnection({ config: { data_source: 'auto' }, makeProvider: () => { throw new Error('never'); }, schedule: sched.schedule, cancel: sched.cancel });
+  await conn.connect();
+  await retryInert({ conn, ref: { providers: [] } }, 'no MCP target');
+});
+
+test('KBT-LH1-S5/N1 button ⇔ action: pristine, first connect live, connected, disposed → no control, Retry now inert', async () => {
+  {
+    const ctx = setup();
+    await retryInert(ctx, 'pristine before connect');
+    ctx.ref.connectGates = [];
+    const p = ctx.conn.connect();
+    await settle(() => ctx.ref.connectGates.length === 1);
+    await retryInert(ctx, 'first connect from pristine Local');
+    ctx.ref.connectGates[0].resolve();
+    await p;
+    ctx.ref.connectGates = null;
+    await retryInert(ctx, 'connected');
+    ctx.conn.disconnect();
+    await retryInert(ctx, 'disposed');
+  }
+});
+
+test('KBT-LH1-S5/N1 button ⇔ action: mid-session reconnecting — waiting: enabled and acts; attempt live: disabled "reconnecting…" and inert', async () => {
+  const ctx = await reconnectingCtx();
+  const { p } = await retryActs(ctx, 'mid-session reconnecting, waiting');
+  await retryInert(ctx, 'mid-session reconnect attempt live', BUSY_MCP);
+  ctx.ref.connectGates[0].resolve(downErr());
+  await quietly(() => p);
+  assert.deepEqual(mc.retryControl(ctx.conn.getState()), ENABLED, 'failed → waiting again: enabled');
+  ctx.conn.disconnect();
+});
+
+test('KBT-LH1-S5/N1 button ⇔ action: Local retry loop — waiting acts; attempt live, server reachable and switch live are inert', async () => {
+  const ctx = setup();
+  ctx.ref.failConnect = 'unreachable';
+  await quietly(() => ctx.conn.connect());
+  ctx.ref.failConnect = null;
+  const { p } = await retryActs(ctx, 'Local retry loop, waiting');
+  await retryInert(ctx, 'Local retry-loop attempt live', BUSY_LOCAL);
+  ctx.ref.connectGates[0].resolve();
+  await p;
+  ctx.ref.connectGates = null;
+  assert.equal(ctx.conn.getState().serverReachable, true);
+  await retryInert(ctx, 'server reachable (the switch is the action)');
+  ctx.ref.boardGates = [];
+  const sw = ctx.conn.switchToMcp();
+  await settle(() => ctx.ref.boardGates.length === 1);
+  await retryInert(ctx, 'switch attempt live', BUSY_LOCAL);
+  ctx.ref.boardGates[0].resolve();
+  await sw;
+  assert.ok(isConnected(ctx.conn.getState()));
+  ctx.conn.disconnect();
+});
+
+test('KBT-LH1-S5/N1 button ⇔ action: auth-rejected acts; its attempt live is inert', async () => {
+  const ctx = setup();
+  ctx.ref.failConnect = 'auth';
+  await ctx.conn.connect();
+  ctx.ref.failConnect = null;
+  assert.equal(ctx.conn.getState().indicator, mc.AUTH_REJECTED_INDICATOR);
+  const { p } = await retryActs(ctx, 'auth-rejected');
+  await retryInert(ctx, 'attempt from auth-rejected live', BUSY_LOCAL);
+  ctx.ref.connectGates[0].resolve();
+  await p;
+  assert.ok(isConnected(ctx.conn.getState()));
+  ctx.conn.disconnect();
+});
+
+test('KBT-LH1-S5/N1 button ⇔ action: Local (MCP unavailable) acts; its attempt live is inert', async () => {
+  const ctx = await localUnavailableCtx();
+  const { p } = await retryActs(ctx, 'Local (MCP unavailable)');
+  await retryInert(ctx, 'attempt from Local (MCP unavailable) live', BUSY_LOCAL);
+  ctx.ref.connectGates[0].resolve();
+  await p;
+  assert.ok(isConnected(ctx.conn.getState()));
+  ctx.conn.disconnect();
+});
+
+/* ---- item 3: KBT-LH1-S6/N5 — a connecting indicator; one label ---- */
+
+test('KBT-LH1-S6/N5: the initial connect from pristine Local shows "Local (MCP connecting…)" until the first snapshot is applied', async () => {
+  const { conn, ref, log } = setup();
+  ref.boardGates = [];
+  const p = conn.connect();
+  await settle(() => ref.boardGates.length === 1);
+  const st = conn.getState();
+  assert.equal(st.indicator, mc.LOCAL_CONNECTING_INDICATOR, 'connecting indicator while the attempt runs');
+  assert.equal(st.attempting, true);
+  assert.equal(st.provider, 'local');
+  assert.equal(last(log).type, 'state', 'the connecting state was emitted');
+  assert.equal(last(log).st.indicator, mc.LOCAL_CONNECTING_INDICATOR);
+  assert.equal(mc.retryControl(st).visible, false, 'no retry control: nothing has failed yet');
+
+  ref.boardGates[0].resolve();
+  await p;
+  const applyAt = log.findIndex((e) => e.type === 'apply');
+  const before = log.slice(0, applyAt).filter((e) => e.type === 'state');
+  assert.ok(before.length >= 1, 'a state was emitted before the snapshot');
+  for (const e of before) assert.equal(e.st.indicator, mc.LOCAL_CONNECTING_INDICATOR, 'connecting until the snapshot is applied');
+  assert.equal(conn.getState().indicator, mc.mcpIndicator('Fake'), 'then connected');
+  conn.disconnect();
+});
+
+test('KBT-LH1-S6/N5: during the switch and every Local-origin attempt the indicator and the Retry now button use ONE label ("connecting…"), never "reconnecting…" beside it', async () => {
+  const { conn, sched, ref } = setup();
+  const view = () => { const st = conn.getState(); return { st, ctl: mc.retryControl(st) }; };
+  const assertOneLabel = (label) => {
+    const { st, ctl } = view();
+    assert.equal(st.indicator, mc.LOCAL_CONNECTING_INDICATOR, `${label}: indicator`);
+    assert.equal(ctl.label, mc.RETRY_CONNECTING_LABEL, `${label}: button label`);
+    assert.doesNotMatch(`${st.indicator} ${ctl.label}`, /reconnecting/, `${label}: no "reconnecting…" beside "connecting"`);
+  };
+  ref.failConnect = 'unreachable';
+  await quietly(() => conn.connect());
+  ref.failConnect = null;
+  ref.connectGates = [];
+  const run = sched.fire('backoff');                     // Local retry-loop attempt
+  await settle(() => ref.connectGates.length === 1);
+  assertOneLabel('Local retry-loop attempt');
+  ref.connectGates[0].resolve();
+  await run;
+  ref.connectGates = null;
+  assert.equal(conn.getState().serverReachable, true);
+  ref.boardGates = [];
+  const sw = conn.switchToMcp();                         // the switch
+  await settle(() => ref.boardGates.length === 1);
+  assertOneLabel('switch');
+  ref.boardGates[0].resolve();
+  await sw;
+  assert.ok(isConnected(conn.getState()));
+  conn.disconnect();
+});
+
+/* ---- item 4: KBT-LH1-S1/N4 — a parked user-op failure outranks a poll's third strike ---- */
+
+test('KBT-LH1-S1/N4: with two prior strikes, a user op\'s unreachable parked behind a poll that then fails (3rd strike) → Local (MCP unavailable), not reconnecting', async () => {
+  const { conn, sched, ref } = setup();
+  await conn.connect();
+  ref.failBoard = 'unreachable';
+  await quietly(async () => { await sched.fire('poll'); await sched.fire('poll'); });   // strikes 1, 2
+  ref.failBoard = null;
+  assert.equal(conn.isReconnecting(), false, 'two strikes tolerated');
+  ref.boardGates = [];
+  const tick = sched.fire('poll');
+  await settle(() => ref.boardGates.length === 1);
+  await assert.rejects(conn.getProvider().opFatal('unreachable'));   // the user op fails, parked
+  ref.boardGates[0].resolve(FAIL);                                     // the poll fails: strike 3
+  await quietly(() => tick);
+  const st = conn.getState();
+  assert.equal(st.provider, 'local', 'the user op\'s verdict wins');
+  assert.equal(st.indicator, mc.MCP_UNAVAILABLE_INDICATOR);
+  assert.equal(st.reconnecting, false, 'not reconnecting');
+  assert.equal(conn.isReconnecting(), false);
+  assert.equal(sched.count('backoff'), 0, 'no reconnect loop');
+  assert.equal(sched.count('poll'), 0, 'no poll timer');
+  assert.deepEqual(mc.retryControl(st), ENABLED, 'Retry now offered (and works — see S5/N1)');
+  conn.disconnect();
+});
+
+/* ---- item 5: KBT-LH1-N3 — no flip between Local and MCP-reconnecting ---- */
+
+test('KBT-LH1-N3: a retry from auth-rejected (after a mid-session 401) that fails stays on the Local retry path — no MCP-reconnecting state, no MCP model — through the next backoff ticks', async () => {
+  const { conn, sched, ref, log } = setup();
+  await conn.connect();
+  ref.failBoard = 'auth';
+  await quietly(() => sched.fire('poll'));
+  ref.failBoard = null;
+  assert.equal(conn.getState().indicator, mc.AUTH_REJECTED_INDICATOR, 'auth-rejected after being connected');
+  const mark = log.length;
+  const appliesBefore = applies(log);
+
+  ref.failConnect = 'unreachable';
+  await quietly(() => conn.retryNow());
+  assert.equal(conn.getState().indicator, mc.LOCAL_RETRYING_INDICATOR, 'the failed retry → Local retrying');
+  assert.equal(sched.count('backoff'), 1);
+  await quietly(() => sched.fire('backoff'));            // the next tick fails too
+  assert.equal(conn.getState().indicator, mc.LOCAL_RETRYING_INDICATOR, 'still Local retrying after the tick');
+  assert.equal(sched.count('backoff'), 1);
+  ref.failConnect = null;
+  await sched.fire('backoff');                           // the server is back
+  assert.equal(conn.getState().serverReachable, true, 'reachable → the App decides (Local path)');
+
+  for (const st of states(log, mark)) {
+    assert.equal(st.provider, 'local', `never an MCP state on the Local path (saw "${st.indicator}")`);
+    assert.doesNotMatch(st.indicator, /^MCP:/);
+  }
+  assert.equal(applies(log), appliesBefore, 'no MCP model was applied');
+  conn.disconnect();
+});
+
+test('KBT-LH1-N3: a retry from Local (MCP unavailable) that fails stays on the Local retry path through the next backoff tick', async () => {
+  const { conn, sched, ref, log } = await localUnavailableCtx();
+  const mark = log.length;
+  const appliesBefore = applies(log);
+  ref.failConnect = 'unreachable';
+  await quietly(() => conn.retryNow());
+  assert.equal(conn.getState().indicator, mc.LOCAL_RETRYING_INDICATOR);
+  await quietly(() => sched.fire('backoff'));
+  assert.equal(conn.getState().indicator, mc.LOCAL_RETRYING_INDICATOR, 'still Local retrying after the tick');
+  for (const st of states(log, mark)) assert.equal(st.provider, 'local', `never an MCP state (saw "${st.indicator}")`);
+  assert.equal(applies(log), appliesBefore, 'no MCP model applied');
+  conn.disconnect();
+});
+
+test('KBT-LH1-N3: conn.retry() during mid-session reconnecting is a no-op while an attempt is live, never collapses to Local (also when it fails), and the next tick stays MCP-reconnecting', async () => {
+  const { conn, sched, ref, log } = await reconnectingCtx();
+  const mark = log.length;
+  // retry() while an attempt is live → nothing
+  ref.connectGates = [];
+  const run = sched.fire('backoff');
+  await settle(() => ref.connectGates.length === 1);
+  const made = ref.providers.length;
+  await conn.retry();
+  await conn.connect();
+  await settle();
+  assert.equal(ref.providers.length, made, 'retry()/connect() started no second attempt');
+  ref.connectGates[0].resolve(downErr());
+  await quietly(() => run);
+  ref.connectGates = null;
+  // retry() in the backoff wait → the next reconnect attempt now; it fails
+  ref.failConnect = 'unreachable';
+  await quietly(() => conn.retry());
+  let st = conn.getState();
+  assert.equal(st.provider, 'mcp', 'still the MCP board');
+  assert.equal(st.reconnecting, true, 'still reconnecting');
+  assert.equal(sched.count('backoff'), 1, 'one backoff timer');
+  await quietly(() => sched.fire('backoff'));            // the next tick fails too
+  st = conn.getState();
+  assert.equal(st.provider, 'mcp');
+  assert.equal(st.reconnecting, true);
+  for (const s of states(log, mark)) assert.equal(s.provider, 'mcp', `never collapsed to Local (saw "${s.indicator}")`);
+  ref.failConnect = null;
+  await conn.retry();
+  assert.ok(isConnected(conn.getState()), 'retry() recovers once the server is back');
+  assert.equal(sched.count('poll'), 1);
+  conn.disconnect();
+});
+
+/* ---- item 6: Neon one-liners ---- */
+
+test('KBT-LH1 (Neon): degradeOnFatal ignores a fatal with no current provider — a 401 raised while a candidate is still being built does not auth-reject', async () => {
+  const { conn, sched, ref } = setup();
+  ref.fatalOnBuild = 'auth';
+  await conn.connect();
+  ref.fatalOnBuild = null;
+  const st = conn.getState();
+  assert.notEqual(st.indicator, mc.AUTH_REJECTED_INDICATOR, 'not auth-rejected by a source-less fatal');
+  assert.ok(isConnected(st), 'the attempt completed');
+  assert.equal(sched.count('poll'), 1);
+  // and the same during a mid-session reconnect attempt (no current provider)
+  ref.failBoard = 'unreachable';
+  await quietly(async () => { for (let i = 0; i < 3; i += 1) await sched.fire('poll'); });
+  ref.failBoard = null;
+  ref.fatalOnBuild = 'auth';
+  await sched.fire('backoff');
+  ref.fatalOnBuild = null;
+  assert.ok(isConnected(conn.getState()), 'the reconnect completed');
+  conn.disconnect();
+});
+
+test('KBT-LH1 (Neon): promote() arms the poll timer before "connected" is emitted (initial connect and recovery)', async () => {
+  const { conn, sched, ref } = setup();
+  const seen = [];
+  conn.subscribe((st) => { if (isConnected(st)) seen.push({ polling: conn.isPolling(), timers: sched.count('poll') }); });
+  await conn.connect();
+  ref.failBoard = 'unreachable';
+  await quietly(async () => { for (let i = 0; i < 3; i += 1) await sched.fire('poll'); });
+  ref.failBoard = null;
+  await sched.fire('backoff');
+  assert.equal(seen.length, 2, 'connected twice');
+  for (const s of seen) assert.deepEqual(s, { polling: true, timers: 1 }, 'a subscriber seeing connected sees one poll timer');
+  conn.disconnect();
+});
+
+/* ---- Neon's missing paths ---- */
+
+test('switchToMcp: the switch attempt\'s first poll fails with 401 → auth-rejected at once, parked candidate closed, no backoff, no poll timer', async () => {
+  const { conn, sched, ref } = setup();
+  ref.failConnect = 'unreachable';
+  await quietly(() => conn.connect());
+  ref.failConnect = null;
+  await sched.fire('backoff');
+  assert.equal(conn.getState().serverReachable, true);
+  const parked = last(ref.providers);
+  ref.boardGates = [];
+  const sw = conn.switchToMcp();
+  await settle(() => ref.boardGates.length === 1);
+  ref.boardGates[0].resolve(FAIL_AUTH);
+  await quietly(() => sw);
+  const st = conn.getState();
+  assert.equal(st.indicator, mc.AUTH_REJECTED_INDICATOR);
+  assert.equal(st.error && st.error.code, 'auth');
+  assert.equal(conn.getProvider(), null);
+  assert.ok(parked.disconnects >= 1, 'the parked candidate was closed');
+  assert.equal(sched.count('backoff'), 0, 'no backoff hiding the token error');
+  assert.equal(sched.count('poll'), 0);
+  assert.deepEqual(mc.retryControl(st), ENABLED, 'explicit retry offered');
+  conn.disconnect();
+});
+
+test('list() failing after getBoard() succeeds — in a reconnect first poll: candidate closed, still reconnecting, backoff armed, then recovery', async () => {
+  const { conn, sched, ref, log } = await reconnectingCtx();
+  ref.failList = 'unreachable';
+  await quietly(() => sched.fire('backoff'));
+  const candidate = last(ref.providers);
+  assert.equal(candidate.boardCalls, 1, 'board_get succeeded');
+  assert.equal(candidate.listCalls, 1, 'card_list was called and failed');
+  const st = conn.getState();
+  assert.equal(st.provider, 'mcp');
+  assert.equal(st.reconnecting, true);
+  assert.ok(candidate.disconnects >= 1);
+  assert.equal(conn.getProvider(), null);
+  assert.equal(sched.count('backoff'), 1);
+  assert.equal(sched.count('poll'), 0);
+  ref.failList = null;
+  await assertRecoversOnNextBackoff(conn, sched, ref, log);
+  conn.disconnect();
+});
+
+test('list() failing after getBoard() succeeds — at initial connect → Local retrying; in background polls → strikes, the 3rd enters reconnecting', async () => {
+  {
+    const { conn, sched, ref } = setup();
+    ref.failList = 'unreachable';
+    await quietly(() => conn.connect());
+    const st = conn.getState();
+    assert.equal(st.provider, 'local');
+    assert.equal(st.indicator, mc.LOCAL_RETRYING_INDICATOR);
+    assert.ok(ref.providers[0].disconnects >= 1);
+    assert.equal(sched.count('backoff'), 1);
+    conn.disconnect();
+  }
+  {
+    const { conn, sched, ref } = setup();
+    await conn.connect();
+    ref.failList = 'unreachable';
+    await quietly(async () => { await sched.fire('poll'); await sched.fire('poll'); });
+    assert.equal(conn.isReconnecting(), false, 'two list() strikes tolerated');
+    assert.ok(isConnected(conn.getState()));
+    await quietly(() => sched.fire('poll'));
+    assert.equal(conn.isReconnecting(), true, 'the 3rd list() failure enters reconnecting');
+    assert.equal(sched.count('backoff'), 1);
+    ref.failList = null;
+    await sched.fire('backoff');
+    assert.ok(isConnected(conn.getState()));
+    assert.equal(sched.count('poll'), 1);
+    conn.disconnect();
+  }
 });
