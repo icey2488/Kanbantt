@@ -31,7 +31,7 @@ import process from 'node:process';
 import { HELPER_SCRIPT, JobGroup } from './parity-job-group.js';
 import { spawnRealSpine, verifySpineIdentity, PROTECTED_ROOTS_ENV } from './parity-lifecycle.js';
 import { ScratchFolder, identityAt } from './parity-scratch-folder.js';
-import { alive, endScratch, removeSameFolder, withFixtures } from './parity-test-fixtures.js';
+import { alive, endScratch, removeSameFolder, removeTree, withFixtures } from './parity-test-fixtures.js';
 
 const TIMEOUT_MS = 90_000;
 const WINDOWS_ONLY = process.platform === 'win32' ? false : 'Windows job objects only';
@@ -201,8 +201,6 @@ function freePort() {
   });
 }
 
-const removeTree = (dir) => rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
-
 /** A stub checkout in a temp folder. Its cleanup ends every stub process, then removes it. */
 function makeStub(defer, mode = 'serve') {
   assert.ok(pythonPath, 'CLAUNKER_SPINE_REPO_PATH must name the spine checkout (its venv python is used, read only)');
@@ -217,7 +215,7 @@ function makeStub(defer, mode = 'serve') {
   defer(async () => {
     stub.flag('die');
     await waitUntil(() => !stub.pids().some(alive), 'every stub process to exit', 70_000);
-    removeTree(dir);
+    await removeTree(dir);
   });
   for (const d of ['spine_server', 'spine', 'flags', 'pids']) mkdirSync(join(dir, d));
   writeFileSync(join(dir, 'spine_server', '__init__.py'), '');
@@ -451,12 +449,11 @@ host.JobHost.stop_group = lambda self: (
 `;
 
 test('KBT-SG1-S1: a stop that fails during test cleanup fails the test and keeps the scratch folder while its process is alive', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {
-  const stub = makeStub(defer);
-  const helperScript = patchedHelper(stub, REFUSE_STOP);
   for (const bodyError of [null, new Error('the body failed')]) {
+    const stub = makeStub(defer);
+    const helperScript = patchedHelper(stub, REFUSE_STOP);
     let real = null;
     const ran = [];
-    stub.unflag('refuse-stop');
     defer(() => { stub.unflag('refuse-stop'); return real?.stop(); });
     // A test of its own: started the way every test here starts one, its stop then fails.
     const result = await withFixtures(async (inner) => {
@@ -465,7 +462,7 @@ test('KBT-SG1-S1: a stop that fails during test cleanup fails the test and keeps
       stub.flag('refuse-stop');
       if (bodyError) throw bodyError;
     }).then(() => null, (e) => e);
-    const pid = stub.pids('server').at(-1);
+    const [pid] = stub.pids('server');
     const seen = { processAlive: alive(pid), folderKept: existsSync(real.dbDir) };
     t.diagnostic(`body ${bodyError ? 'failed' : 'passed'}: process alive ${seen.processAlive}, folder kept ${seen.folderKept}; the test: ${plain(result)}`);
     assert.deepEqual(seen, { processAlive: true, folderKept: true }, 'the folder is kept while its process is alive');
@@ -896,7 +893,7 @@ test('KBT-LH3-S3: a database or side file that already exists before the first w
     assert.match(e.message, /already exists|not the database/, name);
     assert.deepEqual(stub.pids(), [], `${name}: nothing ran`);
     assert.deepEqual(e.helperPids ?? [], [], `${name}: not even a helper`);
-    removeSameFolder(created.dir, created.identity); // so no process can be using it
+    await removeSameFolder(created.dir, created.identity); // so no process can be using it
   }
 }));
 

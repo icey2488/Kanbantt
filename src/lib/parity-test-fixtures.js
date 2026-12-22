@@ -27,13 +27,24 @@ export function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
+/** Deletes a folder whose processes are gone. Windows can hold a process's working folder for
+ *  a moment after its PID is gone (60 to 90 ms measured), and rmSync's own retries do not
+ *  cover that refusal, so it is tried again here for up to 5 s, then thrown. */
+export async function removeTree(dir) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try { rmSync(dir, { recursive: true, force: true }); return; } catch (e) { if (Date.now() > deadline) throw e; }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 /** Deletes `dir` only if it is still the folder with `identity`, never on its name alone
  *  (KBT-SG1-S1). For a folder no process uses any more; an absent one is fine. */
-export function removeSameFolder(dir, identity) {
+export async function removeSameFolder(dir, identity) {
   const now = identityAt(dir);
   if (now === null) return;
   if (now !== identity) throw new Error(`the scratch folder is kept: ${dir} is not the folder the harness created`);
-  rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  await removeTree(dir);
 }
 
 /** The teardown of one scratch spine (KBT-SG1-S1). `stop` is the target's stop() or a failed
@@ -57,5 +68,5 @@ export async function endScratch({ dbDir, dbDirIdentity, stop, pids }, { unknown
     if (Date.now() > deadline) throw new Error(`the scratch folder is kept: ${dbDir}: still alive: pid ${left.join(', ')}`);
     await new Promise((r) => setTimeout(r, 25));
   }
-  removeSameFolder(dbDir, dbDirIdentity);
+  await removeSameFolder(dbDir, dbDirIdentity);
 }
