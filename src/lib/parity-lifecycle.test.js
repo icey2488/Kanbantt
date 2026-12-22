@@ -2,11 +2,13 @@
  * KBT-LH2 part A — the parity harness's real-spine LIFECYCLE (parity-lifecycle.js):
  *  - S2/N6: start, stop, stopKeepDb and restart are serialised; stop is terminal before
  *    its first await; a stop cancels a restart's retry loop;
- *  - S1/N6: readiness is the harness's OWN spine (token identity + a live child), so a
- *    foreign listener on the port fails clearly, on initial start and on restart;
- *  - N5: a stop kills only the PID tree the harness spawned (taskkill /PID <pid> /T /F on
- *    Windows), with time limits, and waits for the port to close;
+ *  - S1/N6: readiness is the harness's OWN spine (its process group owns the port, then
+ *    token identity), so a foreign listener on the port fails clearly, naming the holder,
+ *    on initial start and on restart;
+ *  - N5: a stop ends only the process group the harness started, with time limits, and
+ *    waits for the port to be free;
  *  - S3: the scratch database is validated inside the harness; port 8848 is refused.
+ * The process group itself is tested against a stub in parity-process-group.test.js.
  *
  * Every real spine here is a SCRATCH spine on an ephemeral port with a fresh temp DB;
  * nothing points at the live spine, its database or its port. Needs
@@ -18,14 +20,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { basename, delimiter, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import net from 'node:net';
 import process from 'node:process';
 
 import {
-  spawnRealSpine, assertScratchDbPath, treeKillCommand, verifySpineIdentity, LIVE_SPINE_PORT,
+  spawnRealSpine, assertScratchDbPath, verifySpineIdentity, LIVE_SPINE_PORT,
   PROTECTED_ROOTS_ENV, protectedRoots,
 } from './parity-lifecycle.js';
 
@@ -79,19 +81,6 @@ async function assertStoppedForGood(real, label) {
   assert.equal(existsSync(real.dbDir), false, `${label}: the temp DB folder was removed`);
 }
 
-/* ---------------- N5: the kill command targets only the spawned PID's tree ---------------- */
-
-test('KBT-LH2-N5: the Windows stop command is taskkill on the spawned PID with its tree — never an image name or a port — and refuses anything but a real child PID', () => {
-  const cmd = treeKillCommand(4242);
-  assert.match(cmd.file, /[\\/]System32[\\/]taskkill\.exe$/i, 'taskkill from System32 (not a PATH lookup)');
-  assert.deepEqual(cmd.args, ['/PID', '4242', '/T', '/F'], 'exactly /PID <pid> /T /F');
-  const joined = cmd.args.join(' ');
-  assert.doesNotMatch(joined, /\/IM|\/FI|python|\.exe|8848/i, 'no image name, filter or port');
-  for (const bad of [0, -1, 1.5, Number.NaN, '4242', null, undefined, process.pid]) {
-    assert.throws(() => treeKillCommand(bad), /refusing to kill/, `refuses ${String(bad)}`);
-  }
-});
-
 /* ---------------- S3: the scratch database is validated by the harness ---------------- */
 
 /** Run `fn` with KANBANTT_PROTECTED_ROOTS set to `value` (undefined = unset), then restore
@@ -140,18 +129,18 @@ test('KBT-LH2-S3: the harness refuses a scratch database outside a fresh spine_p
   }
   withProtectedRoots(undefined, () => {
     assert.throws(() => assertScratchDbPath(join(fakeCheckout, 'spine_probe_x', 'spine.db'), { hermesRepoPath: fakeCheckout }), /Spine checkout/);
+    assert.throws(() => assertScratchDbPath(resolve(tmpdir(), 'other', 'spine.db')), /harness temp directory/);
+    assert.throws(() => assertScratchDbPath(resolve(tmpdir(), 'nested', 'spine_probe_x', 'spine.db')), /directly under the OS temp folder/);
+    assert.throws(() => assertScratchDbPath(''), /no path/);
+    const dir = mkdtempSync(join(tmpdir(), 'spine_probe_'));
+    try {
+      const existing = join(dir, 'spine.db');
+      writeFileSync(existing, '');
+      assert.throws(() => assertScratchDbPath(existing), /already exists/, 'a reused database is refused');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
-  assert.throws(() => assertScratchDbPath(resolve(tmpdir(), 'other', 'spine.db')), /harness temp directory/);
-  assert.throws(() => assertScratchDbPath(resolve(tmpdir(), 'nested', 'spine_probe_x', 'spine.db')), /directly under the OS temp folder/);
-  assert.throws(() => assertScratchDbPath(''), /no path/);
-  const dir = mkdtempSync(join(tmpdir(), 'spine_probe_'));
-  try {
-    const existing = join(dir, 'spine.db');
-    writeFileSync(existing, '');
-    assert.throws(() => assertScratchDbPath(existing), /already exists/, 'a reused database is refused');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 test('KBT-LH2-S3: spawnRealSpine refuses the live port 8848 before creating or spawning anything', async () => {
@@ -179,6 +168,14 @@ test('KBT-LH2-S1: the identity check refuses a foreign listener that accepts any
   }
 });
 
+/** A failed start names the process that holds the port: this test process, by its PID and
+ *  file name (never a path). Windows only: elsewhere there is no listener table to read. */
+function assertNamesThisHolder(err, port, label) {
+  if (process.platform !== 'win32') return;
+  assert.deepEqual(err.portHolder, { pid: process.pid, name: basename(process.execPath) }, `${label}: the holder`);
+  assert.ok(err.message.includes(`port ${port} is held by pid ${process.pid} (${basename(process.execPath)})`), `${label}: named in the message (${err.message})`);
+}
+
 test('KBT-LH2-S1: initial start with a FOREIGN listener on the chosen port fails clearly; the child is gone and the temp DB removed', { timeout: REAL_TIMEOUT_MS }, async () => {
   requireRepo();
   for (const mode of ['accept-all', 'reject-all']) {
@@ -190,6 +187,7 @@ test('KBT-LH2-S1: initial start with a FOREIGN listener on the chosen port fails
         (e) => { err = e; },
       );
       assert.match(err.message, /spine-unavailable: .*(not as the harness's spine|exited)/, `${mode}: a clear failure (${err.message})`);
+      assertNamesThisHolder(err, f.port, mode);
       assert.ok(err.spawnedPids.length >= 1, `${mode}: a child was spawned`);
       for (const pid of err.spawnedPids) assert.equal(alive(pid), false, `${mode}: spawned pid ${pid} is gone`);
       assert.equal(existsSync(err.dbDir), false, `${mode}: the temp DB folder was removed`);
@@ -207,7 +205,10 @@ test('KBT-LH2-S1: restart with a FOREIGN listener on the scratch port fails clea
     await real.stopKeepDb();
     f = await foreignListener(real.port, 'accept-all');
     const before = real.spawnedPids().length;
-    await assert.rejects(real.restart({ attempts: 2, retryDelayMs: 100 }), /spine-unavailable: .*(not as the harness's spine|exited)/);
+    const err = await real.restart({ attempts: 2, retryDelayMs: 100 }).then(() => null, (e) => e);
+    assert.match(err?.message ?? 'it restarted', /spine-unavailable: .*(not as the harness's spine|exited)/);
+    assertNamesThisHolder(err, real.port, 'restart');
+    assert.equal(existsSync(real.dbDir), true, 'a failed restart keeps the temp DB folder');
     assert.equal(real.isRunning(), false, 'nothing running after the failed restart');
     assert.equal(real.spawnedPids().length, before + 2, 'two attempts, each spawned once');
     for (const pid of real.spawnedPids()) assert.equal(alive(pid), false, `spawned pid ${pid} is gone`);

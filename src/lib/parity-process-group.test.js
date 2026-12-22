@@ -16,16 +16,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs, {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync,
+  writeFileSync,
 } from 'node:fs';
+import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import net from 'node:net';
 import process from 'node:process';
 
 import { HELPER_SCRIPT, JobGroup } from './parity-job-group.js';
-import { spawnRealSpine, PROTECTED_ROOTS_ENV } from './parity-lifecycle.js';
+import { spawnRealSpine, verifySpineIdentity, PROTECTED_ROOTS_ENV } from './parity-lifecycle.js';
+import { ScratchFolder } from './parity-scratch-folder.js';
 
 const TIMEOUT_MS = 90_000;
 const WINDOWS_ONLY = process.platform === 'win32' ? false : 'Windows job objects only';
@@ -38,8 +42,12 @@ process.env[PROTECTED_ROOTS_ENV] = join(tmpdir(), 'kbt_fake_protected_default');
 
 /* ---------------- fixtures ---------------- */
 
+const TEMP = realpathSync.native(tmpdir());
+/** A message for the test output: no temp path, so no account name. */
+const plain = (e) => (e ? e.message.replaceAll(TEMP, '<temp>') : 'succeeded');
+
 const STUB_SPINE = `
-import os
+import os, subprocess, sys, time
 
 HERE = os.getcwd()
 
@@ -67,6 +75,17 @@ class Spine:
     def create_project(self, name):
         if name == "refuse":
             raise RuntimeError("the stub refuses this project")
+        idle = "[time.sleep(0.05) for _ in range(1200) if not os.path.exists('flags/die')]"
+        if name == "hang":
+            exec(idle)
+        if name == "leave-child":
+            code = "import os, time; open(f'pids/leftover-{os.getpid()}', 'w').close(); "
+            subprocess.Popen(
+                [sys._base_executable, "-c", code + idle],
+                cwd=HERE, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+            while not any(n.startswith("leftover-") for n in os.listdir("pids")):
+                time.sleep(0.03)
         return Project(name)
 `;
 
@@ -281,7 +300,8 @@ import importlib.util, os, sys, time
 spec = importlib.util.spec_from_file_location("parity_job_host", ${JSON.stringify(HELPER_SCRIPT)})
 host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
-flag = lambda name: os.path.exists(os.path.join(${JSON.stringify(stub.dir)}, "flags", name))
+STUB = ${JSON.stringify(stub.dir)}
+flag = lambda name: os.path.exists(os.path.join(STUB, "flags", name))
 ${patch}
 host.main()
 sys.stdout.flush()
@@ -332,7 +352,7 @@ test('KBT-LH3-S1: a restart that fails with its child still alive stays tracked,
   const aliveAfterRestart = alive(child);
 
   const stopError = await real.stop().then(() => null, (e) => e);
-  t.diagnostic(`child ${child}: alive after the failed restart: ${aliveAfterRestart}; alive when the folder was deleted: ${aliveAtDeletion}; alive after stop(): ${alive(child)}; stop(): ${stopError ? stopError.message : 'succeeded'}; folder exists: ${existsSync(real.dbDir)}`);
+  t.diagnostic(`child ${child}: alive after the failed restart: ${aliveAfterRestart}; alive when the folder was deleted: ${aliveAtDeletion}; alive after stop(): ${alive(child)}; stop(): ${plain(stopError)}; folder exists: ${existsSync(real.dbDir)}`);
   assert.deepEqual(aliveAtDeletion, [false], `the folder was deleted once, after the restarted child (pid ${child}) was gone`);
   assert.equal(stopError, null, 'stop() succeeds');
   assert.equal(alive(child), false, 'the child is gone');
@@ -352,7 +372,7 @@ test('KBT-LH3-S2: stop() ends a descendant that outlives the launcher', { skip: 
   assert.deepEqual(owners, [grandchild], 'the grandchild is still the listener after the tracked process exited');
 
   const stopError = await real.stop().then(() => null, (e) => e);
-  t.diagnostic(`tracked ${tracked} exited; grandchild ${grandchild}: alive when the folder was deleted: ${aliveAtDeletion}; alive after stop(): ${alive(grandchild)}; stop(): ${stopError ? stopError.message : 'succeeded'}; folder exists: ${existsSync(real.dbDir)}`);
+  t.diagnostic(`tracked ${tracked} exited; grandchild ${grandchild}: alive when the folder was deleted: ${aliveAtDeletion}; alive after stop(): ${alive(grandchild)}; stop(): ${plain(stopError)}; folder exists: ${existsSync(real.dbDir)}`);
   assert.deepEqual(aliveAtDeletion, [false], `the folder was deleted once, after the grandchild (pid ${grandchild}) was gone`);
   assert.equal(stopError, null, 'stop() succeeds');
   assert.equal(alive(grandchild), false, 'the grandchild is gone');
@@ -375,7 +395,7 @@ test('KBT-LH3-S3: a temp folder that is a junction into a protected root is refu
   const restoreFs = patchFs(defer, Object.fromEntries(['mkdtempSync', 'mkdirSync', 'mkdtemp', 'mkdir'].map((n) => [n, record(n)])));
   const error = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath }).then(() => null, (e) => e);
   restoreFs();
-  t.diagnostic(`folder-creation calls: ${created.length}; error: ${error && error.message.replaceAll(tmpdir(), '<temp>')}`);
+  t.diagnostic(`folder-creation calls: ${created.length}; error: ${plain(error)}`);
   assert.deepEqual(created.map((c) => c.split(' ')[0]), [], 'no folder-creation call was made');
   assert.match(error.message, /spine-unavailable: .*protected root .*KANBANTT_PROTECTED_ROOTS/);
   assert.deepEqual(readdirSync(inside), [], 'nothing was created inside the protected root');
@@ -425,6 +445,409 @@ host.JobHost.serve = stuck
   assert.equal(existsSync(real.dbDir), false, 'the group was empty, so the folder is deleted');
 }));
 
+/* ---------------- tracking, and losing the helper (section 1.5) ---------------- */
+
+/** While the flag \`refuse-stop\` is set, the helper ends nothing and reports \`not-empty\`. */
+const REFUSE_STOP = `
+stop_group = host.JobHost.stop_group
+host.JobHost.stop_group = lambda self: (
+    {"event": "not-empty", "active": 1, "code": 5} if flag("refuse-stop") else stop_group(self))
+`;
+
+test('KBT-LH3-S1: a group that is not confirmed empty stays recorded: the folder is kept, no restart starts, and a later stop() that confirms zero deletes it', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const real = await startStub(defer, stub, { helperScript: patchedHelper(stub, REFUSE_STOP), readyTimeoutMs: 700 });
+  await real.stopKeepDb();
+  const known = stub.pids('server');
+  const started = real.spawnedPids().length;
+  stub.mode('idle');
+  stub.flag('refuse-stop');
+  defer(() => stub.unflag('refuse-stop'));
+
+  await assert.rejects(real.restart({ attempts: 5, retryDelayMs: 10 }), /not listening on port .* — and .*"stop the group": 1 process\(es\) still active; the scratch folder is kept: .*spine_probe_/);
+  const [child] = stub.pids('server').filter((p) => !known.includes(p));
+  assert.equal(real.spawnedPids().length, started + 1, 'no further attempt after a group that is not empty');
+  assert.equal(alive(child), true, 'the child is alive');
+  assert.equal(real.isRunning(), true, 'the group is still recorded');
+  await assert.rejects(real.restart(), /not confirmed ended/);
+  assert.equal(real.spawnedPids().length, started + 1, 'the refused restart started nothing');
+  await assert.rejects(real.stop(), /1 process\(es\) still active/);
+  assert.equal(existsSync(real.dbDir), true, 'the folder is kept under a live child');
+
+  stub.unflag('refuse-stop');
+  await real.stop();
+  assert.equal(alive(child), false, 'the child is gone');
+  assert.equal(real.isRunning(), false);
+  assert.equal(existsSync(real.dbDir), false, 'the folder is gone');
+}));
+
+test('KBT-LH3-S1: a failed first start whose group is not confirmed empty keeps the folder, and its error\'s cleanup() finishes the job', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const stub = makeStub(defer, 'idle');
+  stub.flag('refuse-stop');
+  const e = await failedStart(defer, stub, { helperScript: patchedHelper(stub, REFUSE_STOP), readyTimeoutMs: 700 });
+  defer(() => { stub.unflag('refuse-stop'); return e.cleanup().catch(() => {}); });
+  const [child] = stub.pids('server');
+  assert.equal(alive(child), true);
+  assert.equal(existsSync(e.dbDir), true, 'the folder is kept');
+  await assert.rejects(e.cleanup(), /still active/, 'a cleanup() that cannot confirm zero fails too');
+  assert.equal(existsSync(e.dbDir), true);
+  stub.unflag('refuse-stop');
+  await e.cleanup();
+  assert.equal(alive(child), false, 'the child is gone');
+  assert.equal(existsSync(e.dbDir), false, 'the folder is gone');
+}));
+
+test('KBT-LH3-S1: a helper lost before the group is confirmed empty ends the whole group, and the state stays unknown: the folder is kept for good', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const stub = makeStub(defer, 'grandchild');
+  const real = await startStub(defer, stub);
+  process.kill(real.helperPids()[0]); // the helper this test's own harness started
+  await waitUntil(() => !stub.pids().some(alive), 'Windows to end the group with its helper');
+  assert.equal(real.isRunning(), true, 'still recorded: nobody confirmed the group empty');
+  const kept = (e) => /unknown for good: /.test(e.message) && e.message.includes(real.dbDir);
+  await assert.rejects(real.restart(), /not confirmed ended/);
+  await assert.rejects(real.stopKeepDb(), kept);
+  await assert.rejects(real.restart(), /not confirmed ended/, 'nor after a stopKeepDb()');
+  await assert.rejects(real.stop(), kept);
+  await assert.rejects(real.stop(), kept, 'a repeated stop() does not succeed either');
+  assert.equal(real.spawnedPids().length, 1, 'nothing was started again');
+  assert.equal(existsSync(real.dbDir), true, 'the folder is kept');
+}));
+
+test('KBT-LH3-S1: a helper that dies early, is not the process Node spawned, or stops answering fails the start with the folder kept for good', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const cases = {
+    'dies before starting anything': ['host.JobHost.start = lambda self, *args: os._exit(3)', /exited \(code=3/],
+    'reports another PID': ['host.os.getpid = lambda: 4', /reports pid 4, but Node spawned pid \d+/],
+    'stops answering': ['host.JobHost.stop_group = lambda self: time.sleep(60)', /did not answer within 400 ms/],
+  };
+  for (const [name, [patch, message]] of Object.entries(cases)) {
+    const stub = makeStub(defer, 'idle');
+    const e = await failedStart(defer, stub, { helperScript: patchedHelper(stub, patch), readyTimeoutMs: 300, limits: { stopReplyMs: 400 } });
+    assert.match(e.message, message, name);
+    assert.match(e.message, /unknown for good/, name);
+    await waitUntil(() => ![...stub.pids(), ...e.helperPids].some(alive), `${name}: the group and its helper to end`);
+    await assert.rejects(e.cleanup(), /unknown for good/, `${name}: cleanup() never succeeds`);
+    assert.equal(existsSync(e.dbDir), true, `${name}: the folder is kept`);
+  }
+}));
+
+/* ---------------- the helper's setup steps (section 1.2) ---------------- */
+
+test('KBT-LH3-S2: a failure at any helper step refuses the start: before the resume none of the code ran, after it the whole group is gone', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const fail = (step) => `
+def fail(*args):
+    raise host.StepError("${step}", 1234)
+`;
+  // [step, code, patch, whether the group's code ran]
+  const cases = [
+    ['create-job', 1234, `${fail('create-job')}\nhost.create_job = fail`, false],
+    ['set-limits', 1234, `${fail('set-limits')}\nhost.set_limits = fail`, false],
+    // The read-back itself refuses: the flag it finds set is declared a breakaway flag.
+    ['read-limits', 0, 'host.BREAKAWAY_FLAGS = host.KILL_ON_JOB_CLOSE', false],
+    // Windows itself refuses: 6 is ERROR_INVALID_HANDLE, for a job list naming no job.
+    ['create-process', 6, 'create = host.create_suspended\nhost.create_suspended = lambda job, *rest: create(0x7FFFFFF0, *rest)', false],
+    ['confirm-member', 1234, `${fail('confirm-member')}\nhost.confirm_member = fail`, false],
+    ['resume', 1234, `${fail('resume')}\nhost.resume = fail`, false],
+    ['report-started', 1234, `${fail('report-started')}
+def late(running):
+    while not any(n.startswith("grandchild") for n in os.listdir(os.path.join(STUB, "pids"))):
+        time.sleep(0.02)
+    fail()
+
+
+host.report_started = late`, true],
+  ];
+  for (const [step, code, patch, ran] of cases) {
+    const stub = makeStub(defer, 'grandchild');
+    const e = await failedStart(defer, stub, { helperScript: patchedHelper(stub, patch) });
+    assert.match(e.message, new RegExp(`^spine-unavailable: job object unavailable \\(${step}, ${code}\\)`), step);
+    assert.equal(stub.pids().length > 0, ran, `${step}: the group's code ${ran ? 'ran' : 'never ran'}`);
+    assert.deepEqual([...stub.pids(), ...e.spawnedPids, ...e.helperPids].filter(alive), [], `${step}: nothing is left`);
+    assert.equal(existsSync(e.dbDir), false, `${step}: the folder is deleted`);
+  }
+}));
+
+/* ---------------- who holds the port (sections 2.1 and 2.2) ---------------- */
+
+/** A listener in THIS process (another process, as far as the harness's group goes) that
+ *  counts its connections. */
+async function holdPort(defer, port = 0) {
+  const holder = { connections: 0 };
+  const srv = net.createServer((s) => { holder.connections += 1; s.destroy(); });
+  let open = true;
+  holder.close = () => (open ? new Promise((r) => { open = false; srv.close(r); }) : undefined);
+  await new Promise((r, reject) => { srv.once('error', reject); srv.listen(port, '127.0.0.1', r); });
+  defer(holder.close);
+  holder.port = srv.address().port;
+  return holder;
+}
+
+test('KBT-LH3-S5: another process holding the port fails the start, naming its PID and process name; nothing is sent to it and the folder is deleted', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const holder = await holdPort(defer);
+  const nameless = 'host.process_name = lambda pid: None';
+  for (const [mode, patch, name] of [['idle', '', basename(process.execPath)], ['idle', nameless, null], ['serve', '', basename(process.execPath)]]) {
+    const stub = makeStub(defer, mode); // idle never listens; serve fails its bind and exits
+    const e = await failedStart(defer, stub, { port: holder.port, helperScript: patchedHelper(stub, patch), readyTimeoutMs: 800 });
+    assert.ok(e.message.includes(`port ${holder.port} is held by pid ${process.pid} (${name ?? 'name unavailable'})`), plain(e));
+    assert.deepEqual(e.portHolder, { pid: process.pid, name });
+    assert.equal(holder.connections, 0, 'nothing was sent to the holder');
+    assert.ok(stub.pids('server').length > 0, 'our server did run');
+    assert.deepEqual([...stub.pids(), ...e.spawnedPids, ...e.helperPids].filter(alive), [], 'the group is gone');
+    assert.equal(existsSync(e.dbDir), false, 'a port our group never owned does not block the deletion');
+  }
+}));
+
+test('KBT-LH3-S2: a port taken after our server owned it stays owed: the folder is kept and nothing starts until a later stop() sees the port free', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const real = await startStub(defer, stub, { limits: { portFreeMs: 400 } });
+  stub.flag('server-exit');
+  await waitUntil(() => !stub.pids().some(alive), 'our server to exit');
+  const holder = await holdPort(defer, real.port);
+  const held = new RegExp(`"confirm the port is free": port ${real.port} is still held by pid ${process.pid} \\(.*the scratch folder is kept`);
+  await assert.rejects(real.stopKeepDb(), held);
+  assert.deepEqual(real.helperPids().filter(alive), [], 'the group is empty, so its helper is shut down anyway');
+  await assert.rejects(real.restart(), /restart refused: port \d+ has not been seen free/);
+  assert.equal(real.spawnedPids().length, 1, 'no new attempt');
+  await assert.rejects(real.stop(), held, 'still owed, checked again by a one-shot helper');
+  assert.equal(existsSync(real.dbDir), true, 'the folder is kept');
+  await holder.close();
+  await real.stop();
+  assert.equal(existsSync(real.dbDir), false, 'the folder is deleted once the port is free');
+  assert.deepEqual(real.helperPids().filter(alive), [], 'no one-shot helper is left');
+}));
+
+test('KBT-LH3-S2: a port taken after stopKeepDb() saw it free does not block stop()', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const real = await startStub(defer, makeStub(defer), { limits: { portFreeMs: 400 } });
+  await real.stopKeepDb();
+  await holdPort(defer, real.port);
+  await real.stop();
+  assert.equal(existsSync(real.dbDir), false);
+}));
+
+/** An in-process server that knows \`token\`; \`answer(res)\` writes the reply to the holder of it. */
+async function identityServer(defer, answer, remove = (res) => res.end()) {
+  const token = 'kbt-lh3-identity-token';
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    if (req.method === 'DELETE') { remove(res); return; }
+    if (req.headers.authorization !== `Bearer ${token}`) { res.writeHead(401); res.end(); return; }
+    answer(res);
+  });
+  await new Promise((r) => { srv.listen(0, '127.0.0.1', r); });
+  defer(() => { srv.closeAllConnections(); return new Promise((r) => { srv.close(r); }); });
+  return { host: '127.0.0.1', port: srv.address().port, token };
+}
+
+test('KBT-LH3-S5: the identity check parses the initialize result: the word serverInfo somewhere in the body is not enough', { timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const json = (body) => (res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(body); };
+  const stream = (body) => (res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write(body); /* left open */ };
+  const good = '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"spine","version":"0"}}}';
+  for (const answer of [json(good), stream(`event: message\r\ndata: ${good}\r\n\r\n`)]) await verifySpineIdentity(await identityServer(defer, answer));
+  for (const body of ['this body mentions "serverInfo"', '{"jsonrpc":"2.0","id":1,"error":{"message":"no \\"serverInfo\\""}}', '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":"text"}}', '{"jsonrpc":"2.0","id":2,"result":{"serverInfo":{}}}']) {
+    await assert.rejects(identityServer(defer, json(body)).then(verifySpineIdentity), /not as the harness's spine: .*without MCP serverInfo/, body);
+  }
+}));
+
+test('KBT-LH3-S5: closing the identity check\'s session has a total time limit, even when the server keeps trickling bytes', { timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const answer = (res) => { res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 's' }); res.end('{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{}}}'); };
+  let trickling = 0;
+  const target = await identityServer(defer, answer, (res) => {
+    res.writeHead(200);
+    const timer = setInterval(() => { trickling += 1; res.write('.'); }, 100);
+    defer(() => clearInterval(timer));
+  });
+  const t0 = Date.now();
+  const outcome = await Promise.race([verifySpineIdentity(target).then(() => 'done'), new Promise((r) => { setTimeout(r, 5000, 'still waiting').unref(); })]);
+  assert.equal(outcome, 'done');
+  assert.ok(trickling > 5, 'the server was trickling');
+  assert.ok(Date.now() - t0 < 4000, `took ${Date.now() - t0} ms`);
+}));
+
+/* ---------------- seeding (section 1.4) ---------------- */
+
+test('KBT-LH3-S2: the seeder runs in a group of its own that is gone before the server starts, even a child it left behind', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const real = await startStub(defer, stub, { seedProjects: ['one', 'leave-child'] });
+  assert.deepEqual(real.seededProjects, [{ id: 'id-one', name: 'one' }, { id: 'id-leave-child', name: 'leave-child' }]);
+  const left = [...stub.pids('seeder'), ...stub.pids('leftover')];
+  assert.equal(left.length, 2, 'the seeder and the child it left both ran');
+  assert.deepEqual(left.filter(alive), [], 'both are gone');
+}));
+
+test('KBT-LH3-S2: a seeder that fails or never finishes fails the start, ends and leaves no folder', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  for (const [project, message] of [['refuse', /could not seed a fixture project: .*the stub refuses this project/s], ['hang', /did not finish within 1500 ms/]]) {
+    const stub = makeStub(defer);
+    const e = await failedStart(defer, stub, { seedProjects: [project], seedTimeoutMs: 1500 });
+    assert.match(e.message, message, project);
+    assert.equal(stub.pids('seeder').length, 1, `${project}: the seeder ran`);
+    assert.deepEqual([...stub.pids(), ...e.helperPids].filter(alive), [], `${project}: nothing is left`);
+    assert.deepEqual(stub.pids('server'), [], `${project}: no server started`);
+    assert.equal(existsSync(e.dbDir), false, `${project}: the folder is deleted`);
+  }
+}));
+
+/* ---------------- the path check (section 3) ---------------- */
+
+/** Asserts that a start is refused with \`message\` before any folder is created. */
+async function assertRefusedPlace(defer, options, env, message, label) {
+  let created = 0;
+  const restoreEnv = setEnv(defer, env);
+  const restoreFs = patchFs(defer, { mkdtempSync: () => () => { created += 1; throw new Error('mkdtempSync blocked by the test'); } });
+  const e = await spawnRealSpine({ pythonPath, ...options }).then(() => null, (error) => error);
+  restoreFs();
+  restoreEnv();
+  assert.equal(created, 0, `${label}: nothing was created`);
+  assert.match(e.message, message, label);
+}
+
+test('KBT-LH3-S3: a checkout or protected root that is a junction is resolved, and a link with a missing target or a relative entry refuses the start', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const real = tempFolder(defer, 'kbt_real_');
+  mkdirSync(join(real, 'temp'));
+  mkdirSync(join(real, 'gone'));
+  const links = tempFolder(defer, 'kbt_links_');
+  const link = (name, target) => { symlinkSync(target, join(links, name), 'junction'); defer(() => unlinkSync(join(links, name))); return join(links, name); };
+  const toReal = link('to-real', real);
+  const dangling = link('dangling', join(real, 'gone'));
+  rmSync(join(real, 'gone'), { recursive: true });
+  const inside = { TEMP: join(real, 'temp'), TMP: join(real, 'temp') };
+  const elsewhere = join(links, 'no-checkout-here');
+
+  await assertRefusedPlace(defer, { hermesRepoPath: toReal }, inside, /under the Spine checkout/, 'the checkout is a junction');
+  await assertRefusedPlace(defer, { hermesRepoPath: elsewhere }, { ...inside, [PROTECTED_ROOTS_ENV]: toReal }, /under the protected root/, 'the protected root is a junction');
+  await assertRefusedPlace(defer, { hermesRepoPath: elsewhere }, { [PROTECTED_ROOTS_ENV]: dangling }, /cannot be used: .*link whose target is missing/, 'a protected root with a missing target');
+  await assertRefusedPlace(defer, { hermesRepoPath: elsewhere }, { [PROTECTED_ROOTS_ENV]: join(dangling, 'deeper') }, /cannot be used: .*link whose target is missing/, 'a missing target further up');
+  await assertRefusedPlace(defer, { hermesRepoPath: dangling }, {}, /link whose target is missing/, 'a checkout with a missing target');
+  for (const entry of ['relative\\root', '\\rooted-without-drive', 'C:drive-relative']) {
+    await assertRefusedPlace(defer, { hermesRepoPath: elsewhere }, { [PROTECTED_ROOTS_ENV]: entry }, /cannot be used: it is not a full absolute path/, entry);
+  }
+}));
+
+test('KBT-LH3-S3: with no protected roots configured the harness warns once per run and still applies the other rules', { timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const warnings = [];
+  const { warn } = console;
+  defer(() => { console.warn = warn; });
+  console.warn = (text) => warnings.push(text);
+  setEnv(defer, { [PROTECTED_ROOTS_ENV]: undefined });
+  for (let i = 0; i < 2; i += 1) {
+    const folder = new ScratchFolder({ hermesRepoPath: join(TEMP, 'kbt_no_checkout') });
+    defer(() => removeScratch(folder.dir));
+    folder.remove();
+  }
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /no protected roots are configured/);
+  assert.throws(() => new ScratchFolder({ hermesRepoPath: TEMP }), /under the Spine checkout/);
+}));
+
+test('KBT-LH3-S3: a database or side file that already exists before the first writer refuses the start', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  for (const name of ['spine.db', 'spine.db-wal', 'spine.db-shm', 'spine.db-journal']) {
+    const stub = makeStub(defer);
+    const restore = patchFs(defer, { mkdtempSync: (make) => (prefix) => { const dir = make(prefix); writeFileSync(join(dir, name), 'old'); defer(() => removeScratch(dir)); return dir; } });
+    const e = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath }).then(() => null, (error) => error);
+    restore();
+    assert.match(e?.message ?? 'it started', /already exists|not the database/, name);
+    assert.deepEqual(stub.pids(), [], `${name}: nothing ran`);
+  }
+}));
+
+test('KBT-LH3-S3: a hard-linked or replaced database, or a replaced folder, refuses restart() and stop() and is kept', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const real = await startStub(defer, stub);
+  await real.stopKeepDb();
+  const aside = join(tempFolder(defer, 'kbt_aside_'), 'moved');
+  const { dbDir, dbPath } = real;
+  // [what, change, undo, message]; undone each time, so one target serves every case.
+  const cases = [
+    ['a hard-linked database', () => linkSync(dbPath, aside), () => unlinkSync(aside), /spine\.db has 2 hard links/],
+    ['a hard-linked side file', () => { writeFileSync(`${dbPath}-wal`, ''); linkSync(`${dbPath}-wal`, aside); }, () => { unlinkSync(aside); unlinkSync(`${dbPath}-wal`); }, /spine\.db-wal has 2 hard links/],
+    ['a side file that is a folder', () => mkdirSync(`${dbPath}-shm`), () => fs.rmdirSync(`${dbPath}-shm`), /spine\.db-shm is not an ordinary file/],
+    ['a replaced database', () => { renameSync(dbPath, aside); writeFileSync(dbPath, 'stub'); }, () => { unlinkSync(dbPath); renameSync(aside, dbPath); }, /not the database the harness's own processes wrote/],
+    ['a missing database', () => renameSync(dbPath, aside), () => renameSync(aside, dbPath), /its database no longer exists/],
+    ['a replaced folder', () => { renameSync(dbDir, aside); mkdirSync(dbDir); }, () => { fs.rmdirSync(dbDir); renameSync(aside, dbDir); }, /not the folder the harness created/],
+    ['a folder replaced by a junction', () => { renameSync(dbDir, aside); symlinkSync(aside, dbDir, 'junction'); }, () => { unlinkSync(dbDir); renameSync(aside, dbDir); }, /it is not a real folder/],
+  ];
+  const started = real.spawnedPids().length;
+  const changed = [];
+  defer(() => changed.forEach((undo) => undo()));
+  for (const [what, change, undo, message] of cases) {
+    change();
+    changed.push(undo);
+    await assert.rejects(real.restart(), message, `${what}: restart()`);
+    await assert.rejects(real.stopKeepDb(), message, `${what}: stopKeepDb()`);
+    changed.pop();
+    undo();
+    assert.equal(existsSync(dbPath), true, `${what}: nothing was deleted`);
+  }
+  assert.equal(real.spawnedPids().length, started, 'nothing was started');
+
+  for (const [what, change, undo, message] of [cases[0], cases[3], cases[5], cases[6]]) {
+    change();
+    changed.push(undo);
+    await assert.rejects(real.stop(), message, `${what}: stop()`);
+    changed.pop();
+    undo();
+    assert.equal(existsSync(dbPath), true, `${what}: stop() deleted nothing`);
+  }
+  await real.stop();
+  assert.equal(existsSync(dbDir), false, 'the harness\'s own folder and database are deleted');
+}));
+
+test('KBT-LH3-S6: a folder counts as deleted only after the deletion succeeded, so a later stop() deletes it', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const real = await startStub(defer, makeStub(defer));
+  const restore = patchFs(defer, { rmSync: (rm) => (path, options) => { if (path === real.dbDir) { unlinkSync(real.dbPath); throw new Error('EBUSY for the test'); } return rm(path, options); } });
+  await assert.rejects(real.stop(), /"delete the folder": EBUSY for the test; the scratch folder is kept/);
+  restore();
+  assert.equal(existsSync(real.dbDir), true);
+  await real.stop();
+  assert.equal(existsSync(real.dbDir), false, 'the later stop() finished the deletion');
+}));
+
+/* ---------------- overlapping calls (section 2.3) and bystanders ---------------- */
+
+test('KBT-LH3-S6: restart() then stopKeepDb() back to back never spawns, and a restart() called after the stopKeepDb() runs', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const real = await startStub(defer, makeStub(defer));
+  await real.stopKeepDb();
+  const [first, second, stopped] = await Promise.allSettled([real.restart(), real.restart(), real.stopKeepDb()]);
+  assert.equal(stopped.status, 'fulfilled');
+  for (const r of [first, second]) assert.match(r.reason?.message ?? 'it restarted', /restart cancelled by a stop/);
+  assert.equal(real.spawnedPids().length, 1, 'neither restart spawned');
+  await real.restart();
+  assert.equal(real.spawnedPids().length, 2, 'the later restart runs');
+}));
+
+test('KBT-LH3-S6: a stop of either kind cancels a restart whose server is starting, and one waiting between attempts, without waiting for either', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const real = await startStub(defer, stub, { readyTimeoutMs: 30_000 });
+  for (const [mode, stop] of [['idle', 'stopKeepDb'], ['serve', 'stopKeepDb'], ['idle', 'stop']]) {
+    if (real.isRunning()) await real.stopKeepDb();
+    stub.unflag('server-exit');
+    stub.mode(mode);
+    if (mode === 'serve') await holdPort(defer, real.port); // every bind fails, so it waits to retry
+    const n = real.spawnedPids().length;
+    const restart = real.restart({ attempts: 2, retryDelayMs: 30_000 });
+    restart.catch(() => { /* asserted below */ });
+    await waitUntil(() => real.spawnedPids().length === n + 1, 'the attempt to start');
+    if (mode === 'serve') await waitUntil(() => !real.isRunning(), 'the failed attempt to be cleaned up');
+    const t0 = Date.now();
+    await real[stop]();
+    await assert.rejects(restart, /restart cancelled by a stop/, `${mode}, ${stop}`);
+    assert.ok(Date.now() - t0 < 10_000, `${mode}, ${stop}: not waited out (${Date.now() - t0} ms)`);
+    assert.equal(real.spawnedPids().length, n + 1, `${mode}, ${stop}: no further attempt`);
+    assert.deepEqual([...real.spawnedPids(), ...stub.pids()].filter(alive), [], `${mode}, ${stop}: nothing runs`);
+    assert.equal(existsSync(real.dbDir), stop === 'stopKeepDb', `${mode}, ${stop}: the folder`);
+  }
+}));
+
+test('KBT-LH3-S2: a stop leaves an unrelated process alone', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  defer(() => bystander.kill());
+  const real = await startStub(defer, makeStub(defer));
+  await real.stopKeepDb();
+  await real.restart();
+  await real.stop();
+  assert.deepEqual(real.spawnedPids().filter(alive), [], 'ours are gone');
+  assert.equal(alive(bystander.pid), true, 'the bystander runs');
+}));
+
+/* ---------------- membership under the real job runner ---------------- */
 /* ---------------- membership under the real job runner ---------------- */
 
 test('KBT-LH3-S2: the interpreter behind the venv launcher and a detached grandchild are members of the group, and ending the group ends both', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {

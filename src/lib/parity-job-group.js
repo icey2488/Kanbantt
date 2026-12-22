@@ -2,11 +2,13 @@ import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import process from 'node:process';
 
 /**
  * Node's side of scripts/parity-job-host.py: one JobGroup is one helper process that owns
  * one Windows Job Object holding every process a scratch Spine (or its seeder) starts.
- * Windows only. Design: docs/scratch-spine-process-group.md, section 1.
+ * Design: docs/scratch-spine-process-group.md, section 1. Elsewhere a DirectGroup stands
+ * in: one process, no helper.
  */
 
 export const HELPER_SCRIPT = fileURLToPath(new URL('../../scripts/parity-job-host.py', import.meta.url));
@@ -58,7 +60,7 @@ export class JobGroup {
     this._turn = Promise.resolve();
     this._stderr = '';
     this.exited = new Promise((r) => { this._onExited = r; });
-    this._helperGone = new Promise((r) => { this._onHelperGone = r; });
+    this.helperGone = new Promise((r) => { this._onHelperGone = r; });
 
     const args = ['-I', '-B', script, '--port', String(port)];
     if (command === null) args.push('--once');
@@ -167,7 +169,7 @@ export class JobGroup {
   _helperGoneWithin(ms) {
     return new Promise((resolve) => {
       const timer = setTimeout(() => resolve(this.helperExited), ms);
-      this._helperGone.then(() => { clearTimeout(timer); resolve(true); });
+      this.helperGone.then(() => { clearTimeout(timer); resolve(true); });
     });
   }
 
@@ -188,11 +190,65 @@ export class JobGroup {
   static async listenersOnce({ pythonPath, script, port, limits, onSpawn = () => {} }) {
     const g = new JobGroup({ pythonPath, script, port, limits });
     onSpawn(g);
+    let listeners;
+    let gone;
     try {
       await g._hello();
-      return JobGroup._readListeners(await g._expect(['port-owner'], g.limits.queryMs));
+      listeners = JobGroup._readListeners(await g._expect(['port-owner'], g.limits.queryMs));
     } finally {
-      if (!(await g.shutdown())) throw new Error(`spine-unavailable: the listener-table helper (pid ${g.helperPid}) did not exit`);
+      gone = await g.shutdown();
     }
+    if (!gone) throw new Error(`spine-unavailable: the listener-table helper (pid ${g.helperPid}) did not exit`);
+    return listeners;
   }
 }
+
+/** Platforms without job objects: the "group" is the one process Node spawns, ended by its
+ *  handle, with no helper. Same shape as JobGroup, minus members() and listeners(). */
+export class DirectGroup {
+  constructor({ command, cwd, env, capture = false, limits = {} }) {
+    this.limits = { ...HELPER_LIMITS, ...limits };
+    this.helperPid = null;
+    this.exit = null;
+    this.lost = null;
+    this.helperGone = new Promise(() => {});
+    const output = { stdout: '', stderr: '' };
+    this.child = spawn(command[0], command.slice(1), { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    this.pid = this.child.pid ?? null;
+    this.mayHaveRun = this.pid !== null;
+    // Read even when nobody asks for the output: a full pipe would block the process.
+    for (const name of ['stdout', 'stderr']) this.child[name].setEncoding('utf8').on('data', (s) => { if (capture) output[name] += s; });
+    this.exited = new Promise((r) => {
+      this.child.once(capture ? 'close' : 'exit', (code) => { this.exit = { code, ...output }; r(this.exit); });
+    });
+    this._spawnError = new Promise((r) => { this.child.once('error', r); });
+  }
+
+  get empty() { return this.pid === null || this.exit !== null; }
+
+  async start() {
+    if (this.pid !== null) return;
+    const e = await this._spawnError;
+    throw new Error(`spine-unavailable: could not spawn the real spine process: ${e.message}`, { cause: e });
+  }
+
+  async stop() {
+    if (!this.empty) {
+      this.child.kill('SIGKILL');
+      let timer;
+      await Promise.race([this.exited, new Promise((r) => { timer = setTimeout(r, this.limits.helperExitMs); })]);
+      clearTimeout(timer);
+    }
+    this.active = this.empty ? 0 : 1;
+    return this.empty;
+  }
+
+  async kill() { return this.stop(); }
+
+  async shutdown() { return true; }
+}
+
+export const HAS_JOB_OBJECTS = process.platform === 'win32';
+
+/** Starts `command` as one group: a job object on Windows, the process itself elsewhere. */
+export const startGroup = (options) => (HAS_JOB_OBJECTS ? new JobGroup(options) : new DirectGroup(options));

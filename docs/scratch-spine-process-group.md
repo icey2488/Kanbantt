@@ -20,7 +20,9 @@ Node has no Job Object API, so a small Python script does it: `scripts/parity-jo
 
 Node starts it with the **base interpreter**, not a venv launcher. The path comes from the `home` line of the `pyvenv.cfg` that belongs to `pythonPath` (the folder above the one holding that python), read only. If there is no such file, `pythonPath` itself is used. The checkout does not need a venv of its own, so tests can pair a stub checkout with a real `pythonPath`. The server and the seeder still run with `pythonPath`, in the checkout, with today's environment. The helper runs with `-I -B`.
 
-The helper's first message carries its own PID. Node refuses to continue unless that equals the PID Node spawned, so Node's process handle is known to be the job's owner. The helper is not a member of the job it creates.
+The helper's first message carries its own PID. Node refuses to continue unless that equals the PID Node spawned, so Node's process handle is known to be the job's owner. The helper does not wait for Node's answer, so on a mismatch the server may already run: the state is then `unknown` (1.5). The helper is not a member of the job it creates.
+
+Node's side is `src/lib/parity-job-group.js`; the path check of section 3 is `src/lib/parity-scratch-folder.js`; `src/lib/parity-lifecycle.js` uses both.
 
 ### 1.2 Starting the server
 
@@ -52,7 +54,7 @@ The harness records the group as soon as the helper is spawned, before any wait.
 
 `treeKillCommand`, `killSpawnedTree`, every use of `taskkill`, and the test that pins its arguments.
 
-Platforms other than Windows are unchanged.
+Platforms other than Windows still start one process and end it through its handle, with no helper, no listener table and no holder in the error. They share the cleanup order in 2.2, so a port that does not close now keeps the folder there too.
 
 ## 2. Ready, and cleanup
 
@@ -63,6 +65,8 @@ Readiness is judged by our own process, never by the port answering. The helper 
 1. that PID is a member of this group; and
 2. the existing identity check passes: a wrong token gets 401, our token gets a parsed MCP `initialize` result with a `serverInfo` object.
 
+If the port has listeners both on 127.0.0.1 and on all addresses, the ones on 127.0.0.1 count, because they get the connection; all of them must be members.
+
 The identity check is not sent until (1) holds. As soon as (1) has held once, the start is marked `owned-port`.
 
 **Accepted risk.** The listener table is a snapshot. If our server exits and another process takes the port in the moment before a request, that request, and the scratch token in it, can reach the other process. This is accepted: the token is random, made for one run, and opens only a scratch database that is about to be deleted.
@@ -72,7 +76,7 @@ The identity check is not sent until (1) holds. As soon as (1) has held once, th
 One function does all cleanup:
 
 1. **Stop the group** with `TerminateJobObject`.
-2. **Wait, up to 5 s,** until the job's active process count is zero.
+2. **Wait, up to 5 s,** until the job's active process count is zero. Within that time the helper also waits for the members it knew to exit, because the count can reach zero a moment earlier; the count alone decides.
 3. **Confirm the port is free, up to 10 s:** the listener table shows no listener on it, and a test bind succeeds and is released.
 4. **Shut down the helper** (1.5).
 5. **Re-check the scratch folder** (section 3).
@@ -105,7 +109,7 @@ Resolve first, then compare whole path parts, ignoring case on Windows.
 4. Record the folder's identity (volume and file ID).
 5. Immediately before the first writer, the seeder or the server, confirm that the database and its side files (`-wal`, `-shm`, `-journal`) do not exist.
 
-**Between groups, before every restart and before deletion:** repeat the checks in 3 and compare the folder's identity. The database's identity is recorded the first time a group that wrote it is confirmed empty, then compared as well. The database, and any side file present, must be an ordinary file, not a link, with a single hard link. Any mismatch is a refusal and keeps the folder.
+**Between groups, before every restart and before deletion:** repeat the checks in 3 and compare the folder's identity. The database's identity is recorded the first time a group that wrote it is confirmed empty, then compared as well. The database, and any side file present, must be an ordinary file, not a link, with a single hard link. A database that is missing after it was recorded, or present when no group is known to have written one, is a mismatch. Any mismatch is a refusal and keeps the folder. Once a deletion has begun, a missing database is expected, so a later `stop()` can finish a deletion that failed half way.
 
 Port 8848 stays refused, and only 127.0.0.1 is used.
 
@@ -117,7 +121,7 @@ The tests use a **stub checkout** in a temp folder: a tiny `spine_server` packag
 
 ### 4.1 Named tests
 
-**`KBT-LH3-S1: a restart that fails with its child still alive stays tracked, and stop() ends it before deleting the folder`.** Start, `stopKeepDb()`, then restart with the stub told to run but never listen. Once its PID is recorded, point `SystemRoot` at an empty folder so `taskkill` cannot be found. On 581cc42 the restart fails, the child survives, and `stop()` succeeds and deletes the folder while that PID is alive.
+**`KBT-LH3-S1: a restart that fails with its child still alive stays tracked, and stop() ends it before deleting the folder`.** Start, `stopKeepDb()`, then restart with the stub told to run but never listen. Once its PID is recorded, point `SystemRoot` at an empty folder so `taskkill` cannot be found. On 581cc42 the restart fails, the child survives, and `stop()` succeeds and deletes the folder while that PID is alive. On the new code the failed restart's own cleanup already ends the child; the first tracking test in 4.2 covers a child that survives it.
 
 **`KBT-LH3-S2: stop() ends a descendant that outlives the launcher`.** The stub starts a detached grandchild that serves the port. The target must be returned ready first. Only then is the first process told to exit, and the test waits for two facts: the exact PID the harness tracks has exited, and the grandchild is still the port's listener. On 581cc42 `stop()` sends no kill, deletes the folder and throws while the grandchild is alive. On the new code the grandchild must be gone before the folder is.
 
@@ -143,7 +147,7 @@ The initial-start and restart tests with a foreign listener are updated to the r
 
 ## 5. Round-3 Mediums and Low
 
-- **KBT-LH3-S4:** the real-failure test's scheduler must run the first-poll timeout at the length it states instead of 100 ms, and assert the attempt did not end by timeout.
+- **KBT-LH3-S4:** the real-failure test's scheduler must run the first-poll timeout at the length it states instead of 100 ms, and assert the attempt did not end by timeout. The timeout is 27 s: above the sum of the stop limits (25 s) and between two backoff steps. Because a stop now cancels a restart that is still running (2.3), the test also holds every connection attempt until `restart()` has resolved.
 - **KBT-LH3-S5:** closed by 2.1. The session delete also gets a total time limit.
 - **KBT-LH3-S6:** closed by 2.2 step 6 and 2.3.
 - **KBT-LH3-S8:** closed by the outer `finally` in 4.

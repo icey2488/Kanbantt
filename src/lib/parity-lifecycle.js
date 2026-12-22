@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, existsSync, realpathSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
-import { spawn, execFile, execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
 import process from 'node:process';
 import { createMcpTestServer } from './spine-mcp-test-server.js';
+import { HAS_JOB_OBJECTS, JobGroup, startGroup } from './parity-job-group.js';
+import { ScratchFolder } from './parity-scratch-folder.js';
+
+export { PROTECTED_ROOTS_ENV, protectedRoots, assertScratchDbPath } from './parity-scratch-folder.js';
 
 /**
  * D1 — HARNESS LIFECYCLE half of the two-step-category split: spawning the
@@ -15,69 +17,30 @@ import { createMcpTestServer } from './spine-mcp-test-server.js';
  * StepResult ({ status, contentType, body }); only parity-wire-step.js does.
  * The mock's reset existing where the real spine has none is not a parity
  * violation because lifecycle is not a wire step.
+ *
+ * How a scratch Spine is started, judged ready, stopped and deleted is specified in
+ * docs/scratch-spine-process-group.md (KBT-LH3): one process group per start, readiness
+ * by the group owning the port, one cleanup order for every path.
  */
 
 /** The LIVE spine's port (the Spine server on 127.0.0.1). The harness never
  *  spawns, restarts or points anything at it (KBT-LH1 part B). */
 export const LIVE_SPINE_PORT = 8848;
-/** Names the folders no scratch database may live under (KBT-LH2-S3), e.g. the live Spine
- *  data folder and the agent runtime: a list separated by the OS path delimiter (`;` on
- *  Windows, `:` elsewhere). The paths are configuration, never hardcoded here. Unset or
- *  empty, the other rules still hold: a fresh `spine_probe_*` folder directly under the OS
- *  temp folder, outside the Spine checkout, never port 8848. */
-export const PROTECTED_ROOTS_ENV = 'KANBANTT_PROTECTED_ROOTS';
 
-/** The protected roots named by KANBANTT_PROTECTED_ROOTS in `env` (read at call time),
- *  trimmed, empty entries dropped. */
-export function protectedRoots(env = process.env) {
-  const raw = env[PROTECTED_ROOTS_ENV];
-  if (typeof raw !== 'string') return [];
-  return raw.split(delimiter).map((s) => s.trim()).filter((s) => s !== '');
-}
+const HOST = '127.0.0.1';
+const PORT_FREE_MS = 10_000;
+const SEED_MS = 60_000;
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/* ---------------- KBT-LH2-S3: the scratch database, validated in the harness ---------------- */
-
-const normPath = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
-/** `child` is `parent` itself or inside it (case-insensitive on Windows). */
-function isWithin(child, parent) {
-  const c = normPath(child);
-  const p = normPath(parent);
-  return c === p || c.startsWith(p.endsWith(sep) ? p : p + sep);
-}
-function tempRoots() {
-  const t = tmpdir();
-  const roots = [t];
-  try { roots.push(realpathSync(t)); } catch { /* the plain path still counts */ }
-  return roots;
-}
-
-/** Refuse a temp ROOT that is itself under a protected root (KANBANTT_PROTECTED_ROOTS) or
- *  the Spine checkout, BEFORE anything is created there. Throws a spine-unavailable Error. */
-function assertScratchRoot(root, { hermesRepoPath } = {}) {
-  for (const p of protectedRoots()) {
-    if (isWithin(root, p)) throw new Error(`spine-unavailable: refusing a scratch database: the OS temp folder ${root} is under the protected root ${p} (${PROTECTED_ROOTS_ENV})`);
+/** `promise`'s value, or undefined after `ms`; leaves no timer behind. */
+async function within(promise, ms) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((r) => { timer = setTimeout(r, ms); })]);
+  } finally {
+    clearTimeout(timer);
   }
-  if (hermesRepoPath && isWithin(root, hermesRepoPath)) throw new Error(`spine-unavailable: refusing a scratch database: the OS temp folder ${root} is under the Spine checkout`);
-}
-
-/** KBT-LH2-S3: the harness's own check, run before seeding or spawning. The scratch DB
- *  must be a file that does not exist yet, in a harness `spine_probe_*` directory directly
- *  under the OS temp folder, never under a protected root (KANBANTT_PROTECTED_ROOTS, e.g.
- *  the live Spine data folder) nor the Spine checkout. Throws a spine-unavailable Error
- *  naming the reason. */
-export function assertScratchDbPath(dbPath, { hermesRepoPath } = {}) {
-  const refuse = (why) => { throw new Error(`spine-unavailable: refusing the scratch database ${dbPath}: ${why}`); };
-  if (typeof dbPath !== 'string' || dbPath === '') refuse('no path');
-  const dir = dirname(resolve(dbPath));
-  for (const p of protectedRoots()) {
-    if (isWithin(dbPath, p)) refuse(`it is under the protected root ${p} (${PROTECTED_ROOTS_ENV})`);
-  }
-  if (hermesRepoPath && isWithin(dbPath, hermesRepoPath)) refuse('it is under the Spine checkout');
-  if (!tempRoots().some((t) => normPath(dirname(dir)) === normPath(t))) refuse('its directory is not directly under the OS temp folder');
-  if (!/^spine_probe_/.test(basename(dir))) refuse('its directory is not a harness temp directory (spine_probe_*)');
-  if (existsSync(dbPath)) refuse('the file already exists (not a fresh database)');
 }
 
 function assertScratchPort(port) {
@@ -85,11 +48,26 @@ function assertScratchPort(port) {
   if (port === LIVE_SPINE_PORT) throw new Error(`spine-unavailable: refusing to start a spine on the live port ${LIVE_SPINE_PORT}`);
 }
 
-/* ---------------- KBT-LH2-S1: readiness is the harness's OWN spine answering ---------------- */
+/* ---------------- KBT-LH2-S1: the identity check ---------------- */
+
+/** The MCP `initialize` result with a `serverInfo` object in a JSON or event-stream body,
+ *  or null: parsed, never searched for as text (KBT-LH3-S5). */
+function initializeResult(contentType, body) {
+  const texts = /text\/event-stream/i.test(contentType)
+    ? body.split(/\r?\n\r?\n/).map((event) => event.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5)).join('\n'))
+    : [body];
+  for (const text of texts) {
+    let message;
+    try { message = JSON.parse(text); } catch { continue; }
+    const info = message?.id === 1 ? message.result?.serverInfo : null;
+    if (info && typeof info === 'object' && !Array.isArray(info)) return message.result;
+  }
+  return null;
+}
 
 /** One MCP `initialize` POST on its own connection (no pooling). Resolves
- *  { status, body, session } once the body names serverInfo, ends, or fails the status;
- *  rejects on a network error or after `timeoutMs`. */
+ *  { status, result, session } once the body holds an initialize result, ends, or fails the
+ *  status; rejects on a network error or after `timeoutMs`. */
 function mcpInitialize({ host, port, token, timeoutMs }) {
   const payload = JSON.stringify({
     jsonrpc: '2.0',
@@ -116,9 +94,14 @@ function mcpInitialize({ host, port, token, timeoutMs }) {
     }, (res) => {
       let body = '';
       res.setEncoding('utf8');
-      const out = () => ({ status: res.statusCode, body, session: res.headers['mcp-session-id'] || null });
+      const out = () => ({
+        status: res.statusCode,
+        result: res.statusCode === 200 ? initializeResult(res.headers['content-type'] || '', body) : null,
+        session: res.headers['mcp-session-id'] || null,
+      });
       if (res.statusCode !== 200) { res.resume(); res.on('end', () => finish(resolvePromise, out())); return; }
-      res.on('data', (chunk) => { body += chunk; if (body.includes('"serverInfo"')) finish(resolvePromise, out()); });
+      // An event stream may stay open after its answer, so each chunk is tried.
+      res.on('data', (chunk) => { body += chunk; const o = out(); if (o.result) finish(resolvePromise, o); });
       res.on('end', () => finish(resolvePromise, out()));
       res.on('error', (e) => finish(reject, e));
     });
@@ -128,15 +111,18 @@ function mcpInitialize({ host, port, token, timeoutMs }) {
   });
 }
 
-function mcpDeleteSession({ host, port, token, session }) {
+/** Closes the identity check's session, best effort, within `timeoutMs` IN TOTAL: a server
+ *  that keeps trickling bytes cannot hold it open (KBT-LH3-S5). */
+function mcpDeleteSession({ host, port, token, session, timeoutMs }) {
   return new Promise((resolvePromise) => {
     const req = http.request({
       host, port, path: '/mcp', method: 'DELETE', agent: false,
       headers: { authorization: `Bearer ${token}`, 'mcp-session-id': session, connection: 'close' },
-    }, (res) => { res.resume(); res.on('end', resolvePromise); });
-    req.setTimeout(2000, () => req.destroy());
-    req.on('error', () => resolvePromise());
-    req.on('close', resolvePromise);
+    }, (res) => { res.resume(); res.on('end', done); res.on('error', done); });
+    const timer = setTimeout(done, timeoutMs);
+    function done() { clearTimeout(timer); resolvePromise(); req.destroy(); }
+    req.on('error', done);
+    req.on('close', done);
     req.end();
   });
 }
@@ -144,10 +130,10 @@ function mcpDeleteSession({ host, port, token, session }) {
 /** KBT-LH2-S1: the server on host:port is the spine THIS harness started — an answer only
  *  it can give: a request with a random WRONG token is refused with 401 (a server that
  *  accepts anything is not it), and an MCP initialize with the harness's own throwaway
- *  token returns 200 with MCP serverInfo (a server that refuses everything is not it).
- *  Only a process holding the harness's token can pass both. Network-level errors are
- *  retried briefly; a wrong answer fails at once. Throws a spine-unavailable Error (the
- *  token never appears in it). */
+ *  token returns 200 with a parsed result holding serverInfo (a server that refuses
+ *  everything is not it). Only a process holding the harness's token can pass both.
+ *  Network-level errors are retried briefly; a wrong answer fails at once. Throws a
+ *  spine-unavailable Error (the token never appears in it). */
 export async function verifySpineIdentity({ host, port, token, timeoutMs = 3000, tries = 3 }) {
   let lastErr = null;
   for (let i = 0; i < tries; i += 1) {
@@ -164,47 +150,22 @@ export async function verifySpineIdentity({ host, port, token, timeoutMs = 3000,
     if (wrong.status !== 401) {
       throw new Error(`spine-unavailable: port ${port} answered, but not as the harness's spine: a request with a wrong token got HTTP ${wrong.status}, not 401 (another process holds the port?)`);
     }
-    if (right.status !== 200 || !right.body.includes('"serverInfo"')) {
+    if (right.result === null) {
       throw new Error(`spine-unavailable: port ${port} answered, but not as the harness's spine: an MCP initialize with the harness's token got HTTP ${right.status}${right.status === 200 ? ' without MCP serverInfo' : ''} (another process holds the port?)`);
     }
-    if (right.session) await mcpDeleteSession({ host, port, token, session: right.session });
+    if (right.session) await mcpDeleteSession({ host, port, token, session: right.session, timeoutMs: 2000 });
     return;
   }
   throw new Error(`spine-unavailable: port ${port} answered, but the identity check could not complete: ${lastErr && lastErr.message}`);
 }
 
-/* ---------------- KBT-LH2-N5: stopping kills ONLY the spawned PID's tree ---------------- */
-
-/** The ONE kill command the harness runs on Windows: taskkill on the PID the harness itself
- *  spawned, with its tree (/T: the venv python.exe launcher's interpreter child) and force
- *  (/F). Never an image name (/IM), never a port: the live spine (port 8848, the live
- *  Spine data folder) cannot be matched. Refuses anything but a positive integer PID other than this process. */
-export function treeKillCommand(pid) {
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) throw new Error(`spine-unavailable: refusing to kill pid ${pid}`);
-  const root = process.env.SystemRoot || 'C:\\Windows';
-  return { file: join(root, 'System32', 'taskkill.exe'), args: ['/PID', String(pid), '/T', '/F'] };
-}
-
-/** Kill the harness-spawned child (and on Windows its tree) with a time limit. */
-function killSpawnedTree(child, timeoutMs) {
-  return new Promise((resolvePromise) => {
-    if (process.platform !== 'win32') {
-      try { child.kill('SIGKILL'); resolvePromise({ ok: true }); } catch (e) { resolvePromise({ ok: false, message: e.message }); }
-      return;
-    }
-    let cmd;
-    try { cmd = treeKillCommand(child.pid); } catch (e) { resolvePromise({ ok: false, message: e.message }); return; }
-    execFile(cmd.file, cmd.args, { timeout: timeoutMs, windowsHide: true }, (err, _stdout, stderr) => {
-      resolvePromise(err ? { ok: false, message: `${err.message}${stderr ? ` ${String(stderr).trim()}` : ''}` } : { ok: true });
-    });
-  });
-}
+/* ---------------- ports ---------------- */
 
 function findFreePortOnce() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
     srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
+    srv.listen(0, HOST, () => {
       const { port } = srv.address();
       srv.close(() => resolve(port));
     });
@@ -220,29 +181,34 @@ async function findFreePort() {
   throw new Error(`could not reserve an ephemeral port other than ${LIVE_SPINE_PORT}`);
 }
 
-/** Resolves once host:port accepts a connection; rejects at the deadline, or quietly stops
- *  polling once `abandoned()` is true (the caller has already failed for another reason). */
-function waitForPort(host, port, timeoutMs, abandoned = () => false) {
-  const deadline = Date.now() + timeoutMs;
-  return new Promise((resolvePromise, reject) => {
-    const attempt = () => {
-      if (abandoned()) { reject(new Error('spine-unavailable: port wait abandoned')); return; }
-      const sock = net.connect({ host, port }, () => {
-        sock.end();
-        resolvePromise();
-      });
-      sock.on('error', () => {
-        sock.destroy();
-        if (Date.now() > deadline) {
-          reject(new Error(`spine-unavailable: nothing listening on ${host}:${port} after ${timeoutMs}ms`));
-        } else {
-          setTimeout(attempt, 100);
-        }
-      });
-    };
-    attempt();
+/** Binds and releases the port. Resolves null when that worked, else why it did not. */
+function bindFailure(port) {
+  return new Promise((r) => {
+    const srv = net.createServer();
+    srv.once('error', (e) => r(`port ${port} cannot be bound (${e.code})`));
+    srv.listen({ port, host: HOST, exclusive: true }, () => srv.close(() => r(null)));
   });
 }
+
+/** Whether something accepts connections on the port. */
+function portAccepts(port) {
+  return new Promise((r) => {
+    const sock = net.connect({ host: HOST, port });
+    sock.once('connect', () => { sock.destroy(); r(true); });
+    sock.once('error', () => { sock.destroy(); r(false); });
+  });
+}
+
+/** The listeners that a connection to 127.0.0.1 reaches: those bound to it exactly, or else
+ *  those on all addresses. */
+function reachable(listeners) {
+  const exact = listeners.filter((l) => l.address === HOST);
+  return exact.length ? exact : listeners;
+}
+
+const describeHolder = (l) => `pid ${l.pid} (${l.name ?? 'name unavailable'})`;
+
+/* ---------------- one scratch spine: its state, start and cleanup ---------------- */
 
 /** FIXTURE ARRANGEMENT, not a wire step (D1's own category boundary): the real
  * spine advertises NO tool that creates a Project — `project_list` is
@@ -253,155 +219,234 @@ function waitForPort(host, port, timeoutMs, abandoned = () => false) {
  * — before the server process starts, so there is no concurrent writer. This
  * mirrors the mock's existing `opts.projects` fixture option; it does not
  * touch, call, or diff a wire step and is never itself a diffed StepResult. */
-function seedRealSpineProjects(pythonPath, hermesRepoPath, dbPath, names) {
-  const script = [
-    'import json, sys',
-    'from spine import Spine, Store',
-    'spine = Spine(Store(sys.argv[1]))',
-    'out = []',
-    'try:',
-    '    for name in json.loads(sys.argv[2]):',
-    '        p = spine.create_project(name)',
-    '        out.append({"id": p.id, "name": p.name})',
-    'finally:',
-    '    spine.store.close()',
-    'print(json.dumps(out))',
-  ].join('\n');
-  const stdout = execFileSync(pythonPath, ['-c', script, dbPath, JSON.stringify(names)], {
-    cwd: hermesRepoPath,
-    encoding: 'utf8',
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }, // read-only use of the checkout
-  });
-  return JSON.parse(stdout);
-}
+const SEED_SCRIPT = [
+  'import json, sys',
+  'from spine import Spine, Store',
+  'spine = Spine(Store(sys.argv[1]))',
+  'out = []',
+  'try:',
+  '    for name in json.loads(sys.argv[2]):',
+  '        p = spine.create_project(name)',
+  '        out.append({"id": p.id, "name": p.name})',
+  'finally:',
+  '    spine.store.close()',
+  'print(json.dumps(out))',
+].join('\n');
 
-/** Start ONE spine server process on `port` against `dbPath` with `token` and wait until
- *  it is ready: its port answers, the answer is this spine (verifySpineIdentity), and the
- *  child is still alive. Rejects with a spine-unavailable Error (the child's tree is
- *  killed; `childAlive` set if it would not die) if it exits or errors first, its port
- *  never opens, or another process answers. Resolves with { child, pid, exited() } —
- *  exited() is null while the process runs. */
-async function launchSpineProcess({ resolvedPython, hermesRepoPath, host, port, dbPath, token, readyTimeoutMs, onSpawn }) {
-  assertScratchPort(port);
-  if (host !== '127.0.0.1') throw new Error(`spine-unavailable: refusing a non-loopback host ${host}`);
-  const child = spawn(resolvedPython, ['-m', 'spine_server.server'], {
-    cwd: hermesRepoPath,
-    // These variable names are read by the spine server (a separate repository),
-    // so they are kept exactly as it expects them (risk register C10).
-    env: {
-      ...process.env,
+/** The state of one scratch spine. `group` is the record of a process group that is not yet
+ *  confirmed ended (KBT-LH3-S1); `portOwed` says a start owned the port and no check has
+ *  yet seen it free again; `unknown` is final: a group nobody can count any more. */
+class ScratchSpine {
+  constructor({ hermesRepoPath, pythonPath, readyTimeoutMs, seedTimeoutMs, helperScript, limits }) {
+    this.hermesRepoPath = hermesRepoPath;
+    this.pythonPath = pythonPath || join(hermesRepoPath, '.venv', 'Scripts', 'python.exe');
+    this.readyTimeoutMs = readyTimeoutMs;
+    this.seedTimeoutMs = seedTimeoutMs;
+    this.helperScript = helperScript;
+    this.limits = limits;
+    this.folder = new ScratchFolder({ hermesRepoPath }); // refuses before anything is created
+    this.token = randomUUID();
+    this.port = null;
+    this.group = null;
+    this.portOwed = false;
+    this.unknown = null;
+    this.pids = [];
+    this.helperPids = [];
+  }
+
+  _noteHelper(group) {
+    if (group.helperPid !== null) this.helperPids.push(group.helperPid);
+  }
+
+  /** Starts `args` under the checkout's Python as a new group, recorded before any wait. */
+  _open(args, { env = {}, capture = false } = {}) {
+    this.folder.check();
+    if (this.folder.dbIdentity === null) this.folder.assertNoDatabase();
+    this.group = startGroup({
+      pythonPath: this.pythonPath,
+      script: this.helperScript,
+      command: [this.pythonPath, ...args],
+      cwd: this.hermesRepoPath,
       // Read-only use of the spine checkout: no __pycache__ written into it.
-      PYTHONDONTWRITEBYTECODE: '1',
-      // A scratch spine never backs up anywhere: its Drive backup key points at a file
-      // that does not exist beside the temp DB, so the backup stays DORMANT even when the
-      // environment names a real key.
-      CLAUNKER_SPINE_SA_KEY: join(dirname(dbPath), 'no-sa-key-scratch.json'),
-      CLAUNKER_SPINE_TOKEN: token,
-      CLAUNKER_SPINE_DB: dbPath,
-      CLAUNKER_SPINE_HOST: host,
-      CLAUNKER_SPINE_PORT: String(port),
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  // Drain the pipes so a chatty server can never block on a full pipe buffer.
-  child.stdout.resume();
-  child.stderr.resume();
-
-  let exited = null;
-  child.on('exit', (code, signal) => { exited = { code, signal }; });
-  // A spawn failure (bad python path, ENOENT, EACCES) fires 'error', never
-  // 'exit' — left unhandled it crashes the whole process instead of surfacing
-  // as the D6 spine-unavailable rejection, so both events race the port wait.
-  child.on('error', () => { /* observed via the race below; never left unhandled */ });
-  const proc = { child, pid: child.pid, exited: () => exited };
-  if (typeof onSpawn === 'function') onSpawn(proc);
-
-  // KBT-LH2-S1: readiness is tied to THIS child: the port answers, the answer is the
-  // harness's own spine (verifySpineIdentity: only a holder of this throwaway token can
-  // pass), and the child is still alive afterwards. A foreign process on the port, or a
-  // child that exits (e.g. it could not bind because the port is taken), fails clearly.
-  let failed = false;
-  try {
-    await Promise.race([
-      (async () => {
-        await waitForPort(host, port, readyTimeoutMs, () => failed || exited !== null);
-        await verifySpineIdentity({ host, port, token });
-      })(),
-      new Promise((_, reject) => {
-        child.once('exit', (code, signal) => {
-          reject(new Error(`spine-unavailable: the harness's spine process exited before it was ready on port ${port} (code=${code}, signal=${signal}; another process holding the port makes its bind fail)`));
-        });
-        child.once('error', (err) => {
-          reject(new Error(`spine-unavailable: could not spawn the real spine process: ${err.message}`, { cause: err }));
-        });
-      }),
-    ]);
-    if (exited !== null) {
-      throw new Error(`spine-unavailable: the harness's spine process exited after port ${port} answered (code=${exited.code}); another process holds the port`);
-    }
-  } catch (e) {
-    failed = true;
-    // Kill only this child's tree (it may still be starting); the port may be a foreign
-    // holder's, so do not wait for it to close.
-    const r = await stopSpineProcess(proc, { host, port: null });
-    if (!r.exited) {
-      e.childAlive = true;
-      e.message += ` — and the harness's child (pid ${proc.pid}) did not exit after the kill: ${r.problems.join('; ')}`;
-    }
-    throw e;
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', ...env },
+      port: this.port ?? 0,
+      capture,
+      limits: this.limits,
+    });
+    this._noteHelper(this.group);
+    return this.group;
   }
-  return proc;
-}
 
-/** Resolves true once nothing accepts connections on host:port, false at the deadline. */
-function waitForPortClosed(host, port, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  return new Promise((resolvePromise) => {
-    const attempt = () => {
-      const sock = net.connect({ host, port });
-      sock.once('connect', () => {
-        sock.destroy();
-        if (Date.now() > deadline) resolvePromise(false);
-        else setTimeout(attempt, 50);
-      });
-      sock.once('error', () => { sock.destroy(); resolvePromise(true); });
-    };
-    attempt();
-  });
-}
+  /** Seeds projects in a group of its own, ended and cleaned up before this resolves. */
+  async seed(names) {
+    const group = this._open(['-c', SEED_SCRIPT, this.folder.dbPath, JSON.stringify(names)], { capture: true });
+    await group.start();
+    const exit = await within(Promise.race([group.exited, group.helperGone]), this.seedTimeoutMs);
+    if (!exit) throw new Error(group.helperExited ? 'the job helper exited first' : `the seeder did not finish within ${this.seedTimeoutMs} ms`);
+    if (exit.code !== 0) throw new Error(`the seeder exited with code ${exit.code}: ${exit.stderr.trim()}`);
+    await this.cleanUp({ remove: false });
+    return JSON.parse(exit.stdout);
+  }
 
-/** Resolves true when `proc` has exited, false after `ms`. */
-function waitForExit(proc, ms) {
-  if (proc.exited() !== null) return Promise.resolve(true);
-  return new Promise((resolvePromise) => {
-    const t = setTimeout(() => { proc.child.removeListener('exit', onExit); resolvePromise(proc.exited() !== null); }, ms);
-    function onExit() { clearTimeout(t); resolvePromise(true); }
-    proc.child.once('exit', onExit);
-  });
-}
-
-/** KBT-LH2-N5: stop a process launchSpineProcess started — and only that one — with time
- *  limits. On Windows: taskkill /PID <the spawned pid> /T /F (treeKillCommand), which also
- *  ends the venv python.exe launcher's interpreter child; never by name, image or port.
- *  Then wait (up to `exitTimeoutMs`) for the exit, and (up to `closeTimeoutMs`, when a
- *  port is given) until the port stops accepting connections. Resolves
- *  { exited, closed, problems } — never throws; callers report `problems`. */
-async function stopSpineProcess(proc, { host, port, exitTimeoutMs = 5_000, closeTimeoutMs = 10_000 } = {}) {
-  const problems = [];
-  if (!proc) return { exited: true, closed: true, problems };
-  if (proc.exited() === null) {
-    const k = await killSpawnedTree(proc.child, exitTimeoutMs);
-    const exited = await waitForExit(proc, exitTimeoutMs);
-    if (!exited) {
-      problems.push(`the harness's spine process (pid ${proc.pid}) did not exit within ${exitTimeoutMs} ms of the kill${k.ok ? '' : ` (kill failed: ${k.message})`}`);
-      return { exited: false, closed: false, problems };
+  /** Starts ONE server process and resolves once it is ready: a process of ITS group owns
+   *  the port, and then the identity check passes. Any failure rejects with a
+   *  spine-unavailable Error and leaves the group recorded for cleanUp. */
+  async launch(cancel = null) {
+    const { port, token, folder } = this;
+    const group = this._open(['-m', 'spine_server.server'], {
+      // These variable names are read by the spine server (a separate repository),
+      // so they are kept exactly as it expects them (risk register C10).
+      env: {
+        // A scratch spine never backs up anywhere: its Drive backup key points at a file
+        // that does not exist beside the temp DB, so the backup stays DORMANT even when the
+        // environment names a real key.
+        CLAUNKER_SPINE_SA_KEY: join(folder.dir, 'no-sa-key-scratch.json'),
+        CLAUNKER_SPINE_TOKEN: token,
+        CLAUNKER_SPINE_DB: folder.dbPath,
+        CLAUNKER_SPINE_HOST: HOST,
+        CLAUNKER_SPINE_PORT: String(port),
+      },
+    });
+    let over = false;
+    const exitedEarly = () => new Error(`spine-unavailable: the harness's spine process exited before it was ready on port ${port} (code=${group.exit.code}; another process holding the port makes its bind fail)`);
+    try {
+      try { await group.start(); } finally { if (group.pid) this.pids.push(group.pid); }
+      const racers = [
+        (async () => {
+          // Nothing is sent to the port before our own group holds it, nor once this start is over.
+          if (await this._waitForOwnPort(group, () => over)) await verifySpineIdentity({ host: HOST, port, token });
+        })(),
+        group.exited.then(() => { throw exitedEarly(); }),
+      ];
+      if (cancel) racers.push(cancel.requested.then(() => { throw cancelledError(); }));
+      await Promise.race(racers);
+      if (group.exit) throw exitedEarly();
+      if (cancel?.cancelled) throw cancelledError();
+      this.portOwed = true;
+    } catch (e) {
+      const holder = this.portOwed ? null : await this._foreignHolder(group);
+      if (holder) {
+        e.portHolder = { pid: holder.pid, name: holder.name };
+        e.message += ` — port ${port} is held by ${describeHolder(holder)}`;
+      }
+      throw e;
+    } finally {
+      over = true;
     }
   }
-  if (port == null) return { exited: true, closed: true, problems };
-  const closed = await waitForPortClosed(host, port, closeTimeoutMs);
-  if (!closed) problems.push(`port ${port} still accepts connections ${closeTimeoutMs} ms after the harness's spine (pid ${proc.pid}) exited`);
-  return { exited: true, closed, problems };
+
+  /** Readiness, first half: resolves true once the port's listener is a member of `group`,
+   *  false if `over()` first. */
+  async _waitForOwnPort(group, over) {
+    const deadline = Date.now() + this.readyTimeoutMs;
+    while (!over()) {
+      if (HAS_JOB_OBJECTS) {
+        const owners = reachable(await group.listeners());
+        if (owners.length && owners.every((l) => l.member)) {
+          this.portOwed = true;
+          return !over();
+        }
+      } else if (await portAccepts(this.port)) {
+        return !over();
+      }
+      if (Date.now() > deadline) throw new Error(`spine-unavailable: the harness's spine was not listening on port ${this.port} after ${this.readyTimeoutMs} ms`);
+      await delay(50);
+    }
+    return false;
+  }
+
+  /** A process outside the group that holds the port, or null (also when nobody can tell). */
+  async _foreignHolder(group) {
+    if (!HAS_JOB_OBJECTS || group.lost) return null;
+    try {
+      return reachable(await group.listeners()).find((l) => !l.member) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Waits until the port is free: no listener in the system's table and a test bind works.
+   *  Resolves null, or why it is not (naming the holder) once the time is up. */
+  async _portHeldBecause() {
+    const deadline = Date.now() + (this.limits.portFreeMs ?? PORT_FREE_MS);
+    for (;;) {
+      const own = this.group !== null && !this.group.lost;
+      let why;
+      try {
+        if (HAS_JOB_OBJECTS) {
+          const [holder] = own ? await this.group.listeners() : await this._listenersOnce();
+          why = holder ? `port ${this.port} is still held by ${describeHolder(holder)}` : await bindFailure(this.port);
+        } else {
+          why = await portAccepts(this.port) ? `port ${this.port} still accepts connections` : null;
+        }
+      } catch (e) {
+        why = `port ${this.port} could not be checked: ${e.message}`;
+      }
+      if (why === null || Date.now() >= deadline) return why;
+      await delay(own ? 50 : 500);
+    }
+  }
+
+  _listenersOnce() {
+    return JobGroup.listenersOnce({
+      pythonPath: this.pythonPath, script: this.helperScript, port: this.port, limits: this.limits, onSpawn: (g) => this._noteHelper(g),
+    });
+  }
+
+  /** The ONE cleanup, in the order of the design note's section 2.2; a repeated call does
+   *  only what is outstanding. Any failure keeps the folder and throws, naming the step. */
+  async cleanUp({ remove }) {
+    const { folder } = this;
+    const failed = (step, why) => new Error(`spine-unavailable: cleaning up the harness spine failed at "${step}": ${why}; the scratch folder is kept: ${folder.dir}`);
+    const attempt = (step, fn) => { try { return fn(); } catch (e) { throw failed(step, e.message); } };
+    if (this.unknown !== null) throw failed('stop the group', this.unknown);
+    if (folder.deleted) return;
+
+    if (this.group) {
+      let empty;
+      try {
+        empty = await this.group.stop();
+      } catch (e) {
+        // Windows ends the group with the helper's last job handle, but nobody can count it.
+        const gone = await this.group.kill();
+        this.unknown = `its state is unknown for good: ${e.message}${gone ? '' : '; the helper did not exit after the kill either'}`;
+        throw failed('stop the group', this.unknown);
+      }
+      if (!empty) throw failed('stop the group', `${this.group.active} process(es) still active`);
+      if (this.group.mayHaveRun) attempt('record the database', () => folder.recordDatabase());
+    }
+
+    const problems = [];
+    if (this.portOwed) {
+      const why = await this._portHeldBecause();
+      if (why === null) this.portOwed = false;
+      else problems.push(['confirm the port is free', why]);
+    }
+    if (this.group) {
+      if (await this.group.shutdown()) this.group = null;
+      else problems.push(['shut down the helper', `the helper (pid ${this.group.helperPid}) did not exit after the kill`]);
+    }
+    if (problems.length) throw failed(problems.map(([step]) => step).join('" and "'), problems.map(([, why]) => why).join('; '));
+
+    attempt('re-check the scratch folder', () => folder.check());
+    if (remove) attempt('delete the folder', () => folder.remove());
+  }
+
+  /** cleanUp after `error`: a cleanup failure is added to it, never hidden behind it.
+   *  Resolves whether the cleanup succeeded. */
+  async cleanUpAfter(error, options) {
+    try {
+      await this.cleanUp(options);
+      return true;
+    } catch (e) {
+      error.message += ` — and ${e.message}`;
+      return false;
+    }
+  }
 }
+
+const cancelledError = (last) => new Error(`spine-unavailable: restart cancelled by a stop${last ? ` (last attempt: ${last.message})` : ''}`);
+const terminalError = () => new Error('spine-unavailable: restart after stop() — the harness spine is stopped for good');
 
 /** Spawn a freshly-provisioned real spine: temp DB, ephemeral port, a
  * throwaway Bearer token (never logged, never persisted, never the token of
@@ -410,87 +455,49 @@ async function stopSpineProcess(proc, { host, port, exitTimeoutMs = 5_000, close
  * exits before its port opens, port never opens) throws an explicit
  * spine-unavailable Error. There is no skip state. `seedProjects` (optional,
  * default none) is a list of project names to seed before the server starts —
- * see `seedRealSpineProjects` above for why this exists at all.
+ * see SEED_SCRIPT above for why this exists at all.
  *
  * The returned target (KBT-LH1 part B) also exposes `host`, `port`, `dbPath` and
  * `dbFresh` (the DB file did not exist before this call: a new mkdtemp directory), and:
- *  - stop()        — stop the process AND delete the temp DB; TERMINAL;
- *  - stopKeepDb()  — stop the process, keep the DB (a mid-session outage);
+ *  - stop()        — stop the process group AND delete the temp DB; TERMINAL;
+ *  - stopKeepDb()  — stop the process group, keep the DB (a mid-session outage);
  *  - restart()     — start the server again on the SAME port with the SAME DB and
- *                    token (after stopKeepDb); retries briefly while the port frees;
- *  - isRunning()   — whether the harness's process is up;
- *  - spawnedPids() — every PID this target spawned (tests prove a stop killed them).
- * Every one of these acts only on the process this harness itself started.
+ *                    token (after stopKeepDb); retries briefly;
+ *  - isRunning()   — whether a process group is recorded (not yet confirmed ended);
+ *  - spawnedPids() — the first process of every server start;
+ *  - helperPids()  — every helper process used (the owners of the groups).
+ * Every one of these acts only on processes this harness itself started. On Windows they
+ * live in one job object per start, so a stop ends all of them, launcher or not
+ * (KBT-LH3-S2), and a stop that cannot confirm that keeps the folder and says so.
  *
  * KBT-LH2-S2: the lifecycle operations are SERIALISED (one queue): none overlaps another.
  * stop() marks the target terminal synchronously, before its first await, so a restart
- * requested during or after a stop never spawns a child; the DB folder is removed only in
- * stop's own turn, after the child it may have to wait for has been killed and has exited,
- * never while a child is starting. A stop (either kind) issued while a restart is in its
- * retry loop cancels the loop: no further spawn; restart() rejects as cancelled (an
- * attempt already starting finishes first and the stop then kills it).
+ * requested during or after it never spawns. A stop of EITHER kind cancels every restart
+ * called before it, running or queued, even one whose server is starting: it rejects as
+ * cancelled. A restart called after stopKeepDb() runs.
  *
- * KBT-LH2-S3: `dbPath` is validated by the harness itself (assertScratchDbPath) before
- * anything is seeded or spawned. `port` (optional, tests only) asks for a specific port
- * instead of an ephemeral one; 8848 is always refused. */
+ * A failed first start has no target to return, so its error carries `dbDir`,
+ * `spawnedPids`, `helperPids`, `portHolder` when another process holds the port, and
+ * `cleanup()`, which retries what its own cleanup left outstanding.
+ *
+ * `port` (tests only) asks for a specific port instead of an ephemeral one; 8848 is always
+ * refused. `helperScript`, `limits` and `seedTimeoutMs` are for tests only too. */
 export async function spawnRealSpine({
   hermesRepoPath,
   pythonPath,
   readyTimeoutMs = 10_000,
   seedProjects = [],
   port: requestedPort,
+  seedTimeoutMs = SEED_MS,
+  helperScript,
+  limits = {},
 } = {}) {
   if (!hermesRepoPath) throw new Error('spine-unavailable: hermesRepoPath is required');
   if (requestedPort != null) assertScratchPort(requestedPort);
-  const resolvedPython = pythonPath || join(hermesRepoPath, '.venv', 'Scripts', 'python.exe');
-  assertScratchRoot(tmpdir(), { hermesRepoPath }); // before anything is created there
-  const dbDir = mkdtempSync(join(tmpdir(), 'spine_probe_'));
-  const dbPath = join(dbDir, 'spine.db');
-  try {
-    assertScratchDbPath(dbPath, { hermesRepoPath });
-  } catch (e) {
-    rmSync(dbDir, { recursive: true, force: true }); // the empty directory mkdtemp just made
-    throw e;
-  }
-  const dbFresh = !existsSync(dbPath);
-  const token = randomUUID();
-  const host = '127.0.0.1';
-  const pids = [];
-  // A failed start says which temp dir and which spawned PIDs it used (tests prove both gone).
-  const fail = (e) => { e.dbDir = dbDir; e.spawnedPids = pids.slice(); return e; };
+  const spine = new ScratchSpine({ hermesRepoPath, pythonPath, readyTimeoutMs, seedTimeoutMs, helperScript, limits });
+  const { folder } = spine;
+  const dbFresh = !existsSync(folder.dbPath);
 
-  let seededProjects = [];
-  if (seedProjects.length) {
-    try {
-      seededProjects = seedRealSpineProjects(resolvedPython, hermesRepoPath, dbPath, seedProjects);
-    } catch (e) {
-      rmSync(dbDir, { recursive: true, force: true });
-      throw fail(new Error(`spine-unavailable: could not seed a fixture project: ${e.message}`, { cause: e }));
-    }
-  }
-
-  let port;
-  try {
-    port = requestedPort != null ? requestedPort : await findFreePort();
-  } catch (e) {
-    rmSync(dbDir, { recursive: true, force: true });
-    throw fail(new Error(`spine-unavailable: could not reserve an ephemeral port: ${e.message}`, { cause: e }));
-  }
-
-  const launchOpts = { resolvedPython, hermesRepoPath, host, port, dbPath, token, readyTimeoutMs, onSpawn: (p) => pids.push(p.pid) };
-  let proc;
-  try {
-    proc = await launchSpineProcess(launchOpts);
-  } catch (e) {
-    // The DB folder goes only once the child is known to have exited (never under a
-    // live or starting child).
-    if (!e.childAlive) rmSync(dbDir, { recursive: true, force: true });
-    throw fail(e);
-  }
-
-  let removed = false;
-  let terminal = false;      // set by stop() synchronously: no spawn after it, ever
-  let activeRestart = null;  // { cancelled, wake } while a restart's loop runs
   let queue = Promise.resolve();
   /** Run `op` after every lifecycle operation queued before it (KBT-LH2-S2). */
   const enqueue = (op) => {
@@ -498,73 +505,85 @@ export async function spawnRealSpine({
     queue = run.catch(() => {});
     return run;
   };
-  const cancelRestart = () => {
-    if (activeRestart) { activeRestart.cancelled = true; activeRestart.wake(); }
-  };
-  const stopErr = (r) => new Error(`spine-unavailable: stopping the harness spine failed: ${r.problems.join('; ')}`);
+
+  let seededProjects = [];
+  try {
+    if (seedProjects.length) {
+      try {
+        seededProjects = await spine.seed(seedProjects);
+      } catch (e) {
+        throw new Error(`spine-unavailable: could not seed a fixture project: ${e.message}`, { cause: e });
+      }
+    }
+    try {
+      spine.port = requestedPort ?? await findFreePort();
+    } catch (e) {
+      throw new Error(`spine-unavailable: could not reserve an ephemeral port: ${e.message}`, { cause: e });
+    }
+    await spine.launch();
+  } catch (e) {
+    await spine.cleanUpAfter(e, { remove: true });
+    throw Object.assign(e, {
+      dbDir: folder.dir,
+      spawnedPids: spine.pids.slice(),
+      helperPids: spine.helperPids.slice(),
+      cleanup: () => enqueue(() => spine.cleanUp({ remove: true })),
+    });
+  }
+
+  let terminal = false;       // set by stop() synchronously: no spawn after it, ever
+  const restarts = new Set(); // the cancellation of every restart not yet settled
+  const cancelRestarts = () => { for (const c of restarts) c.request(); };
 
   return {
     kind: 'real',
-    url: `http://${host}:${port}/mcp`,
-    token,
+    url: `http://${HOST}:${spine.port}/mcp`,
+    token: spine.token,
     seededProjects,
-    host,
-    port,
-    dbPath,
-    dbDir,
+    host: HOST,
+    port: spine.port,
+    dbPath: folder.dbPath,
+    dbDir: folder.dir,
     dbFresh,
-    isRunning: () => !!proc && proc.exited() === null,
-    spawnedPids: () => pids.slice(),
+    isRunning: () => spine.group !== null,
+    spawnedPids: () => spine.pids.slice(),
+    helperPids: () => spine.helperPids.slice(),
     stop() {
       // Terminal BEFORE the first await: a restart requested from here on never spawns.
       terminal = true;
-      cancelRestart();
-      return enqueue(async () => {
-        const r = await stopSpineProcess(proc, { host, port });
-        if (r.exited) proc = null;
-        // Never remove the DB under a child that is still alive.
-        if (r.exited && !removed) { removed = true; rmSync(dbDir, { recursive: true, force: true }); }
-        if (r.problems.length) throw stopErr(r);
-      });
+      cancelRestarts();
+      return enqueue(() => spine.cleanUp({ remove: true }));
     },
     stopKeepDb() {
-      cancelRestart();
-      return enqueue(async () => {
-        const r = await stopSpineProcess(proc, { host, port });
-        if (r.exited) proc = null;
-        if (r.problems.length) throw stopErr(r);
-      });
+      cancelRestarts();
+      return enqueue(() => spine.cleanUp({ remove: false }));
     },
     restart({ attempts = 5, retryDelayMs = 300 } = {}) {
-      if (terminal) return Promise.reject(new Error('spine-unavailable: restart after stop() — the harness spine is stopped for good'));
+      if (terminal) return Promise.reject(terminalError());
+      const cancel = { cancelled: false };
+      cancel.requested = new Promise((r) => { cancel.request = () => { cancel.cancelled = true; r(); }; });
+      restarts.add(cancel);
       return enqueue(async () => {
-        if (terminal) throw new Error('spine-unavailable: restart after stop() — the harness spine is stopped for good');
-        if (proc && proc.exited() === null) throw new Error('spine-unavailable: restart while the harness spine is still running (stopKeepDb first)');
-        const ctl = { cancelled: false, wake: () => {} };
-        activeRestart = ctl;
         try {
-          let lastErr = null;
+          if (terminal) throw terminalError();
+          if (cancel.cancelled) throw cancelledError();
+          if (spine.group) throw new Error('spine-unavailable: restart while the harness spine is still running or not confirmed ended (stopKeepDb first)');
+          if (spine.portOwed) throw new Error(`spine-unavailable: restart refused: port ${spine.port} has not been seen free since the last start owned it (stopKeepDb or stop first)`);
+          let last = null;
           for (let i = 0; i < attempts; i += 1) {
-            if (terminal || ctl.cancelled) {
-              throw new Error(`spine-unavailable: restart cancelled by a stop${lastErr ? ` (last attempt: ${lastErr.message})` : ''}`);
-            }
+            if (cancel.cancelled) throw cancelledError(last);
             try {
-              proc = await launchSpineProcess(launchOpts);
+              await spine.launch(cancel);
               return;
             } catch (e) {
-              lastErr = e; // e.g. the port not yet released, or held by another process
-              if (e.childAlive) throw e; // a child that would not die: never spawn another
+              last = e; // e.g. the port is held by another process
+              if (!(await spine.cleanUpAfter(e, { remove: false }))) throw e; // never start another
             }
-            if (i < attempts - 1) {
-              await new Promise((r) => {
-                const t = setTimeout(r, retryDelayMs);
-                ctl.wake = () => { clearTimeout(t); r(); };
-              });
-            }
+            if (i < attempts - 1) await within(cancel.requested, retryDelayMs);
           }
-          throw lastErr;
+          throw last;
         } finally {
-          if (activeRestart === ctl) activeRestart = null;
+          restarts.delete(cancel);
         }
       });
     },
