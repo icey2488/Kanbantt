@@ -461,6 +461,10 @@ export function createMcpConnection({
     const a = { id: ++attemptSeq, kind, candidate: adopted ? adopted.provider : null };
     liveAttempt = a;
     showAttemptStart(a);
+    // A subscriber of that notification may have torn the connection down (or superseded
+    // this attempt): construct no provider and send no handshake; an adopted (parked)
+    // provider is closed instead of used (KBT-LH2-S4).
+    if (!isLive(a)) { closeProvider(a.candidate); endAttempt(a); return; }
     let res = adopted ? adopted.result : null;
     try {
       if (!a.candidate) {

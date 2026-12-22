@@ -1275,3 +1275,38 @@ test('KBT-LH2-N1: a first-poll board_get parked across a disconnect, then releas
     await p;
   }
 });
+
+test('KBT-LH2-S4: a subscriber that disconnects on the pristine "connecting" notification → no provider built, no handshake, no timer; on the switch\'s notification → the parked provider is closed, never polled', async () => {
+  {
+    const { conn, sched, ref, log } = setup();
+    conn.subscribe((st) => { if (st.attempting) conn.disconnect(); });
+    await conn.connect();
+    await settle();
+    assert.equal(ref.providers.length, 0, 'no provider constructed');
+    assert.equal(ref.maxConnects, 0, 'no handshake sent');
+    assert.equal(sched.made(), 0, 'no timer armed');
+    assert.equal(applies(log), 0);
+    assert.equal(conn.isAttempting(), false, 'no live attempt left');
+    assert.equal(conn.getProvider(), null);
+  }
+  {
+    const { conn, sched, ref, log } = setup();
+    ref.failConnect = 'unreachable';
+    await quietly(() => conn.connect());
+    ref.failConnect = null;
+    await sched.fire('backoff');
+    assert.equal(conn.getState().serverReachable, true);
+    const parked = last(ref.providers);
+    const made = ref.providers.length;
+    const timers = sched.made();
+    conn.subscribe((st) => { if (st.attempting) conn.disconnect(); });
+    await conn.switchToMcp();
+    await settle();
+    assert.equal(parked.boardCalls, 0, 'switch: the parked provider was never polled');
+    assert.ok(parked.disconnects >= 1, 'switch: the parked provider was closed');
+    assert.equal(ref.providers.length, made, 'switch: no new provider');
+    assert.equal(sched.made(), timers, 'switch: no new timer');
+    assert.equal(applies(log), 0);
+    assert.equal(conn.isAttempting(), false);
+  }
+});
