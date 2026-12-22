@@ -69,7 +69,11 @@ If the port has listeners both on 127.0.0.1 and on all addresses, the ones on 12
 
 The identity check is not sent until (1) holds. As soon as (1) has held once, the start is marked `owned-port`.
 
-**Accepted risk.** The listener table is a snapshot. If our server exits and another process takes the port in the moment before a request, that request, and the scratch token in it, can reach the other process. This is accepted: the token is random, made for one run, and opens only a scratch database that is about to be deleted.
+**Before every request** of the identity check (the wrong token, our token, the session delete, and each retry) (1) is confirmed again. If it no longer holds, that request is not sent and the start fails, without a retry (KBT-SG1-S2).
+
+**The check ends with its start.** Once the start is cancelled, its first process exits or it fails, the request in flight is destroyed and no other is sent. The start does not settle until the check has ended. Platforms without job objects have no listener table, so there only this rule applies.
+
+**Accepted risk.** The listener table is a snapshot. If our server exits and another process takes the port in the moment between that confirmation and its request, that request, and the scratch token in it, can reach the other process. This is accepted: the token is random, made for one run, and opens only a scratch database that is about to be deleted.
 
 ### 2.2 Cleanup order
 
@@ -83,6 +87,8 @@ One function does all cleanup:
 6. **Delete the folder,** for `stop()` and a failed first start only. It is marked deleted only after the delete succeeds.
 
 A failure at any step keeps the folder and throws an error naming the step and the folder. If step 3 fails, the group is already empty, so the helper is still shut down. A later `stop()` repeats what is outstanding, using a one-shot helper call for the listener table if needed.
+
+**Recording the database** (section 3) happens right after step 2. If it fails, steps 3 and 4 are still carried out, then the error is thrown and the folder is kept (KBT-SG1-S4). The recording stays owed: `restart()` refuses, and a later stop of either kind tries again. By then the file could have been swapped, so a retry refuses a database whose change time is later than the moment the group was confirmed empty. Such a file is never recorded, so it is never deleted.
 
 **Exception to step 3.** If the start being cleaned up never reached `owned-port`, a port held by someone else does not block deletion. Every group, including the seeder, must still be confirmed empty and step 5 must still pass. The start still fails loudly, and the error names the holder's PID and process name (file name only, never the full path, or `name unavailable`).
 
@@ -119,6 +125,10 @@ This guards against mistakes and leftovers. It does not claim to stop someone sw
 
 The tests use a **stub checkout** in a temp folder: a tiny `spine_server` package that answers the identity check, records its PIDs and follows a control file. Every test creates its fixtures inside an outer `try`, and the `finally` ends each process it started even if setup, a stop or another cleanup step fails. A 60 s self-exit in the stub is only a backstop.
 
+**Teardown (KBT-SG1-S1).** Each start on the stub is ended by `endScratch` in `src/lib/parity-test-fixtures.js`. It calls the harness's own `stop()`, or a failed start's `cleanup()`, which deletes the folder once the group is confirmed empty. If that call fails, the test fails and the folder stays; the remaining cleanups still run, and the body's own error is still reported first.
+
+A test that makes its group `unknown` on purpose can never have a successful stop. It opts in with `unknownGroup: true`. Teardown then waits until every PID the stub recorded, every PID the harness spawned and every helper is gone, checks that the folder is still the one the harness created (volume and file ID, exposed as `dbDirIdentity`), and deletes it. If either cannot be confirmed, the folder stays and the test fails. Only the two "helper lost" tests of 4.2 opt in.
+
 ### 4.1 Named tests
 
 **`KBT-LH3-S1: a restart that fails with its child still alive stays tracked, and stop() ends it before deleting the folder`.** Start, `stopKeepDb()`, then restart with the stub told to run but never listen. Once its PID is recorded, point `SystemRoot` at an empty folder so `taskkill` cannot be found. On 581cc42 the restart fails, the child survives, and `stop()` succeeds and deletes the folder while that PID is alive. On the new code the failed restart's own cleanup already ends the child; the first tracking test in 4.2 covers a child that survives it.
@@ -128,6 +138,12 @@ The tests use a **stub checkout** in a temp folder: a tiny `spine_server` packag
 **`KBT-LH3-S3: a temp folder that is a junction into a protected root is refused before anything is created`.** `TEMP` and `TMP` point at a junction whose target is inside a fake protected root. The test records every folder-creation call the harness makes, by wrapping the `fs` creation functions and calling `syncBuiltinESMExports()`, and asserts the protected-root refusal and zero calls. On 581cc42 `mkdtempSync` is called.
 
 **`KBT-LH3-HELPER: every stop leaves no helper process behind`.** After `stopKeepDb()`, after `stop()`, after a failed start and after seeding, every helper PID the harness spawned has exited. A second case uses a helper that reports `empty` and then refuses to exit: it is ended within the time limit.
+
+**`KBT-SG1-S2: after a cancelled start, a stand-in that takes the port receives no request and no token`.** The stub owns the port and holds the identity request. The start is cancelled, and an HTTP server of the test binds the port as soon as it is free. The test then waits longer than one attempt and the pause after it, and asserts zero connections. On 46268c8 the stand-in received three requests, two of them with the real token. Two more cases: Spine exits by itself, and Spine gives up the port but keeps running, which only the confirmation before each request can catch.
+
+**`KBT-SG1-S1: a stop that fails during test cleanup fails the test and keeps the scratch folder while its process is alive`.** A test inside the test has a stop that cannot confirm an empty group. With the teardown of 46268c8 the inner test passed and its folder was deleted under the live process.
+
+**`KBT-SG1-S4: a database-check error still shuts down the helper, keeps the folder, and a later stop() finishes`.** The first look at the database after the group ended throws once. On 46268c8 the helper was still alive after that `stop()`.
 
 ### 4.2 Other new tests
 
