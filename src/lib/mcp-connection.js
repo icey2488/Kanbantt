@@ -810,7 +810,12 @@ export function createMcpConnection({
   /** connect()/retry(): a fresh connect attempt (from Local, the Local retry loop,
    *  auth-rejected or Local (MCP unavailable)). During MID-SESSION reconnecting it is
    *  the same as retryNow — a no-op while an attempt is live, otherwise the next
-   *  reconnect attempt now — so it never collapses the board to Local (KBT-LH1-N3). */
+   *  reconnect attempt now — so it never collapses the board to Local (KBT-LH1-N3).
+   *  KNOWN DIFFERENCE (KBT-LH2-S8/N3, kept): in the LOCAL retry loop this is a fresh
+   *  connect attempt (activate) that connects at once on success, whereas Retry now runs
+   *  the loop's next attempt, which parks a reachable provider for the switch decision.
+   *  Routing this through retryNow breaks the existing test "retry: manual retry after
+   *  initial connect failure recovers when server comes up", so it stays as is. */
   function connectOrRetry() {
     if (disposed || liveAttempt) return Promise.resolve(getState());
     if (reconnecting && wasConnected) return retryNow();
