@@ -498,6 +498,30 @@ test('KBT-SG1-S1: teardown deletes a folder itself only for a test that opted in
   }
 }));
 
+test('KBT-SG2-S1: a folder replaced between two delete tries is kept and the teardown fails', { timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {
+  const parent = tempFolder(defer, 'kbt_teardown_'); // its cleanup deletes both folders
+  const dbDir = join(parent, 'spine_probe_swapped');
+  const file = join(dbDir, 'not-ours.txt');
+  mkdirSync(dbDir);
+  const scratch = { dbDir, dbDirIdentity: identityAt(dbDir), stop: async () => { throw new Error('its state is unknown for good'); }, pids: () => [] };
+  let swaps = 0;
+  const restore = patchFs(defer, { rmSync: (rm) => (path, options) => {
+    if (path !== dbDir || swaps > 0) return rm(path, options);
+    renameSync(dbDir, `${dbDir}_aside`);
+    mkdirSync(dbDir);
+    writeFileSync(file, 'a stranger\'s');
+    swaps += 1;
+    throw new Error('EBUSY for the test');
+  } });
+  const result = await endScratch(scratch, { unknownGroup: true }).then(() => null, (e) => e);
+  restore();
+  t.diagnostic(`folders swapped: ${swaps}; replacement kept: ${existsSync(file)}; the teardown: ${plain(result)}`);
+  assert.equal(swaps, 1, 'the first try failed and the folder was replaced');
+  assert.equal(existsSync(dbDir), true, 'the replacement folder is kept');
+  assert.equal(existsSync(file), true, 'the file in the replacement folder is kept');
+  assert.match(result?.message ?? 'the teardown passed', /is not the folder the harness created/);
+}));
+
 /* ---------------- tracking, and losing the helper (section 1.5) ---------------- */
 
 test('KBT-LH3-S1: a group that is not confirmed empty stays recorded: the folder is kept, no restart starts, and a later stop() that confirms zero deletes it', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {

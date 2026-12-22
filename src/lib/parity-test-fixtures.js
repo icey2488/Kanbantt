@@ -29,22 +29,26 @@ export function alive(pid) {
 
 /** Deletes a folder whose processes are gone. Windows can hold a process's working folder for
  *  a moment after its PID is gone (60 to 90 ms measured), and rmSync's own retries do not
- *  cover that refusal, so it is tried again here for up to 5 s, then thrown. */
-export async function removeTree(dir) {
+ *  cover that refusal, so it is tried again here for up to 5 s, then thrown. `mayDelete` is
+ *  asked before every try: false means there is nothing to delete, an error marked `final`
+ *  is thrown at once, and any other error counts as a failed try. */
+export async function removeTree(dir, mayDelete = () => true) {
   const deadline = Date.now() + 5000;
   for (;;) {
-    try { rmSync(dir, { recursive: true, force: true }); return; } catch (e) { if (Date.now() > deadline) throw e; }
+    try { if (mayDelete()) rmSync(dir, { recursive: true, force: true }); return; } catch (e) { if (e.final || Date.now() > deadline) throw e; }
     await new Promise((r) => setTimeout(r, 25));
   }
 }
 
 /** Deletes `dir` only if it is still the folder with `identity`, never on its name alone
- *  (KBT-SG1-S1). For a folder no process uses any more; an absent one is fine. */
+ *  (KBT-SG1-S1), checked before every try (KBT-SG2-S1). For a folder no process uses any
+ *  more; an absent one is fine. */
 export async function removeSameFolder(dir, identity) {
-  const now = identityAt(dir);
-  if (now === null) return;
-  if (now !== identity) throw new Error(`the scratch folder is kept: ${dir} is not the folder the harness created`);
-  await removeTree(dir);
+  await removeTree(dir, () => {
+    const now = identityAt(dir);
+    if (now !== null && now !== identity) throw Object.assign(new Error(`the scratch folder is kept: ${dir} is not the folder the harness created`), { final: true });
+    return now !== null;
+  });
 }
 
 /** The teardown of one scratch spine (KBT-SG1-S1). `stop` is the target's stop() or a failed

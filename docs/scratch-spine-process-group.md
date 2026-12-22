@@ -127,7 +127,7 @@ The tests use a **stub checkout** in a temp folder: a tiny `spine_server` packag
 
 **Teardown (KBT-SG1-S1).** Each start on the stub is ended by `endScratch` in `src/lib/parity-test-fixtures.js`. It calls the harness's own `stop()`, or a failed start's `cleanup()`, which deletes the folder once the group is confirmed empty. If that call fails, the test fails and the folder stays; the remaining cleanups still run, and the body's own error is still reported first.
 
-A test that makes its group `unknown` on purpose can never have a successful stop. It opts in with `unknownGroup: true`. Teardown then waits until every PID the stub recorded, every PID the harness spawned and every helper is gone, checks that the folder is still the one the harness created (volume and file ID, exposed as `dbDirIdentity`), and deletes it. If either cannot be confirmed, the folder stays and the test fails. Only the two "helper lost" tests of 4.2 opt in.
+A test that makes its group `unknown` on purpose can never have a successful stop. It opts in with `unknownGroup: true`. Teardown then waits until every PID the stub recorded, every PID the harness spawned and every helper is gone, checks that the folder is still the one the harness created (volume and file ID, exposed as `dbDirIdentity`), and deletes it. If either cannot be confirmed, the folder stays and the test fails. The folder is checked again before every delete try (KBT-SG2-S1). Only the two "helper lost" tests of 4.2 opt in.
 
 ### 4.1 Named tests
 
