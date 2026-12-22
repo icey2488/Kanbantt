@@ -1238,3 +1238,40 @@ test('KBT-LH2-N2: a newer successful poll clears the strike-limit mark — older
   assert.equal(sched.count('poll'), 1, 'still one poll timer');
   conn.disconnect();
 });
+
+test('KBT-LH2-N1: a first-poll board_get parked across a disconnect, then released → no card_list request and no new timer (reconnect and initial connect)', async () => {
+  {
+    const { conn, sched, ref, log, run, candidate } = await firstPollWindow();
+    ref.listGates = [];                       // a card_list, if sent, would park (and keep its timeout armed)
+    const before = applies(log);
+    conn.disconnect();
+    const made = sched.made();
+    ref.boardGates[0].resolve();
+    await settle();                           // (not `await run`: a sent card_list would park it)
+    assert.equal(candidate.listCalls || 0, 0, 'reconnect: no card_list sent by the torn-down attempt');
+    assert.equal(ref.listGates.length, 0, 'reconnect: nothing parked on card_list');
+    assert.equal(sched.made(), made, 'reconnect: no new timer armed');
+    assert.equal(sched.count('poll') + sched.count('backoff') + sched.count('ping'), 0, 'reconnect: no timers left');
+    assert.equal(applies(log), before, 'reconnect: nothing applied');
+    assert.ok(candidate.disconnects >= 1, 'reconnect: the candidate was closed');
+    await run;                                // the attempt has ended
+  }
+  {
+    const { conn, sched, ref, log } = setup();
+    ref.boardGates = [];
+    ref.listGates = [];
+    const p = conn.connect();
+    await settle(() => ref.boardGates.length === 1);
+    const candidate = ref.providers[0];
+    conn.disconnect();
+    const made = sched.made();
+    ref.boardGates[0].resolve();
+    await settle();
+    assert.equal(candidate.listCalls || 0, 0, 'initial: no card_list sent');
+    assert.equal(sched.made(), made, 'initial: no new timer armed');
+    assert.equal(sched.count('poll') + sched.count('backoff') + sched.count('ping'), 0, 'initial: no timers left');
+    assert.equal(applies(log), 0, 'initial: nothing applied');
+    assert.ok(candidate.disconnects >= 1, 'initial: the candidate was closed');
+    await p;
+  }
+});

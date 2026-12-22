@@ -485,6 +485,9 @@ export function createMcpConnection({
       const flags = flagsOf(res.capabilities);
       const incArch = readIncludeArchived();
       const boardOut = await withTimeout(a.candidate.getBoard(), pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (board_get)');
+      // Superseded or torn down while board_get was in flight: send no card_list and arm
+      // no timeout for it (KBT-LH2-N1).
+      if (!isLive(a)) { closeProvider(a.candidate); return; }
       const { cards } = await withTimeout(
         a.candidate.list({ includeDeleted: false, includeArchived: incArch }),
         pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (card_list)',
