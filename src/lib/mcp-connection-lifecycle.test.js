@@ -31,6 +31,7 @@ const WRITE_OPS = { escalationResolve: 'canResolve', cardArchive: 'canArchive', 
 
 const FAIL = Symbol('fail-unreachable');
 const FAIL_AUTH = Symbol('fail-auth');
+const FAIL_LATE = Symbol('fail-unreachable-late-throw');
 
 function deferred() {
   let resolve;
@@ -48,9 +49,12 @@ async function quietly(fn) {
 
 function scheduler() {
   let items = [];
+  let made = 0;
   const kindOf = (ms) => (ms === POLL_MS ? 'poll' : ms === PING_MS ? 'ping' : 'backoff');
   return {
-    schedule: (fn, ms) => { const h = { fn, ms, kind: kindOf(ms), cancelled: false }; items.push(h); return h; },
+    schedule: (fn, ms) => { made += 1; const h = { fn, ms, kind: kindOf(ms), cancelled: false }; items.push(h); return h; },
+    /** How many timers were ever armed (fired, cancelled or still pending). */
+    made: () => made,
     cancel: (h) => { if (h) h.cancelled = true; },
     count: (kind) => items.filter((h) => !h.cancelled && h.kind === kind).length,
     /** Fire the newest live timer of `kind`; returns its callback's promise (not awaited). */
@@ -72,6 +76,8 @@ function scheduler() {
  *    real provider's handshake);
  *  - ref.boardGates (array) → getBoard() parks; FAIL / FAIL_AUTH make it fail through
  *    onFatal (the real provider's call() choke point: onFatal BEFORE the throw);
+ *    FAIL_LATE fires onFatal at once but throws only when the test resolves the deferred
+ *    it pushes onto ref.throwGates (a parked fatal its poll claims later);
  *  - ref.failBoard ('auth' | 'unreachable') → getBoard() fails through onFatal at once;
  *  - ref.listGates / ref.failList → the same for list() (card_list);
  *  - ref.fatalOnBuild → onFatal fires during makeProvider, before it returns.
@@ -116,6 +122,16 @@ function factory(ref, caps) {
         const out = await d.promise;
         if (out === FAIL) fatal('unreachable');
         if (out === FAIL_AUTH) fatal('auth');
+        if (out === FAIL_LATE) {
+          // onFatal fires now (the controller parks it); the throw waits on ref.throwGates,
+          // so the poll's own catch claims it only when the test releases it.
+          const err = Object.assign(new Error('fake unreachable (late throw)'), { code: 'unreachable', fatalKind: 'unreachable' });
+          if (typeof hooks.onFatal === 'function') hooks.onFatal(err);
+          const t = deferred();
+          ref.throwGates.push(t);
+          await t.promise;
+          throw err;
+        }
       }
       return { board: { columns: COLUMNS } };
     };
@@ -141,7 +157,7 @@ function factory(ref, caps) {
 }
 
 function setup({ caps = FULL_CAPS, includeArchived } = {}) {
-  const ref = { providers: [], connectGates: null, boardGates: null, listGates: null, failConnect: null, failBoard: null, failList: null, fatalOnBuild: null, inFlightConnects: 0, maxConnects: 0, snap: 0 };
+  const ref = { providers: [], connectGates: null, boardGates: null, listGates: null, throwGates: [], failConnect: null, failBoard: null, failList: null, fatalOnBuild: null, inFlightConnects: 0, maxConnects: 0, snap: 0 };
   const sched = scheduler();
   const log = [];
   const conn = mc.createMcpConnection({
@@ -1184,4 +1200,41 @@ test('list() failing after getBoard() succeeds — at initial connect → Local 
     assert.equal(sched.count('poll'), 1);
     conn.disconnect();
   }
+});
+
+/* ======================= KBT-LH2 (lifecycle hardening, round 3) ======================= */
+
+test('KBT-LH2-N2: a newer successful poll clears the strike-limit mark — older poll with a parked fatal, newer poll hits strike 3, a third poll succeeds, then the older poll settles → still connected', async () => {
+  const { conn, sched, ref, log } = setup();
+  await conn.connect();
+  ref.failBoard = 'unreachable';
+  await quietly(async () => { await sched.fire('poll'); await sched.fire('poll'); });   // strikes 1, 2
+  ref.failBoard = null;
+  assert.equal(conn.isReconnecting(), false, 'two strikes tolerated');
+  ref.boardGates = [];
+  const pollA = conn.pollNow();                       // the OLDER poll
+  await settle(() => ref.boardGates.length === 1);
+  ref.boardGates[0].resolve(FAIL_LATE);               // its fatal is parked; its throw waits
+  await settle(() => ref.throwGates.length === 1);
+  const pollB = conn.pollNow();                       // newer: its failure is strike 3
+  await settle(() => ref.boardGates.length === 2);
+  ref.boardGates[1].resolve(FAIL);
+  await quietly(() => assert.rejects(pollB));
+  assert.equal(conn.isReconnecting(), false, 'strike 3 waits on the parked fatal');
+  const before = applies(log);
+  const pollC = conn.pollNow();                       // newest: succeeds
+  await settle(() => ref.boardGates.length === 3);
+  ref.boardGates[2].resolve();
+  await pollC;
+  assert.equal(applies(log), before + 1, 'the newest poll published');
+  ref.throwGates[0].resolve();                        // the older poll now throws and settles
+  await quietly(() => assert.rejects(pollA));
+  await settle();
+  const st = conn.getState();
+  assert.ok(isConnected(st), `the board stays connected (saw "${st.indicator}")`);
+  assert.equal(conn.isReconnecting(), false, 'no reconnecting from a strike limit a newer clean poll cleared');
+  assert.ok(conn.getProvider(), 'the provider is still current');
+  assert.equal(sched.count('backoff'), 0, 'no backoff armed');
+  assert.equal(sched.count('poll'), 1, 'still one poll timer');
+  conn.disconnect();
 });

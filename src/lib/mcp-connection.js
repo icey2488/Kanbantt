@@ -675,6 +675,10 @@ export function createMcpConnection({
       // superseded one changes nothing (KBT-SC-S1, KBT-SC2-S3).
       if (active !== provider || generation !== pollGeneration) return;
       unreachableStrikes = 0;
+      // The same rule clears a strike limit still waiting on a parked fatal: a newer
+      // clean poll means the spine answers, so that older limit must not later enter
+      // reconnecting when the parked fatal's poll settles (KBT-LH2-N2).
+      strikeLimitReached = false;
       applyModel(buildModel(board, cards, incArch, boardOut));
     } finally {
       pollsInFlight.delete(rec);
