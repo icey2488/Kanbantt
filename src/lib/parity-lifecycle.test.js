@@ -18,14 +18,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import net from 'node:net';
 import process from 'node:process';
 
 import {
-  spawnRealSpine, assertScratchDbPath, treeKillCommand, verifySpineIdentity, LIVE_SPINE_PORT, LIVE_SPINE_ROOT,
+  spawnRealSpine, assertScratchDbPath, treeKillCommand, verifySpineIdentity, LIVE_SPINE_PORT,
+  PROTECTED_ROOTS_ENV, protectedRoots,
 } from './parity-lifecycle.js';
 
 const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH;
@@ -93,12 +94,53 @@ test('KBT-LH2-N5: the Windows stop command is taskkill on the spawned PID with i
 
 /* ---------------- S3: the scratch database is validated by the harness ---------------- */
 
-test('KBT-LH2-S3: the harness refuses a scratch database outside a fresh spine_probe_ temp dir, under D:\\claunker or under the Spine checkout', () => {
+/** Run `fn` with KANBANTT_PROTECTED_ROOTS set to `value` (undefined = unset), then restore
+ *  it. Only fake folders under the OS temp folder are ever named here; nothing is created. */
+function withProtectedRoots(value, fn) {
+  const had = Object.prototype.hasOwnProperty.call(process.env, PROTECTED_ROOTS_ENV);
+  const prev = process.env[PROTECTED_ROOTS_ENV];
+  if (value === undefined) delete process.env[PROTECTED_ROOTS_ENV];
+  else process.env[PROTECTED_ROOTS_ENV] = value;
+  try { return fn(); } finally {
+    if (had) process.env[PROTECTED_ROOTS_ENV] = prev;
+    else delete process.env[PROTECTED_ROOTS_ENV];
+  }
+}
+
+test('KBT-LH2-S3: protectedRoots reads the delimiter-separated list from KANBANTT_PROTECTED_ROOTS, trimmed, empty entries dropped', () => {
+  assert.equal(PROTECTED_ROOTS_ENV, 'KANBANTT_PROTECTED_ROOTS');
+  const a = resolve(tmpdir(), 'kbt_fake_protected_a');
+  const b = resolve(tmpdir(), 'kbt_fake_protected_b');
+  assert.deepEqual(protectedRoots({}), [], 'unset: none');
+  assert.deepEqual(protectedRoots({ [PROTECTED_ROOTS_ENV]: '' }), [], 'empty: none');
+  assert.deepEqual(protectedRoots({ [PROTECTED_ROOTS_ENV]: ` ${a} ${delimiter}${delimiter}${b}${delimiter} ` }), [a, b]);
+  assert.deepEqual(withProtectedRoots(a, () => protectedRoots()), [a], 'defaults to process.env, read at call time');
+});
+
+test('KBT-LH2-S3: the harness refuses a scratch database outside a fresh spine_probe_ temp dir, under a protected root (KANBANTT_PROTECTED_ROOTS) or under the Spine checkout', () => {
   const ok = resolve(tmpdir(), 'spine_probe_kbtlh2_never_created', 'spine.db');
-  assert.doesNotThrow(() => assertScratchDbPath(ok, { hermesRepoPath: 'D:/code/claunker-hermes' }));
-  assert.throws(() => assertScratchDbPath(resolve(LIVE_SPINE_ROOT, 'spine-data', 'spine.db')), /live Spine root/);
-  assert.throws(() => assertScratchDbPath(resolve('D:/CLAUNKER/run/spine_probe_x/spine.db')), /live Spine root/, 'case-insensitive');
-  assert.throws(() => assertScratchDbPath(resolve('D:/code/claunker-hermes/spine_probe_x/spine.db'), { hermesRepoPath: 'D:/code/claunker-hermes' }), /Spine checkout/);
+  const fakeCheckout = resolve(tmpdir(), 'kbt_fake_spine_checkout');
+  // A fake protected root that passes every OTHER rule (a spine_probe_* folder directly
+  // under the OS temp folder), so only the protected-root rule can refuse it.
+  const fakeProtected = resolve(tmpdir(), 'spine_probe_kbt_fake_protected_root');
+  const underProtected = join(fakeProtected, 'spine.db');
+  const otherFake = resolve(tmpdir(), 'kbt_fake_protected_other');
+  withProtectedRoots(undefined, () => {
+    assert.doesNotThrow(() => assertScratchDbPath(ok, { hermesRepoPath: fakeCheckout }));
+    assert.doesNotThrow(() => assertScratchDbPath(underProtected), 'unset: only the other rules apply');
+  });
+  withProtectedRoots(`${otherFake}${delimiter}${fakeProtected}`, () => {
+    assert.doesNotThrow(() => assertScratchDbPath(ok, { hermesRepoPath: fakeCheckout }), 'outside every protected root');
+    assert.throws(() => assertScratchDbPath(underProtected), /protected root .*KANBANTT_PROTECTED_ROOTS/, 'any listed root counts');
+  });
+  if (process.platform === 'win32') {
+    withProtectedRoots(fakeProtected.toUpperCase(), () => {
+      assert.throws(() => assertScratchDbPath(underProtected), /protected root/, 'case-insensitive on Windows');
+    });
+  }
+  withProtectedRoots(undefined, () => {
+    assert.throws(() => assertScratchDbPath(join(fakeCheckout, 'spine_probe_x', 'spine.db'), { hermesRepoPath: fakeCheckout }), /Spine checkout/);
+  });
   assert.throws(() => assertScratchDbPath(resolve(tmpdir(), 'other', 'spine.db')), /harness temp directory/);
   assert.throws(() => assertScratchDbPath(resolve(tmpdir(), 'nested', 'spine_probe_x', 'spine.db')), /directly under the OS temp folder/);
   assert.throws(() => assertScratchDbPath(''), /no path/);
@@ -114,6 +156,14 @@ test('KBT-LH2-S3: the harness refuses a scratch database outside a fresh spine_p
 
 test('KBT-LH2-S3: spawnRealSpine refuses the live port 8848 before creating or spawning anything', async () => {
   await assert.rejects(spawnRealSpine({ hermesRepoPath: hermesRepoPath || 'D:/nowhere', port: LIVE_SPINE_PORT }), /live port 8848/);
+});
+
+test('KBT-LH2-S3: spawnRealSpine refuses an OS temp folder under a protected root before creating or spawning anything', async () => {
+  // The protected root is the OS temp folder itself (a fake setting: nothing protected
+  // lives there); the refusal comes before mkdtemp, so no spine_probe_ folder is made.
+  const fakeCheckout = resolve(tmpdir(), 'kbt_fake_spine_checkout_never_created');
+  const pending = withProtectedRoots(tmpdir(), () => spawnRealSpine({ hermesRepoPath: fakeCheckout }));
+  await assert.rejects(pending, /OS temp folder .* is under the protected root .*KANBANTT_PROTECTED_ROOTS/);
 });
 
 /* ---------------- S1: readiness is the harness's own spine ---------------- */
