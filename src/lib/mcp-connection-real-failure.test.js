@@ -23,11 +23,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import process from 'node:process';
-import { basename, dirname, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 
 import { createMcpConnection } from './mcp-connection.js';
 import { createMCPProvider } from './spine-mcp-provider.js';
-import { spawnRealSpine, LIVE_SPINE_PORT } from './parity-lifecycle.js';
+import { spawnRealSpine, LIVE_SPINE_PORT, PROTECTED_ROOTS_ENV, protectedRoots } from './parity-lifecycle.js';
 
 const POLL_MS = 200;
 const PING_MS = 3000;
@@ -48,7 +48,11 @@ export function assertScratchSpine(real) {
   const tmp = resolve(tmpdir()).toLowerCase();
   assert.ok(db.startsWith(tmp + sep), `refusing: the database is not under the OS temp dir (${real.dbPath})`);
   assert.match(basename(dirname(real.dbPath)), /^spine_probe_/, 'refusing: not a harness temp directory');
-  assert.ok(!db.startsWith(`d:${sep}claunker`), 'refusing: a database under D:\\claunker');
+  // The protected roots (e.g. the live Spine data folder) come from KANBANTT_PROTECTED_ROOTS.
+  for (const root of protectedRoots()) {
+    const p = resolve(root).toLowerCase();
+    assert.ok(db !== p && !db.startsWith(p.endsWith(sep) ? p : p + sep), `refusing: a database under the protected root ${root}`);
+  }
 }
 
 const isConnected = (st) => st.provider === 'mcp' && !st.reconnecting;
@@ -182,8 +186,22 @@ test('KBT-LH1 part B: the scratch guard refuses the live port and a non-temporar
   assert.doesNotThrow(() => assertScratchSpine(ok));
   assert.throws(() => assertScratchSpine({ ...ok, port: LIVE_SPINE_PORT, url: `http://127.0.0.1:${LIVE_SPINE_PORT}/mcp` }), /live port/);
   assert.throws(() => assertScratchSpine({ ...ok, dbFresh: false }), /not a fresh file/);
-  assert.throws(() => assertScratchSpine({ ...ok, dbPath: resolve('D:/claunker/spine-data/spine.db') }), /temp dir|claunker/);
   assert.throws(() => assertScratchSpine({ ...ok, dbPath: resolve(tmpdir(), 'other', 'spine.db') }), /harness temp directory/);
+  // A fake protected root set through KANBANTT_PROTECTED_ROOTS (never a real folder): a
+  // spine_probe_* folder under the OS temp folder, so only the protected-root rule refuses.
+  const fakeProtected = resolve(tmpdir(), 'spine_probe_kbt_fake_protected_root');
+  const had = Object.prototype.hasOwnProperty.call(process.env, PROTECTED_ROOTS_ENV);
+  const prev = process.env[PROTECTED_ROOTS_ENV];
+  try {
+    delete process.env[PROTECTED_ROOTS_ENV];
+    assert.doesNotThrow(() => assertScratchSpine({ ...ok, dbPath: join(fakeProtected, 'spine.db') }), 'unset: only the other rules apply');
+    process.env[PROTECTED_ROOTS_ENV] = fakeProtected;
+    assert.doesNotThrow(() => assertScratchSpine(ok), 'outside the protected root');
+    assert.throws(() => assertScratchSpine({ ...ok, dbPath: join(fakeProtected, 'spine.db') }), /protected root/);
+  } finally {
+    if (had) process.env[PROTECTED_ROOTS_ENV] = prev;
+    else delete process.env[PROTECTED_ROOTS_ENV];
+  }
 });
 
 test('KBT-LH1 part B: real Spine stopped mid-session → MCP reconnecting; restarted on the same scratch port → recovered with exactly one poll timer and a fresh snapshot from the same DB', { timeout: TEST_TIMEOUT_MS }, async (t) => {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import http from 'node:http';
 import net from 'node:net';
@@ -17,11 +17,23 @@ import { createMcpTestServer } from './spine-mcp-test-server.js';
  * violation because lifecycle is not a wire step.
  */
 
-/** The LIVE spine's port (claunker-hermes spine_server on 127.0.0.1). The harness never
+/** The LIVE spine's port (the Spine server on 127.0.0.1). The harness never
  *  spawns, restarts or points anything at it (KBT-LH1 part B). */
 export const LIVE_SPINE_PORT = 8848;
-/** The live Spine's runtime root. No scratch database may live under it (KBT-LH2-S3). */
-export const LIVE_SPINE_ROOT = 'D:\\claunker';
+/** Names the folders no scratch database may live under (KBT-LH2-S3), e.g. the live Spine
+ *  data folder and the agent runtime: a list separated by the OS path delimiter (`;` on
+ *  Windows, `:` elsewhere). The paths are configuration, never hardcoded here. Unset or
+ *  empty, the other rules still hold: a fresh `spine_probe_*` folder directly under the OS
+ *  temp folder, outside the Spine checkout, never port 8848. */
+export const PROTECTED_ROOTS_ENV = 'KANBANTT_PROTECTED_ROOTS';
+
+/** The protected roots named by KANBANTT_PROTECTED_ROOTS in `env` (read at call time),
+ *  trimmed, empty entries dropped. */
+export function protectedRoots(env = process.env) {
+  const raw = env[PROTECTED_ROOTS_ENV];
+  if (typeof raw !== 'string') return [];
+  return raw.split(delimiter).map((s) => s.trim()).filter((s) => s !== '');
+}
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -41,22 +53,27 @@ function tempRoots() {
   return roots;
 }
 
-/** Refuse a temp ROOT that is itself under the live Spine root or the Spine checkout,
- *  BEFORE anything is created there. Throws a spine-unavailable Error. */
+/** Refuse a temp ROOT that is itself under a protected root (KANBANTT_PROTECTED_ROOTS) or
+ *  the Spine checkout, BEFORE anything is created there. Throws a spine-unavailable Error. */
 function assertScratchRoot(root, { hermesRepoPath } = {}) {
-  if (isWithin(root, LIVE_SPINE_ROOT)) throw new Error(`spine-unavailable: refusing a scratch database: the OS temp folder ${root} is under the live Spine root ${LIVE_SPINE_ROOT}`);
+  for (const p of protectedRoots()) {
+    if (isWithin(root, p)) throw new Error(`spine-unavailable: refusing a scratch database: the OS temp folder ${root} is under the protected root ${p} (${PROTECTED_ROOTS_ENV})`);
+  }
   if (hermesRepoPath && isWithin(root, hermesRepoPath)) throw new Error(`spine-unavailable: refusing a scratch database: the OS temp folder ${root} is under the Spine checkout`);
 }
 
 /** KBT-LH2-S3: the harness's own check, run before seeding or spawning. The scratch DB
  *  must be a file that does not exist yet, in a harness `spine_probe_*` directory directly
- *  under the OS temp folder, never under the live Spine root (D:\claunker) nor the Spine
- *  checkout. Throws a spine-unavailable Error naming the reason. */
+ *  under the OS temp folder, never under a protected root (KANBANTT_PROTECTED_ROOTS, e.g.
+ *  the live Spine data folder) nor the Spine checkout. Throws a spine-unavailable Error
+ *  naming the reason. */
 export function assertScratchDbPath(dbPath, { hermesRepoPath } = {}) {
   const refuse = (why) => { throw new Error(`spine-unavailable: refusing the scratch database ${dbPath}: ${why}`); };
   if (typeof dbPath !== 'string' || dbPath === '') refuse('no path');
   const dir = dirname(resolve(dbPath));
-  if (isWithin(dbPath, LIVE_SPINE_ROOT)) refuse(`it is under the live Spine root ${LIVE_SPINE_ROOT}`);
+  for (const p of protectedRoots()) {
+    if (isWithin(dbPath, p)) refuse(`it is under the protected root ${p} (${PROTECTED_ROOTS_ENV})`);
+  }
   if (hermesRepoPath && isWithin(dbPath, hermesRepoPath)) refuse('it is under the Spine checkout');
   if (!tempRoots().some((t) => normPath(dirname(dir)) === normPath(t))) refuse('its directory is not directly under the OS temp folder');
   if (!/^spine_probe_/.test(basename(dir))) refuse('its directory is not a harness temp directory (spine_probe_*)');
@@ -160,8 +177,8 @@ export async function verifySpineIdentity({ host, port, token, timeoutMs = 3000,
 
 /** The ONE kill command the harness runs on Windows: taskkill on the PID the harness itself
  *  spawned, with its tree (/T: the venv python.exe launcher's interpreter child) and force
- *  (/F). Never an image name (/IM), never a port: the live spine (port 8848, D:\claunker)
- *  cannot be matched. Refuses anything but a positive integer PID other than this process. */
+ *  (/F). Never an image name (/IM), never a port: the live spine (port 8848, the live
+ *  Spine data folder) cannot be matched. Refuses anything but a positive integer PID other than this process. */
 export function treeKillCommand(pid) {
   if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) throw new Error(`spine-unavailable: refusing to kill pid ${pid}`);
   const root = process.env.SystemRoot || 'C:\\Windows';
