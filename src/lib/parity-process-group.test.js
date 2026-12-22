@@ -586,7 +586,7 @@ test('KBT-LH3-S5: another process holding the port fails the start, naming its P
   const nameless = 'host.process_name = lambda pid: None';
   for (const [mode, patch, name] of [['idle', '', basename(process.execPath)], ['idle', nameless, null], ['serve', '', basename(process.execPath)]]) {
     const stub = makeStub(defer, mode); // idle never listens; serve fails its bind and exits
-    const e = await failedStart(defer, stub, { port: holder.port, helperScript: patchedHelper(stub, patch), readyTimeoutMs: 800 });
+    const e = await failedStart(defer, stub, { port: holder.port, helperScript: patchedHelper(stub, patch), readyTimeoutMs: 800, limits: { portFreeMs: 400 } });
     assert.ok(e.message.includes(`port ${holder.port} is held by pid ${process.pid} (${name ?? 'name unavailable'})`), plain(e));
     assert.deepEqual(e.portHolder, { pid: process.pid, name });
     assert.equal(holder.connections, 0, 'nothing was sent to the holder');
@@ -815,21 +815,22 @@ test('KBT-LH3-S6: restart() then stopKeepDb() back to back never spawns, and a r
 
 test('KBT-LH3-S6: a stop of either kind cancels a restart whose server is starting, and one waiting between attempts, without waiting for either', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
   const stub = makeStub(defer);
-  const real = await startStub(defer, stub, { readyTimeoutMs: 30_000 });
+  const LONG_MS = 8000; // both waits a cancelled restart must not sit through
+  const real = await startStub(defer, stub, { readyTimeoutMs: LONG_MS });
   for (const [mode, stop] of [['idle', 'stopKeepDb'], ['serve', 'stopKeepDb'], ['idle', 'stop']]) {
     if (real.isRunning()) await real.stopKeepDb();
     stub.unflag('server-exit');
     stub.mode(mode);
     if (mode === 'serve') await holdPort(defer, real.port); // every bind fails, so it waits to retry
     const n = real.spawnedPids().length;
-    const restart = real.restart({ attempts: 2, retryDelayMs: 30_000 });
+    const restart = real.restart({ attempts: 2, retryDelayMs: LONG_MS });
     restart.catch(() => { /* asserted below */ });
     await waitUntil(() => real.spawnedPids().length === n + 1, 'the attempt to start');
     if (mode === 'serve') await waitUntil(() => !real.isRunning(), 'the failed attempt to be cleaned up');
     const t0 = Date.now();
     await real[stop]();
     await assert.rejects(restart, /restart cancelled by a stop/, `${mode}, ${stop}`);
-    assert.ok(Date.now() - t0 < 10_000, `${mode}, ${stop}: not waited out (${Date.now() - t0} ms)`);
+    assert.ok(Date.now() - t0 < LONG_MS - 3000, `${mode}, ${stop}: not waited out (${Date.now() - t0} ms)`);
     assert.equal(real.spawnedPids().length, n + 1, `${mode}, ${stop}: no further attempt`);
     assert.deepEqual([...real.spawnedPids(), ...stub.pids()].filter(alive), [], `${mode}, ${stop}: nothing runs`);
     assert.equal(existsSync(real.dbDir), stop === 'stopKeepDb', `${mode}, ${stop}: the folder`);
