@@ -97,7 +97,9 @@ function harness(real, { pingMs = PING_MS } = {}) {
   const backoffs = new Map();
   const hooks = { onFirstPoll: null }; // one-shot, runs inside a candidate's first board_get
   let conn = null;
-  const schedule = (fn, ms) => {
+  const schedule = (run, ms) => {
+    // Counted whichever branch runs it, so a pingMs timer mistaken for a backoff shows.
+    const fn = ms === pingMs ? () => { timers.pingTimeouts += 1; run(); } : run;
     if (ms === POLL_MS) {
       const h = setTimeout(() => { livePolls.delete(h); fn(); }, ms);
       livePolls.add(h);
@@ -106,7 +108,7 @@ function harness(real, { pingMs = PING_MS } = {}) {
       return h;
     }
     // Before the backoff rule: a long pingMs is not a backoff and is never shortened.
-    if (ms === pingMs) return setTimeout(() => { timers.pingTimeouts += 1; fn(); }, ms);
+    if (ms === pingMs) return setTimeout(fn, ms);
     if (ms >= 4000) {
       const rec = { cancelled: false };
       const h = setTimeout(async () => {
@@ -158,7 +160,7 @@ function harness(real, { pingMs = PING_MS } = {}) {
       transitions.push({ mode: m, polls: livePolls.size, polling: conn.isPolling(), indicator: st.indicator });
     }
   });
-  return { conn, livePolls, applies, states, providers, hooks, transitions, timers, gate };
+  return { conn, livePolls, applies, states, providers, hooks, transitions, timers, gate, schedule, cancel };
 }
 
 const lastTransition = (h, mode) => [...h.transitions].reverse().find((t) => t.mode === mode);
@@ -207,6 +209,22 @@ test('KBT-LH1 part B: the scratch guard refuses the live port and a non-temporar
   } finally {
     if (had) process.env[PROTECTED_ROOTS_ENV] = prev;
     else delete process.env[PROTECTED_ROOTS_ENV];
+  }
+});
+
+test('KBT-LH3-S4: the test scheduler runs a long first-poll timeout at the length it states and shortens only backoffs (no Spine needed)', async () => {
+  const h = harness({ url: 'http://127.0.0.1:1/mcp', token: 'unused' }, { pingMs: 27_000 }); // never connects
+  const ran = [];
+  const ping = h.schedule(() => ran.push('first-poll timeout'), 27_000);
+  const backoff = h.schedule(() => ran.push('backoff'), 29_500);
+  try {
+    await new Promise((r) => setTimeout(r, BACKOFF_FAST_MS * 5));
+    assert.deepEqual(ran, ['backoff']);
+    assert.equal(h.timers.pingTimeouts, 0);
+  } finally {
+    h.cancel(ping);
+    h.cancel(backoff);
+    h.conn.disconnect();
   }
 });
 

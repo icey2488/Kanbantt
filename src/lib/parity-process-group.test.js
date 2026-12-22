@@ -30,6 +30,7 @@ import process from 'node:process';
 import { HELPER_SCRIPT, JobGroup } from './parity-job-group.js';
 import { spawnRealSpine, verifySpineIdentity, PROTECTED_ROOTS_ENV } from './parity-lifecycle.js';
 import { ScratchFolder } from './parity-scratch-folder.js';
+import { alive, withFixtures } from './parity-test-fixtures.js';
 
 const TIMEOUT_MS = 90_000;
 const WINDOWS_ONLY = process.platform === 'win32' ? false : 'Windows job objects only';
@@ -168,29 +169,6 @@ def main():
 main()
 `;
 
-/** Runs \`body(defer)\`, then every deferred cleanup, last first, whatever failed before. */
-async function withFixtures(body) {
-  const cleanups = [];
-  const failures = [];
-  let result;
-  try {
-    result = await body((fn) => cleanups.push(fn));
-  } catch (e) {
-    failures.push(e);
-  } finally {
-    for (const fn of cleanups.reverse()) {
-      try { await fn(); } catch (e) { failures.push(e); }
-    }
-  }
-  if (failures.length) throw failures[0];
-  return result;
-}
-
-/** Whether a PID is alive (signal 0 only checks; it never signals). */
-function alive(pid) {
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
-}
-
 async function waitUntil(cond, label, ms = 20_000) {
   const deadline = Date.now() + ms;
   while (!(await cond())) {
@@ -274,7 +252,11 @@ const removeScratch = (dir) => { if (dir && /spine_probe_[^\\/]+$/.test(dir)) re
 
 /** Starts the harness on a stub checkout; stops it (and removes its folder) at the end. */
 async function startStub(defer, stub, options = {}) {
-  const real = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath, ...options });
+  const real = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath, ...options }).catch((e) => {
+    defer(() => removeScratch(e.dbDir));
+    defer(() => e.cleanup?.().catch(() => { /* the start's own error is the one to report */ }));
+    throw e;
+  });
   defer(() => removeScratch(real.dbDir));
   defer(() => real.stop().catch(() => { /* the test itself asserts what a stop does */ }));
   return real;
@@ -799,6 +781,18 @@ test('KBT-LH3-S6: a folder counts as deleted only after the deletion succeeded, 
   await real.stop();
   assert.equal(existsSync(real.dbDir), false, 'the later stop() finished the deletion');
 }));
+
+test('KBT-LH3-S8: withFixtures runs every cleanup, last first, after a failed body and after a failed cleanup, and reports the first failure', async () => {
+  const ran = [];
+  await assert.rejects(withFixtures(async (defer) => {
+    defer(() => { ran.push('first'); });
+    defer(async () => { ran.push('second'); throw new Error('cleanup'); });
+    defer(() => { ran.push('third'); throw new Error('another cleanup'); });
+    throw new Error('body');
+  }), /^Error: body$/);
+  assert.deepEqual(ran, ['third', 'second', 'first']);
+  await assert.rejects(withFixtures((defer) => { defer(() => { throw new Error('only a cleanup'); }); }), /^Error: only a cleanup$/);
+});
 
 /* ---------------- overlapping calls (section 2.3) and bystanders ---------------- */
 

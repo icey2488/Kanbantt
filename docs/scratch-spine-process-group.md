@@ -147,7 +147,7 @@ The initial-start and restart tests with a foreign listener are updated to the r
 
 ## 5. Round-3 Mediums and Low
 
-- **KBT-LH3-S4:** the real-failure test's scheduler must run the first-poll timeout at the length it states instead of 100 ms, and assert the attempt did not end by timeout. The timeout is 27 s: above the sum of the stop limits (25 s) and between two backoff steps. Because a stop now cancels a restart that is still running (2.3), the test also holds every connection attempt until `restart()` has resolved.
+- **KBT-LH3-S4:** the real-failure test's scheduler must run the first-poll timeout at the length it states instead of 100 ms, and assert the attempt did not end by timeout. The timeout is 27 s: above the sum of the stop limits (25 s) and between two backoff steps. Because a stop now cancels a restart that is still running (2.3), the test also holds every connection attempt until `restart()` has resolved. A case that needs no Spine proves the scheduler rule on its own.
 - **KBT-LH3-S5:** closed by 2.1. The session delete also gets a total time limit.
 - **KBT-LH3-S6:** closed by 2.2 step 6 and 2.3.
-- **KBT-LH3-S8:** closed by the outer `finally` in 4.
+- **KBT-LH3-S8:** closed by the outer `finally` in 4, shared as `withFixtures` in `src/lib/parity-test-fixtures.js`. The real-Spine tests in `parity-lifecycle.test.js` use it too.

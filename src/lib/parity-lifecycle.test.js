@@ -30,17 +30,13 @@ import {
   spawnRealSpine, assertScratchDbPath, verifySpineIdentity, LIVE_SPINE_PORT,
   PROTECTED_ROOTS_ENV, protectedRoots,
 } from './parity-lifecycle.js';
+import { alive, withFixtures } from './parity-test-fixtures.js';
 
 const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH;
 const REAL_TIMEOUT_MS = 90_000;
 
 function requireRepo() {
   assert.ok(hermesRepoPath, 'CLAUNKER_SPINE_REPO_PATH must name the spine checkout (read only)');
-}
-
-/** Whether a PID is alive (signal 0 only checks; it never signals). */
-function alive(pid) {
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
 function portAccepts(port) {
@@ -197,38 +193,39 @@ test('KBT-LH2-S1: initial start with a FOREIGN listener on the chosen port fails
   }
 });
 
-test('KBT-LH2-S1: restart with a FOREIGN listener on the scratch port fails clearly (no endpoint, nothing running); once the port is free the restart succeeds', { timeout: REAL_TIMEOUT_MS }, async () => {
+/** A real scratch spine, stopped by the fixtures whatever the test does. */
+async function scratchSpine(defer) {
   requireRepo();
   const real = await spawnRealSpine({ hermesRepoPath });
-  let f = null;
-  try {
-    await real.stopKeepDb();
-    f = await foreignListener(real.port, 'accept-all');
-    const before = real.spawnedPids().length;
-    const err = await real.restart({ attempts: 2, retryDelayMs: 100 }).then(() => null, (e) => e);
-    assert.match(err?.message ?? 'it restarted', /spine-unavailable: .*(not as the harness's spine|exited)/);
-    assertNamesThisHolder(err, real.port, 'restart');
-    assert.equal(existsSync(real.dbDir), true, 'a failed restart keeps the temp DB folder');
-    assert.equal(real.isRunning(), false, 'nothing running after the failed restart');
-    assert.equal(real.spawnedPids().length, before + 2, 'two attempts, each spawned once');
-    for (const pid of real.spawnedPids()) assert.equal(alive(pid), false, `spawned pid ${pid} is gone`);
-    await f.close();
-    f = null;
-    await real.restart();
-    assert.equal(real.isRunning(), true, 'the restart succeeds once the port is free');
-    await verifySpineIdentity({ host: real.host, port: real.port, token: real.token });
-  } finally {
-    if (f) await f.close();
-    await real.stop();
-  }
+  defer(() => real.stop());
+  return real;
+}
+
+test('KBT-LH2-S1: restart with a FOREIGN listener on the scratch port fails clearly (no endpoint, nothing running); once the port is free the restart succeeds', { timeout: REAL_TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const real = await scratchSpine(defer);
+  await real.stopKeepDb();
+  const f = await foreignListener(real.port, 'accept-all');
+  defer(() => f.close());
+  const before = real.spawnedPids().length;
+  const err = await real.restart({ attempts: 2, retryDelayMs: 100 }).then(() => null, (e) => e);
+  assert.match(err?.message ?? 'it restarted', /spine-unavailable: .*(not as the harness's spine|exited)/);
+  assertNamesThisHolder(err, real.port, 'restart');
+  assert.equal(existsSync(real.dbDir), true, 'a failed restart keeps the temp DB folder');
+  assert.equal(real.isRunning(), false, 'nothing running after the failed restart');
+  assert.equal(real.spawnedPids().length, before + 2, 'two attempts, each spawned once');
+  for (const pid of real.spawnedPids()) assert.equal(alive(pid), false, `spawned pid ${pid} is gone`);
+  await f.close();
+  await real.restart();
+  assert.equal(real.isRunning(), true, 'the restart succeeds once the port is free');
+  await verifySpineIdentity({ host: real.host, port: real.port, token: real.token });
+  await real.stop();
   await assertStoppedForGood(real, 'after stop');
-});
+}));
 
 /* ---------------- S2: serialised lifecycle ---------------- */
 
-test('KBT-LH2-S2: stop, then restart before stop resolves → the restart is refused and never spawns; stop kills the child and removes the DB', { timeout: REAL_TIMEOUT_MS }, async () => {
-  requireRepo();
-  const real = await spawnRealSpine({ hermesRepoPath });
+test('KBT-LH2-S2: stop, then restart before stop resolves → the restart is refused and never spawns; stop kills the child and removes the DB', { timeout: REAL_TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const real = await scratchSpine(defer);
   const spawned = real.spawnedPids().length;
   const s = real.stop();
   const r = real.restart();
@@ -238,13 +235,12 @@ test('KBT-LH2-S2: stop, then restart before stop resolves → the restart is ref
   await new Promise((x) => setTimeout(x, 500));
   assert.equal(real.spawnedPids().length, spawned, 'no child spawned after the stop');
   await assertStoppedForGood(real, 'stop then restart');
-});
+}));
 
-test('KBT-LH2-S2: restart, then stop → the stop waits for the starting child and kills it; nothing left running, the DB removed after the child exited', { timeout: REAL_TIMEOUT_MS }, async () => {
-  requireRepo();
+test('KBT-LH2-S2: restart, then stop → the stop waits for the starting child and kills it; nothing left running, the DB removed after the child exited', { timeout: REAL_TIMEOUT_MS }, () => withFixtures(async (defer) => {
   {
     // restart() and stop() back to back: the restart has not started yet → it never spawns.
-    const real = await spawnRealSpine({ hermesRepoPath });
+    const real = await scratchSpine(defer);
     await real.stopKeepDb();
     const spawned = real.spawnedPids().length;
     const r = real.restart();
@@ -258,7 +254,7 @@ test('KBT-LH2-S2: restart, then stop → the stop waits for the starting child a
   }
   {
     // stop() while the restart's child is STARTING.
-    const real = await spawnRealSpine({ hermesRepoPath });
+    const real = await scratchSpine(defer);
     await real.stopKeepDb();
     const spawned = real.spawnedPids().length;
     const r = real.restart();
@@ -273,55 +269,46 @@ test('KBT-LH2-S2: restart, then stop → the stop waits for the starting child a
     assert.equal(real.spawnedPids().length, spawned + 1, 'no further spawn');
     await assertStoppedForGood(real, 'stop during a starting restart');
   }
-});
+}));
 
-test('KBT-LH2-S2: a stop during a restart\'s RETRY LOOP cancels the loop: restart rejects as cancelled, no further spawn, child gone, DB removed', { timeout: REAL_TIMEOUT_MS }, async () => {
-  requireRepo();
-  const real = await spawnRealSpine({ hermesRepoPath });
-  let f = null;
-  try {
-    await real.stopKeepDb();
-    f = await foreignListener(real.port, 'accept-all'); // every attempt fails → the loop retries
-    const before = real.spawnedPids().length;
-    const r = real.restart({ attempts: 100, retryDelayMs: 100 });
-    await waitUntil(() => real.spawnedPids().length >= before + 2, 'the restart is retrying');
-    const s = real.stop();
-    await assert.rejects(r, /restart cancelled by a stop/);
-    await s;
-    const n = real.spawnedPids().length;
-    assert.ok(n < before + 100, 'the loop did not run to its end');
-    await new Promise((x) => setTimeout(x, 800));
-    assert.equal(real.spawnedPids().length, n, 'no spawn after the stop');
-    assert.equal(real.isRunning(), false);
-    for (const pid of real.spawnedPids()) assert.equal(alive(pid), false, `spawned pid ${pid} is gone`);
-    assert.equal(existsSync(real.dbDir), false, 'the temp DB folder was removed');
-  } finally {
-    if (f) await f.close();
-    await real.stop();
-  }
-});
+test('KBT-LH2-S2: a stop during a restart\'s RETRY LOOP cancels the loop: restart rejects as cancelled, no further spawn, child gone, DB removed', { timeout: REAL_TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const real = await scratchSpine(defer);
+  await real.stopKeepDb();
+  const f = await foreignListener(real.port, 'accept-all'); // every attempt fails → the loop retries
+  defer(() => f.close());
+  const before = real.spawnedPids().length;
+  const r = real.restart({ attempts: 100, retryDelayMs: 100 });
+  r.catch(() => { /* asserted below, unless the wait fails first */ });
+  await waitUntil(() => real.spawnedPids().length >= before + 2, 'the restart is retrying');
+  const s = real.stop();
+  await assert.rejects(r, /restart cancelled by a stop/);
+  await s;
+  const n = real.spawnedPids().length;
+  assert.ok(n < before + 100, 'the loop did not run to its end');
+  await new Promise((x) => setTimeout(x, 800));
+  assert.equal(real.spawnedPids().length, n, 'no spawn after the stop');
+  assert.equal(real.isRunning(), false);
+  for (const pid of real.spawnedPids()) assert.equal(alive(pid), false, `spawned pid ${pid} is gone`);
+  assert.equal(existsSync(real.dbDir), false, 'the temp DB folder was removed');
+}));
 
-/* ---------------- N5: a stop ends exactly the harness's tree ---------------- */
+/* ---------------- N5: a stop ends exactly the harness's group ---------------- */
 
-test('KBT-LH2-N5: stopKeepDb/stop end the spawned spine (pid gone, port closed) and leave an unrelated process alone', { timeout: REAL_TIMEOUT_MS }, async () => {
-  requireRepo();
+test('KBT-LH2-N5: stopKeepDb/stop end the spawned spine (pid gone, port closed) and leave an unrelated process alone', { timeout: REAL_TIMEOUT_MS }, () => withFixtures(async (defer) => {
   // A bystander: another child of this test process, never spawned by the harness.
   const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-  const real = await spawnRealSpine({ hermesRepoPath });
-  try {
-    const [pid] = real.spawnedPids();
-    assert.ok(alive(pid), 'the spine runs');
-    await real.stopKeepDb();
-    assert.equal(alive(pid), false, 'the spawned pid is gone after stopKeepDb');
-    assert.equal(await portAccepts(real.port), false, 'its port is closed');
-    assert.ok(existsSync(real.dbDir), 'stopKeepDb keeps the DB folder');
-    assert.equal(alive(bystander.pid), true, 'the unrelated process is untouched');
-    await real.restart();
-    assert.equal(real.isRunning(), true);
-  } finally {
-    await real.stop();
-    assert.equal(alive(bystander.pid), true, 'still untouched after stop');
-    bystander.kill();
-  }
+  defer(() => bystander.kill());
+  const real = await scratchSpine(defer);
+  const [pid] = real.spawnedPids();
+  assert.ok(alive(pid), 'the spine runs');
+  await real.stopKeepDb();
+  assert.equal(alive(pid), false, 'the spawned pid is gone after stopKeepDb');
+  assert.equal(await portAccepts(real.port), false, 'its port is closed');
+  assert.ok(existsSync(real.dbDir), 'stopKeepDb keeps the DB folder');
+  assert.equal(alive(bystander.pid), true, 'the unrelated process is untouched');
+  await real.restart();
+  assert.equal(real.isRunning(), true);
+  await real.stop();
+  assert.equal(alive(bystander.pid), true, 'still untouched after stop');
   await assertStoppedForGood(real, 'after stop');
-});
+}));
