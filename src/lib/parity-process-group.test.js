@@ -15,20 +15,60 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import fs, {
+  existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import process from 'node:process';
 
-import { JobGroup } from './parity-job-group.js';
+import { HELPER_SCRIPT, JobGroup } from './parity-job-group.js';
+import { spawnRealSpine, PROTECTED_ROOTS_ENV } from './parity-lifecycle.js';
 
 const TIMEOUT_MS = 90_000;
 const WINDOWS_ONLY = process.platform === 'win32' ? false : 'Windows job objects only';
 const checkout = process.env.CLAUNKER_SPINE_REPO_PATH;
 const pythonPath = checkout ? join(checkout, '.venv', 'Scripts', 'python.exe') : null;
 
+// This file never looks at the configured protected roots, not even to resolve them: every
+// test runs with a fake one (a name under the temp folder that does not exist).
+process.env[PROTECTED_ROOTS_ENV] = join(tmpdir(), 'kbt_fake_protected_default');
+
 /* ---------------- fixtures ---------------- */
+
+const STUB_SPINE = `
+import os
+
+HERE = os.getcwd()
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+        open(os.path.join(HERE, "pids", f"seeder-{os.getpid()}"), "w").close()
+        with open(path, "ab") as db:
+            db.write(b"seed")
+
+    def close(self):
+        pass
+
+
+class Project:
+    def __init__(self, name):
+        self.id, self.name = "id-" + name, name
+
+
+class Spine:
+    def __init__(self, store):
+        self.store = store
+
+    def create_project(self, name):
+        if name == "refuse":
+            raise RuntimeError("the stub refuses this project")
+        return Project(name)
+`;
 
 const STUB_SERVER = `
 import json, os, subprocess, sys, threading, time
@@ -169,8 +209,85 @@ function makeStub(defer, mode = 'serve') {
   for (const d of ['spine_server', 'spine', 'flags', 'pids']) mkdirSync(join(dir, d));
   writeFileSync(join(dir, 'spine_server', '__init__.py'), '');
   writeFileSync(join(dir, 'spine_server', 'server.py'), STUB_SERVER);
+  writeFileSync(join(dir, 'spine', '__init__.py'), STUB_SPINE);
   stub.mode(mode);
   return stub;
+}
+
+/** Sets environment variables (undefined = unset); returns the restore, also deferred. */
+function setEnv(defer, values) {
+  const before = Object.fromEntries(Object.keys(values).map((k) => [k, process.env[k]]));
+  const apply = (vars) => {
+    for (const [k, v] of Object.entries(vars)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  };
+  const restore = () => apply(before);
+  defer(restore);
+  apply(values);
+  return restore;
+}
+
+/** Replaces functions of node:fs for every module that imports them; returns the restore. */
+function patchFs(defer, wrap) {
+  const names = Object.keys(wrap);
+  const original = Object.fromEntries(names.map((n) => [n, fs[n]]));
+  const restore = () => { Object.assign(fs, original); syncBuiltinESMExports(); };
+  defer(restore);
+  for (const n of names) fs[n] = wrap[n](original[n]);
+  syncBuiltinESMExports();
+  return restore;
+}
+
+/** Records \`observe()\` at the moment the harness starts deleting \`dir\`. */
+function atDeletionOf(defer, dir, observe) {
+  const seen = [];
+  patchFs(defer, { rmSync: (rm) => (path, options) => { if (path === dir) seen.push(observe()); return rm(path, options); } });
+  return seen;
+}
+
+const tempFolder = (defer, prefix) => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  defer(() => removeTree(dir));
+  return dir;
+};
+
+/** Removes a scratch folder a test left on purpose, and nothing else. */
+const removeScratch = (dir) => { if (dir && /spine_probe_[^\\/]+$/.test(dir)) removeTree(dir); };
+
+/** Starts the harness on a stub checkout; stops it (and removes its folder) at the end. */
+async function startStub(defer, stub, options = {}) {
+  const real = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath, ...options });
+  defer(() => removeScratch(real.dbDir));
+  defer(() => real.stop().catch(() => { /* the test itself asserts what a stop does */ }));
+  return real;
+}
+
+/** The error of a start that must fail; its folder is removed at the end if it was kept. */
+async function failedStart(defer, stub, options = {}) {
+  const e = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath, ...options }).then(
+    async (real) => { await real.stop(); return null; },
+    (error) => error,
+  );
+  assert.ok(e, 'the start must fail');
+  defer(() => removeScratch(e.dbDir));
+  return e;
+}
+
+/** A helper script that runs the real one with \`patch\` (Python) applied to it as \`host\`. */
+function patchedHelper(stub, patch) {
+  const file = join(stub.dir, 'patched-helper.py');
+  writeFileSync(file, `
+import importlib.util, os, sys, time
+
+spec = importlib.util.spec_from_file_location("parity_job_host", ${JSON.stringify(HELPER_SCRIPT)})
+host = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+flag = lambda name: os.path.exists(os.path.join(${JSON.stringify(stub.dir)}, "flags", name))
+${patch}
+host.main()
+sys.stdout.flush()
+os._exit(0)
+`);
+  return file;
 }
 
 /** The stub server in a JobGroup of its own, without the harness around it. */
@@ -194,6 +311,119 @@ async function stubGroup(defer, stub, options = {}) {
   defer(() => group.kill());
   return group;
 }
+
+/* ---------------- the named tests (note, section 4.1) ---------------- */
+
+test('KBT-LH3-S1: a restart that fails with its child still alive stays tracked, and stop() ends it before deleting the folder', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const real = await startStub(defer, stub, { readyTimeoutMs: 4000 });
+  await real.stopKeepDb();
+  stub.mode('idle'); // the next server runs but never listens
+  const known = stub.pids('server');
+  let child = null;
+  const aliveAtDeletion = atDeletionOf(defer, real.dbDir, () => alive(child));
+
+  const restart = real.restart({ attempts: 1 });
+  restart.catch(() => { /* asserted below */ });
+  await waitUntil(() => { child = stub.pids('server').find((p) => !known.includes(p)) ?? null; return child !== null; }, 'the restarted child to record its PID');
+  const restoreEnv = setEnv(defer, { SystemRoot: tempFolder(defer, 'kbt_empty_system_root_') });
+  await assert.rejects(restart, /spine-unavailable/);
+  restoreEnv();
+  const aliveAfterRestart = alive(child);
+
+  const stopError = await real.stop().then(() => null, (e) => e);
+  t.diagnostic(`child ${child}: alive after the failed restart: ${aliveAfterRestart}; alive when the folder was deleted: ${aliveAtDeletion}; alive after stop(): ${alive(child)}; stop(): ${stopError ? stopError.message : 'succeeded'}; folder exists: ${existsSync(real.dbDir)}`);
+  assert.deepEqual(aliveAtDeletion, [false], `the folder was deleted once, after the restarted child (pid ${child}) was gone`);
+  assert.equal(stopError, null, 'stop() succeeds');
+  assert.equal(alive(child), false, 'the child is gone');
+  assert.equal(existsSync(real.dbDir), false, 'the folder is gone');
+}));
+
+test('KBT-LH3-S2: stop() ends a descendant that outlives the launcher', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {
+  const stub = makeStub(defer, 'grandchild');
+  const real = await startStub(defer, stub); // returned ready: the grandchild serves
+  const tracked = real.spawnedPids().at(-1);
+  const [grandchild] = stub.pids('grandchild');
+  const aliveAtDeletion = atDeletionOf(defer, real.dbDir, () => alive(grandchild));
+
+  stub.flag('server-exit');
+  await waitUntil(() => !alive(tracked), 'the tracked process to exit');
+  const owners = (await JobGroup.listenersOnce({ pythonPath, port: real.port })).map((l) => l.pid);
+  assert.deepEqual(owners, [grandchild], 'the grandchild is still the listener after the tracked process exited');
+
+  const stopError = await real.stop().then(() => null, (e) => e);
+  t.diagnostic(`tracked ${tracked} exited; grandchild ${grandchild}: alive when the folder was deleted: ${aliveAtDeletion}; alive after stop(): ${alive(grandchild)}; stop(): ${stopError ? stopError.message : 'succeeded'}; folder exists: ${existsSync(real.dbDir)}`);
+  assert.deepEqual(aliveAtDeletion, [false], `the folder was deleted once, after the grandchild (pid ${grandchild}) was gone`);
+  assert.equal(stopError, null, 'stop() succeeds');
+  assert.equal(alive(grandchild), false, 'the grandchild is gone');
+  assert.equal(existsSync(real.dbDir), false, 'the folder is gone');
+}));
+
+test('KBT-LH3-S3: a temp folder that is a junction into a protected root is refused before anything is created', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const protectedRoot = tempFolder(defer, 'kbt_fake_protected_');
+  const inside = join(protectedRoot, 'inside');
+  mkdirSync(inside);
+  const link = join(tempFolder(defer, 'kbt_links_'), 'temp');
+  symlinkSync(inside, link, 'junction');
+  defer(() => unlinkSync(link));
+
+  const created = [];
+  // Recorded, then refused: on code without the check nothing is created either.
+  const record = (name) => () => (path) => { created.push(`${name} ${path}`); throw new Error(`${name} blocked by the test`); };
+  setEnv(defer, { TEMP: link, TMP: link, [PROTECTED_ROOTS_ENV]: protectedRoot });
+  const restoreFs = patchFs(defer, Object.fromEntries(['mkdtempSync', 'mkdirSync', 'mkdtemp', 'mkdir'].map((n) => [n, record(n)])));
+  const error = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath }).then(() => null, (e) => e);
+  restoreFs();
+  t.diagnostic(`folder-creation calls: ${created.length}; error: ${error && error.message.replaceAll(tmpdir(), '<temp>')}`);
+  assert.deepEqual(created.map((c) => c.split(' ')[0]), [], 'no folder-creation call was made');
+  assert.match(error.message, /spine-unavailable: .*protected root .*KANBANTT_PROTECTED_ROOTS/);
+  assert.deepEqual(readdirSync(inside), [], 'nothing was created inside the protected root');
+}));
+
+test('KBT-LH3-HELPER: every stop leaves no helper process behind', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const real = await startStub(defer, stub, { seedProjects: ['one'] });
+  const [seeder, server] = real.helperPids();
+  assert.equal(real.helperPids().length, 2, 'one helper for the seeder, one for the server');
+  assert.equal(alive(seeder), false, 'after seeding: the seeder helper is gone');
+  assert.equal(alive(server), true, 'the server helper runs while the server does');
+  await real.stopKeepDb();
+  assert.deepEqual(real.helperPids().filter(alive), [], 'after stopKeepDb()');
+  await real.restart();
+  assert.equal(real.helperPids().filter(alive).length, 1, 'one helper after the restart');
+  await real.stop();
+  assert.deepEqual(real.helperPids().filter(alive), [], 'after stop()');
+
+  stub.mode('idle');
+  const e = await failedStart(defer, stub, { readyTimeoutMs: 1000 });
+  assert.equal(e.helperPids.length, 1, 'the failed start used one helper');
+  assert.deepEqual(e.helperPids.filter(alive), [], 'after a failed start');
+}));
+
+test('KBT-LH3-HELPER: a helper that reports empty and then refuses to exit is ended within the time limit', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const helperScript = patchedHelper(stub, `
+serve = host.JobHost.serve
+
+
+def stuck(self):
+    serve(self)
+    time.sleep(60)
+
+
+host.JobHost.serve = stuck
+`);
+  const real = await startStub(defer, stub, { helperScript });
+  const [helper] = real.helperPids();
+  const t0 = Date.now();
+  await real.stop();
+  const ms = Date.now() - t0;
+  t.diagnostic(`stop() with a stuck helper took ${ms} ms`);
+  assert.equal(alive(helper), false, 'the stuck helper is gone');
+  assert.ok(ms >= 4500 && ms < 15_000, `ended by the 5 s limit, not by itself (${ms} ms)`);
+  assert.equal(existsSync(real.dbDir), false, 'the group was empty, so the folder is deleted');
+}));
 
 /* ---------------- membership under the real job runner ---------------- */
 
