@@ -118,6 +118,12 @@ let warnedNoRoots = false;
 
 const identityOf = (st) => `${st.dev}:${st.ino}`;
 
+/** The identity (volume and file ID) of what is at `path` now, or null when it is absent. */
+export function identityAt(path) {
+  const st = lstatOrNull(path);
+  return st && identityOf(st);
+}
+
 export class ScratchFolder {
   /** Checks the places first, then makes a new `spine_probe_*` folder. Synchronous, so the
    *  environment is read in the caller's own turn. */
@@ -186,10 +192,16 @@ export class ScratchFolder {
   }
 
   /** Called when a group that may have written the database is confirmed empty; the first
-   *  database seen then is the one every later check compares with. */
-  recordDatabase() {
+   *  database seen then is the one every later check compares with. A retry after an error
+   *  (KBT-SG1-S4) passes `emptyAt`, the time (ms) that group was confirmed empty: a file
+   *  changed or put there since is not known to be the group's, so it is refused. */
+  recordDatabase(emptyAt = null) {
     const st = this.dbIdentity === null ? lstatOrNull(this.dbPath) : null;
-    if (st) this.dbIdentity = identityOf(st);
+    if (st === null) return;
+    if (emptyAt !== null && st.ctimeNs > BigInt(emptyAt + 1) * 1_000_000n) {
+      this._refuse('spine.db changed after the harness\'s own processes had ended, before it was recorded');
+    }
+    this.dbIdentity = identityOf(st);
   }
 
   /** Checks once more, then deletes. Marked deleted only when the folder is really gone. */

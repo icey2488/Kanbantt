@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
 import process from 'node:process';
+import { setTimeout as pause } from 'node:timers/promises';
 import { createMcpTestServer } from './spine-mcp-test-server.js';
 import { HAS_JOB_OBJECTS, JobGroup, startGroup } from './parity-job-group.js';
 import { ScratchFolder } from './parity-scratch-folder.js';
@@ -67,8 +68,9 @@ function initializeResult(contentType, body) {
 
 /** One MCP `initialize` POST on its own connection (no pooling). Resolves
  *  { status, result, session } once the body holds an initialize result, ends, or fails the
- *  status; rejects on a network error or after `timeoutMs`. */
-function mcpInitialize({ host, port, token, timeoutMs }) {
+ *  status; rejects on a network error, after `timeoutMs`, or once `signal` aborts. The
+ *  request is destroyed whichever way it ends. */
+function mcpInitialize({ host, port, token, timeoutMs, signal }) {
   const payload = JSON.stringify({
     jsonrpc: '2.0',
     id: 1,
@@ -77,7 +79,15 @@ function mcpInitialize({ host, port, token, timeoutMs }) {
   });
   return new Promise((resolvePromise, reject) => {
     let done = false;
-    const finish = (fn, v) => { if (!done) { done = true; clearTimeout(timer); fn(v); req.destroy(); } };
+    const onAbort = () => finish(reject, new Error('cancelled'));
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      fn(v);
+      req.destroy();
+    };
     const req = http.request({
       host,
       port,
@@ -106,21 +116,23 @@ function mcpInitialize({ host, port, token, timeoutMs }) {
       res.on('error', (e) => finish(reject, e));
     });
     const timer = setTimeout(() => finish(reject, new Error(`no answer within ${timeoutMs} ms`)), timeoutMs);
+    signal?.addEventListener('abort', onAbort);
     req.on('error', (e) => finish(reject, e));
     req.end(payload);
   });
 }
 
 /** Closes the identity check's session, best effort, within `timeoutMs` IN TOTAL: a server
- *  that keeps trickling bytes cannot hold it open (KBT-LH3-S5). */
-function mcpDeleteSession({ host, port, token, session, timeoutMs }) {
+ *  that keeps trickling bytes cannot hold it open (KBT-LH3-S5), nor past `signal`. */
+function mcpDeleteSession({ host, port, token, session, timeoutMs, signal }) {
   return new Promise((resolvePromise) => {
     const req = http.request({
       host, port, path: '/mcp', method: 'DELETE', agent: false,
       headers: { authorization: `Bearer ${token}`, 'mcp-session-id': session, connection: 'close' },
     }, (res) => { res.resume(); res.on('end', done); res.on('error', done); });
     const timer = setTimeout(done, timeoutMs);
-    function done() { clearTimeout(timer); resolvePromise(); req.destroy(); }
+    function done() { clearTimeout(timer); signal?.removeEventListener('abort', done); resolvePromise(); req.destroy(); }
+    signal?.addEventListener('abort', done);
     req.on('error', done);
     req.on('close', done);
     req.end();
@@ -133,18 +145,35 @@ function mcpDeleteSession({ host, port, token, session, timeoutMs }) {
  *  token returns 200 with a parsed result holding serverInfo (a server that refuses
  *  everything is not it). Only a process holding the harness's token can pass both.
  *  Network-level errors are retried briefly; a wrong answer fails at once. Throws a
- *  spine-unavailable Error (the token never appears in it). */
-export async function verifySpineIdentity({ host, port, token, timeoutMs = 3000, tries = 3 }) {
+ *  spine-unavailable Error (the token never appears in it).
+ *
+ *  KBT-SG1-S2, both optional: once `signal` aborts, the request in flight is destroyed and
+ *  no other is sent. `beforeRequest` runs immediately before EVERY request, retries and the
+ *  session delete included; if it throws, that request is not sent and the check fails with
+ *  its error, without a retry. */
+export async function verifySpineIdentity({ host, port, token, timeoutMs = 3000, tries = 3, signal, beforeRequest }) {
+  const assertNotCancelled = () => {
+    if (signal?.aborted) throw new Error(`spine-unavailable: the identity check on port ${port} was cancelled`);
+  };
+  const mayConnect = async () => {
+    assertNotCancelled();
+    await beforeRequest?.();
+    assertNotCancelled();
+  };
+  /** The answer, or { error } for a network-level failure, which may be retried. */
+  const initialize = async (bearer) => {
+    await mayConnect();
+    return mcpInitialize({ host, port, token: bearer, timeoutMs, signal }).catch((error) => ({ error }));
+  };
   let lastErr = null;
   for (let i = 0; i < tries; i += 1) {
-    let wrong;
-    let right;
-    try {
-      wrong = await mcpInitialize({ host, port, token: randomUUID(), timeoutMs });
-      if (wrong.status === 401) right = await mcpInitialize({ host, port, token, timeoutMs });
-    } catch (e) {
-      lastErr = e;
-      await delay(100);
+    const wrong = await initialize(randomUUID());
+    const right = wrong.status === 401 ? await initialize(token) : null;
+    const error = wrong.error ?? right?.error;
+    if (error) {
+      lastErr = error;
+      await pause(100, undefined, { signal }).catch(() => { /* cancelled: thrown just below */ });
+      assertNotCancelled();
       continue;
     }
     if (wrong.status !== 401) {
@@ -153,7 +182,11 @@ export async function verifySpineIdentity({ host, port, token, timeoutMs = 3000,
     if (right.result === null) {
       throw new Error(`spine-unavailable: port ${port} answered, but not as the harness's spine: an MCP initialize with the harness's token got HTTP ${right.status}${right.status === 200 ? ' without MCP serverInfo' : ''} (another process holds the port?)`);
     }
-    if (right.session) await mcpDeleteSession({ host, port, token, session: right.session, timeoutMs: 2000 });
+    if (right.session) {
+      await mayConnect();
+      await mcpDeleteSession({ host, port, token, session: right.session, timeoutMs: 2000, signal });
+    }
+    assertNotCancelled();
     return;
   }
   throw new Error(`spine-unavailable: port ${port} answered, but the identity check could not complete: ${lastErr && lastErr.message}`);
@@ -235,7 +268,8 @@ const SEED_SCRIPT = [
 
 /** The state of one scratch spine. `group` is the record of a process group that is not yet
  *  confirmed ended (KBT-LH3-S1); `portOwed` says a start owned the port and no check has
- *  yet seen it free again; `unknown` is final: a group nobody can count any more. */
+ *  yet seen it free again; `recordOwed` says an ended group may have written a database that
+ *  is not recorded yet (KBT-SG1-S4); `unknown` is final: a group nobody can count any more. */
 class ScratchSpine {
   constructor({ hermesRepoPath, pythonPath, readyTimeoutMs, seedTimeoutMs, helperScript, limits }) {
     this.hermesRepoPath = hermesRepoPath;
@@ -249,6 +283,7 @@ class ScratchSpine {
     this.port = null;
     this.group = null;
     this.portOwed = false;
+    this.recordOwed = null; // { emptyAt, retry }
     this.unknown = null;
     this.pids = [];
     this.helperPids = [];
@@ -307,19 +342,25 @@ class ScratchSpine {
         CLAUNKER_SPINE_PORT: String(port),
       },
     });
-    let over = false;
+    const over = new AbortController();
     const exitedEarly = () => new Error(`spine-unavailable: the harness's spine process exited before it was ready on port ${port} (code=${group.exit.code}; another process holding the port makes its bind fail)`);
     try {
       try { await group.start(); } finally { if (group.pid) this.pids.push(group.pid); }
-      const racers = [
-        (async () => {
-          // Nothing is sent to the port before our own group holds it, nor once this start is over.
-          if (await this._waitForOwnPort(group, () => over)) await verifySpineIdentity({ host: HOST, port, token });
-        })(),
-        group.exited.then(() => { throw exitedEarly(); }),
-      ];
+      // Nothing is sent to the port unless our own group holds it, checked before every
+      // request, nor once this start is over (KBT-SG1-S2).
+      const ready = (async () => {
+        if (!(await this._waitForOwnPort(group, () => over.signal.aborted))) return;
+        const beforeRequest = HAS_JOB_OBJECTS ? () => this._assertOwnPort(group) : undefined;
+        await verifySpineIdentity({ host: HOST, port, token, signal: over.signal, beforeRequest });
+      })();
+      const racers = [ready, group.exited.then(() => { throw exitedEarly(); })];
       if (cancel) racers.push(cancel.requested.then(() => { throw cancelledError(); }));
-      await Promise.race(racers);
+      try {
+        await Promise.race(racers);
+      } finally {
+        over.abort();
+        await ready.catch(() => { /* the race already has this start's error */ });
+      }
       if (group.exit) throw exitedEarly();
       if (cancel?.cancelled) throw cancelledError();
       this.portOwed = true;
@@ -330,9 +371,18 @@ class ScratchSpine {
         e.message += ` â€” port ${port} is held by ${describeHolder(holder)}`;
       }
       throw e;
-    } finally {
-      over = true;
     }
+  }
+
+  /** Whether the port has a listener and every one that 127.0.0.1 reaches is in `group`. */
+  async _ownsPort(group) {
+    const owners = reachable(await group.listeners());
+    return owners.length > 0 && owners.every((l) => l.member);
+  }
+
+  /** Throws unless `group` holds the port now: a snapshot, like every look at the table. */
+  async _assertOwnPort(group) {
+    if (!(await this._ownsPort(group))) throw new Error(`spine-unavailable: port ${this.port} is no longer held by the harness's own processes, so nothing more is sent to it`);
   }
 
   /** Readiness, first half: resolves true once the port's listener is a member of `group`,
@@ -341,8 +391,7 @@ class ScratchSpine {
     const deadline = Date.now() + this.readyTimeoutMs;
     while (!over()) {
       if (HAS_JOB_OBJECTS) {
-        const owners = reachable(await group.listeners());
-        if (owners.length && owners.every((l) => l.member)) {
+        if (await this._ownsPort(group)) {
           this.portOwed = true;
           return !over();
         }
@@ -413,10 +462,20 @@ class ScratchSpine {
         throw failed('stop the group', this.unknown);
       }
       if (!empty) throw failed('stop the group', `${this.group.active} process(es) still active`);
-      if (this.group.mayHaveRun) attempt('record the database', () => folder.recordDatabase());
+      if (this.group.mayHaveRun) this.recordOwed ??= { emptyAt: Date.now(), retry: false };
     }
 
+    // From here on the group is empty, so a problem never skips the helper's shutdown.
     const problems = [];
+    if (this.recordOwed) {
+      try {
+        folder.recordDatabase(this.recordOwed.retry ? this.recordOwed.emptyAt : null);
+        this.recordOwed = null;
+      } catch (e) {
+        this.recordOwed.retry = true;
+        problems.push(['record the database', e.message]);
+      }
+    }
     if (this.portOwed) {
       const why = await this._portHeldBecause();
       if (why === null) this.portOwed = false;
@@ -477,7 +536,7 @@ const terminalError = () => new Error('spine-unavailable: restart after stop() â
  * cancelled. A restart called after stopKeepDb() runs.
  *
  * A failed first start has no target to return, so its error carries `dbDir`,
- * `spawnedPids`, `helperPids`, `portHolder` when another process holds the port, and
+ * `dbDirIdentity` (which folder the harness created, as on the target), `spawnedPids`, `helperPids`, `portHolder` when another process holds the port, and
  * `cleanup()`, which retries what its own cleanup left outstanding.
  *
  * `port` (tests only) asks for a specific port instead of an ephemeral one; 8848 is always
@@ -525,6 +584,7 @@ export async function spawnRealSpine({
     await spine.cleanUpAfter(e, { remove: true });
     throw Object.assign(e, {
       dbDir: folder.dir,
+      dbDirIdentity: folder.identity,
       spawnedPids: spine.pids.slice(),
       helperPids: spine.helperPids.slice(),
       cleanup: () => enqueue(() => spine.cleanUp({ remove: true })),
@@ -544,6 +604,7 @@ export async function spawnRealSpine({
     port: spine.port,
     dbPath: folder.dbPath,
     dbDir: folder.dir,
+    dbDirIdentity: folder.identity,
     dbFresh,
     isRunning: () => spine.group !== null,
     spawnedPids: () => spine.pids.slice(),
@@ -569,6 +630,7 @@ export async function spawnRealSpine({
           if (cancel.cancelled) throw cancelledError();
           if (spine.group) throw new Error('spine-unavailable: restart while the harness spine is still running or not confirmed ended (stopKeepDb first)');
           if (spine.portOwed) throw new Error(`spine-unavailable: restart refused: port ${spine.port} has not been seen free since the last start owned it (stopKeepDb or stop first)`);
+          if (spine.recordOwed) throw new Error('spine-unavailable: restart refused: the database of the last start is not recorded yet (stopKeepDb or stop first)');
           let last = null;
           for (let i = 0; i < attempts; i += 1) {
             if (cancel.cancelled) throw cancelledError(last);
