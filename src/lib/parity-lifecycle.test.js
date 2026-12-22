@@ -1,0 +1,276 @@
+/**
+ * KBT-LH2 part A — the parity harness's real-spine LIFECYCLE (parity-lifecycle.js):
+ *  - S2/N6: start, stop, stopKeepDb and restart are serialised; stop is terminal before
+ *    its first await; a stop cancels a restart's retry loop;
+ *  - S1/N6: readiness is the harness's OWN spine (token identity + a live child), so a
+ *    foreign listener on the port fails clearly, on initial start and on restart;
+ *  - N5: a stop kills only the PID tree the harness spawned (taskkill /PID <pid> /T /F on
+ *    Windows), with time limits, and waits for the port to close;
+ *  - S3: the scratch database is validated inside the harness; port 8848 is refused.
+ *
+ * Every real spine here is a SCRATCH spine on an ephemeral port with a fresh temp DB;
+ * nothing points at the live spine, its database or its port. Needs
+ * CLAUNKER_SPINE_REPO_PATH (the spine checkout, read only) like the parity probe.
+ *
+ * Run:  node --test src/lib/parity-lifecycle.test.js
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import net from 'node:net';
+import process from 'node:process';
+
+import {
+  spawnRealSpine, assertScratchDbPath, treeKillCommand, verifySpineIdentity, LIVE_SPINE_PORT, LIVE_SPINE_ROOT,
+} from './parity-lifecycle.js';
+
+const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH;
+const REAL_TIMEOUT_MS = 90_000;
+
+function requireRepo() {
+  assert.ok(hermesRepoPath, 'CLAUNKER_SPINE_REPO_PATH must name the spine checkout (read only)');
+}
+
+/** Whether a PID is alive (signal 0 only checks; it never signals). */
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+function portAccepts(port) {
+  return new Promise((r) => {
+    const s = net.connect({ host: '127.0.0.1', port });
+    s.once('connect', () => { s.destroy(); r(true); });
+    s.once('error', () => { s.destroy(); r(false); });
+  });
+}
+
+async function waitUntil(cond, label, ms = 30_000) {
+  const deadline = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for: ${label}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/** A FOREIGN listener on 127.0.0.1:`port` (0 = ephemeral). `mode` 'accept-all' answers
+ *  200 with MCP serverInfo to any request (any token); 'reject-all' answers 401. */
+function foreignListener(port = 0, mode = 'accept-all') {
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    if (mode === 'reject-all') { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":"unauthorized"}'); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"impostor","version":"0"}}}');
+  });
+  return new Promise((r, reject) => {
+    srv.once('error', reject);
+    srv.listen(port, '127.0.0.1', () => r({ srv, port: srv.address().port, close: () => new Promise((c) => srv.close(() => c())) }));
+  });
+}
+
+async function assertStoppedForGood(real, label) {
+  assert.equal(real.isRunning(), false, `${label}: not running`);
+  for (const pid of real.spawnedPids()) assert.equal(alive(pid), false, `${label}: spawned pid ${pid} is gone`);
+  assert.equal(await portAccepts(real.port), false, `${label}: the scratch port no longer accepts`);
+  assert.equal(existsSync(real.dbDir), false, `${label}: the temp DB folder was removed`);
+}
+
+/* ---------------- N5: the kill command targets only the spawned PID's tree ---------------- */
+
+test('KBT-LH2-N5: the Windows stop command is taskkill on the spawned PID with its tree — never an image name or a port — and refuses anything but a real child PID', () => {
+  const cmd = treeKillCommand(4242);
+  assert.match(cmd.file, /[\\/]System32[\\/]taskkill\.exe$/i, 'taskkill from System32 (not a PATH lookup)');
+  assert.deepEqual(cmd.args, ['/PID', '4242', '/T', '/F'], 'exactly /PID <pid> /T /F');
+  const joined = cmd.args.join(' ');
+  assert.doesNotMatch(joined, /\/IM|\/FI|python|\.exe|8848/i, 'no image name, filter or port');
+  for (const bad of [0, -1, 1.5, Number.NaN, '4242', null, undefined, process.pid]) {
+    assert.throws(() => treeKillCommand(bad), /refusing to kill/, `refuses ${String(bad)}`);
+  }
+});
+
+/* ---------------- S3: the scratch database is validated by the harness ---------------- */
+
+test('KBT-LH2-S3: the harness refuses a scratch database outside a fresh spine_probe_ temp dir, under D:\\claunker or under the Spine checkout', () => {
+  const ok = resolve(tmpdir(), 'spine_probe_kbtlh2_never_created', 'spine.db');
+  assert.doesNotThrow(() => assertScratchDbPath(ok, { hermesRepoPath: 'D:/code/claunker-hermes' }));
+  assert.throws(() => assertScratchDbPath(resolve(LIVE_SPINE_ROOT, 'spine-data', 'spine.db')), /live Spine root/);
+  assert.throws(() => assertScratchDbPath(resolve('D:/CLAUNKER/run/spine_probe_x/spine.db')), /live Spine root/, 'case-insensitive');
+  assert.throws(() => assertScratchDbPath(resolve('D:/code/claunker-hermes/spine_probe_x/spine.db'), { hermesRepoPath: 'D:/code/claunker-hermes' }), /Spine checkout/);
+  assert.throws(() => assertScratchDbPath(resolve(tmpdir(), 'other', 'spine.db')), /harness temp directory/);
+  assert.throws(() => assertScratchDbPath(resolve(tmpdir(), 'nested', 'spine_probe_x', 'spine.db')), /directly under the OS temp folder/);
+  assert.throws(() => assertScratchDbPath(''), /no path/);
+  const dir = mkdtempSync(join(tmpdir(), 'spine_probe_'));
+  try {
+    const existing = join(dir, 'spine.db');
+    writeFileSync(existing, '');
+    assert.throws(() => assertScratchDbPath(existing), /already exists/, 'a reused database is refused');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('KBT-LH2-S3: spawnRealSpine refuses the live port 8848 before creating or spawning anything', async () => {
+  await assert.rejects(spawnRealSpine({ hermesRepoPath: hermesRepoPath || 'D:/nowhere', port: LIVE_SPINE_PORT }), /live port 8848/);
+});
+
+/* ---------------- S1: readiness is the harness's own spine ---------------- */
+
+test('KBT-LH2-S1: the identity check refuses a foreign listener that accepts any token and one that refuses every token', async () => {
+  for (const mode of ['accept-all', 'reject-all']) {
+    const f = await foreignListener(0, mode);
+    try {
+      await assert.rejects(verifySpineIdentity({ host: '127.0.0.1', port: f.port, token: 'kbt-lh2-test-token' }), /not as the harness's spine/, mode);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test('KBT-LH2-S1: initial start with a FOREIGN listener on the chosen port fails clearly; the child is gone and the temp DB removed', { timeout: REAL_TIMEOUT_MS }, async () => {
+  requireRepo();
+  for (const mode of ['accept-all', 'reject-all']) {
+    const f = await foreignListener(0, mode);
+    try {
+      let err = null;
+      await spawnRealSpine({ hermesRepoPath, port: f.port }).then(
+        async (real) => { await real.stop(); assert.fail(`${mode}: spawnRealSpine returned an endpoint while a foreign process held the port`); },
+        (e) => { err = e; },
+      );
+      assert.match(err.message, /spine-unavailable: .*(not as the harness's spine|exited)/, `${mode}: a clear failure (${err.message})`);
+      assert.ok(err.spawnedPids.length >= 1, `${mode}: a child was spawned`);
+      for (const pid of err.spawnedPids) assert.equal(alive(pid), false, `${mode}: spawned pid ${pid} is gone`);
+      assert.equal(existsSync(err.dbDir), false, `${mode}: the temp DB folder was removed`);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test('KBT-LH2-S1: restart with a FOREIGN listener on the scratch port fails clearly (no endpoint, nothing running); once the port is free the restart succeeds', { timeout: REAL_TIMEOUT_MS }, async () => {
+  requireRepo();
+  const real = await spawnRealSpine({ hermesRepoPath });
+  let f = null;
+  try {
+    await real.stopKeepDb();
+    f = await foreignListener(real.port, 'accept-all');
+    const before = real.spawnedPids().length;
+    await assert.rejects(real.restart({ attempts: 2, retryDelayMs: 100 }), /spine-unavailable: .*(not as the harness's spine|exited)/);
+    assert.equal(real.isRunning(), false, 'nothing running after the failed restart');
+    assert.equal(real.spawnedPids().length, before + 2, 'two attempts, each spawned once');
+    for (const pid of real.spawnedPids()) assert.equal(alive(pid), false, `spawned pid ${pid} is gone`);
+    await f.close();
+    f = null;
+    await real.restart();
+    assert.equal(real.isRunning(), true, 'the restart succeeds once the port is free');
+    await verifySpineIdentity({ host: real.host, port: real.port, token: real.token });
+  } finally {
+    if (f) await f.close();
+    await real.stop();
+  }
+  await assertStoppedForGood(real, 'after stop');
+});
+
+/* ---------------- S2: serialised lifecycle ---------------- */
+
+test('KBT-LH2-S2: stop, then restart before stop resolves → the restart is refused and never spawns; stop kills the child and removes the DB', { timeout: REAL_TIMEOUT_MS }, async () => {
+  requireRepo();
+  const real = await spawnRealSpine({ hermesRepoPath });
+  const spawned = real.spawnedPids().length;
+  const s = real.stop();
+  const r = real.restart();
+  await assert.rejects(r, /stopped for good/);
+  await s;
+  await assert.rejects(real.restart(), /stopped for good/, 'and after stop resolved');
+  await new Promise((x) => setTimeout(x, 500));
+  assert.equal(real.spawnedPids().length, spawned, 'no child spawned after the stop');
+  await assertStoppedForGood(real, 'stop then restart');
+});
+
+test('KBT-LH2-S2: restart, then stop → the stop waits for the starting child and kills it; nothing left running, the DB removed after the child exited', { timeout: REAL_TIMEOUT_MS }, async () => {
+  requireRepo();
+  {
+    // restart() and stop() back to back: the restart has not started yet → it never spawns.
+    const real = await spawnRealSpine({ hermesRepoPath });
+    await real.stopKeepDb();
+    const spawned = real.spawnedPids().length;
+    const r = real.restart();
+    const s = real.stop();
+    const [rr, ss] = await Promise.allSettled([r, s]);
+    assert.equal(ss.status, 'fulfilled', 'stop succeeded');
+    assert.equal(rr.status, 'rejected', 'the queued restart is refused');
+    assert.match(rr.reason.message, /stopped for good/);
+    assert.equal(real.spawnedPids().length, spawned, 'never spawned');
+    await assertStoppedForGood(real, 'restart+stop back to back');
+  }
+  {
+    // stop() while the restart's child is STARTING.
+    const real = await spawnRealSpine({ hermesRepoPath });
+    await real.stopKeepDb();
+    const spawned = real.spawnedPids().length;
+    const r = real.restart();
+    await waitUntil(() => real.spawnedPids().length === spawned + 1, 'the restart spawned its child');
+    const starting = real.spawnedPids()[spawned];
+    const s = real.stop();
+    const [rr, ss] = await Promise.allSettled([r, s]);
+    assert.equal(ss.status, 'fulfilled', `stop succeeded${ss.reason ? `: ${ss.reason.message}` : ''}`);
+    if (rr.status === 'rejected') assert.match(rr.reason.message, /spine-unavailable/);
+    assert.equal(alive(starting), false, 'the starting child was killed');
+    await new Promise((x) => setTimeout(x, 500));
+    assert.equal(real.spawnedPids().length, spawned + 1, 'no further spawn');
+    await assertStoppedForGood(real, 'stop during a starting restart');
+  }
+});
+
+test('KBT-LH2-S2: a stop during a restart\'s RETRY LOOP cancels the loop: restart rejects as cancelled, no further spawn, child gone, DB removed', { timeout: REAL_TIMEOUT_MS }, async () => {
+  requireRepo();
+  const real = await spawnRealSpine({ hermesRepoPath });
+  let f = null;
+  try {
+    await real.stopKeepDb();
+    f = await foreignListener(real.port, 'accept-all'); // every attempt fails → the loop retries
+    const before = real.spawnedPids().length;
+    const r = real.restart({ attempts: 100, retryDelayMs: 100 });
+    await waitUntil(() => real.spawnedPids().length >= before + 2, 'the restart is retrying');
+    const s = real.stop();
+    await assert.rejects(r, /restart cancelled by a stop/);
+    await s;
+    const n = real.spawnedPids().length;
+    assert.ok(n < before + 100, 'the loop did not run to its end');
+    await new Promise((x) => setTimeout(x, 800));
+    assert.equal(real.spawnedPids().length, n, 'no spawn after the stop');
+    assert.equal(real.isRunning(), false);
+    for (const pid of real.spawnedPids()) assert.equal(alive(pid), false, `spawned pid ${pid} is gone`);
+    assert.equal(existsSync(real.dbDir), false, 'the temp DB folder was removed');
+  } finally {
+    if (f) await f.close();
+    await real.stop();
+  }
+});
+
+/* ---------------- N5: a stop ends exactly the harness's tree ---------------- */
+
+test('KBT-LH2-N5: stopKeepDb/stop end the spawned spine (pid gone, port closed) and leave an unrelated process alone', { timeout: REAL_TIMEOUT_MS }, async () => {
+  requireRepo();
+  // A bystander: another child of this test process, never spawned by the harness.
+  const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const real = await spawnRealSpine({ hermesRepoPath });
+  try {
+    const [pid] = real.spawnedPids();
+    assert.ok(alive(pid), 'the spine runs');
+    await real.stopKeepDb();
+    assert.equal(alive(pid), false, 'the spawned pid is gone after stopKeepDb');
+    assert.equal(await portAccepts(real.port), false, 'its port is closed');
+    assert.ok(existsSync(real.dbDir), 'stopKeepDb keeps the DB folder');
+    assert.equal(alive(bystander.pid), true, 'the unrelated process is untouched');
+    await real.restart();
+    assert.equal(real.isRunning(), true);
+  } finally {
+    await real.stop();
+    assert.equal(alive(bystander.pid), true, 'still untouched after stop');
+    bystander.kill();
+  }
+  await assertStoppedForGood(real, 'after stop');
+});
