@@ -20,6 +20,7 @@ import fs, {
   writeFileSync,
 } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -127,9 +128,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def hold(self):
+        """Never answers: gives up the port, then this request, when each flag is set."""
+        record("held")
+        while not flag("give-up-port"):
+            time.sleep(0.01)
+        self.server.shutdown()
+        self.server.server_close()
+        while not flag("drop-request"):
+            time.sleep(0.01)
+        self.close_connection = True
+
     def do_POST(self):
         self.rfile.read(int(self.headers.get("content-length", 0)))
-        if self.headers.get("authorization") != "Bearer " + os.environ["CLAUNKER_SPINE_TOKEN"]:
+        if self.server.holds_requests:
+            self.hold()
+        elif self.headers.get("authorization") != "Bearer " + os.environ["CLAUNKER_SPINE_TOKEN"]:
             self.reply(401, {"error": "unauthorized"})
         else:
             info = {"serverInfo": {"name": "stub", "version": "0"}, "capabilities": {}}
@@ -139,11 +153,13 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingTCPServer):
     allow_reuse_address = False
     daemon_threads = True
+    holds_requests = False
 
 
-def serve():
+def serve(mode):
     address = (os.environ["CLAUNKER_SPINE_HOST"], int(os.environ["CLAUNKER_SPINE_PORT"]))
     server = Server(address, Handler)
+    server.holds_requests = mode == "hold"
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
@@ -155,8 +171,8 @@ def main():
     if not grandchild:
         with open(os.environ["CLAUNKER_SPINE_DB"], "ab") as db:
             db.write(b"stub")
-    if grandchild or mode == "serve":
-        serve()
+    if grandchild or mode in ("serve", "hold"):
+        serve(mode)
     elif mode == "grandchild":
         subprocess.Popen(
             [sys._base_executable, "-m", "spine_server.server", "--grandchild"],
@@ -427,14 +443,42 @@ host.JobHost.serve = stuck
   assert.equal(existsSync(real.dbDir), false, 'the group was empty, so the folder is deleted');
 }));
 
-/* ---------------- tracking, and losing the helper (section 1.5) ---------------- */
-
 /** While the flag \`refuse-stop\` is set, the helper ends nothing and reports \`not-empty\`. */
 const REFUSE_STOP = `
 stop_group = host.JobHost.stop_group
 host.JobHost.stop_group = lambda self: (
     {"event": "not-empty", "active": 1, "code": 5} if flag("refuse-stop") else stop_group(self))
 `;
+
+test('KBT-SG1-S1: a stop that fails during test cleanup fails the test and keeps the scratch folder while its process is alive', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {
+  const stub = makeStub(defer);
+  const helperScript = patchedHelper(stub, REFUSE_STOP);
+  for (const bodyError of [null, new Error('the body failed')]) {
+    let real = null;
+    const ran = [];
+    stub.unflag('refuse-stop');
+    defer(() => { stub.unflag('refuse-stop'); return real?.stop(); });
+    // A test of its own: started the way every test here starts one, its stop then fails.
+    const result = await withFixtures(async (inner) => {
+      inner(() => { ran.push('the cleanup after it'); });
+      real = await startStub(inner, stub, { helperScript });
+      stub.flag('refuse-stop');
+      if (bodyError) throw bodyError;
+    }).then(() => null, (e) => e);
+    const pid = stub.pids('server').at(-1);
+    const seen = { processAlive: alive(pid), folderKept: existsSync(real.dbDir) };
+    t.diagnostic(`body ${bodyError ? 'failed' : 'passed'}: process alive ${seen.processAlive}, folder kept ${seen.folderKept}; the test: ${plain(result)}`);
+    assert.deepEqual(seen, { processAlive: true, folderKept: true }, 'the folder is kept while its process is alive');
+    if (bodyError) assert.equal(result, bodyError, 'the body\'s own error is reported first');
+    else assert.match(result?.message ?? 'the test passed', /"stop the group": 1 process\(es\) still active/, 'the failed stop fails the test');
+    assert.deepEqual(ran, ['the cleanup after it'], 'the remaining cleanups ran');
+    stub.unflag('refuse-stop');
+    await real.stop();
+    assert.equal(existsSync(real.dbDir), false, 'once the group is empty, stop() deletes the folder');
+  }
+}));
+
+/* ---------------- tracking, and losing the helper (section 1.5) ---------------- */
 
 test('KBT-LH3-S1: a group that is not confirmed empty stays recorded: the folder is kept, no restart starts, and a later stop() that confirms zero deletes it', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
   const stub = makeStub(defer);
@@ -604,6 +648,75 @@ test('KBT-LH3-S2: a port taken after stopKeepDb() saw it free does not block sto
   await real.stop();
   assert.equal(existsSync(real.dbDir), false);
 }));
+
+/** A stranger that takes \`port\` as soon as it is free: an HTTP server of this test process
+ *  that refuses a wrong token with 401, as Spine does, and records every connection and
+ *  authorization header. It notes only WHETHER a header holds the real token. */
+async function takePort(defer, port, token) {
+  const seen = { connections: 0, authorizations: [] };
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    const real = req.headers.authorization === `Bearer ${token}`;
+    seen.authorizations.push(`${req.method} with ${real ? 'THE REAL TOKEN' : 'a wrong token'}`);
+    if (!real) { res.writeHead(401); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'stand-in' });
+    res.end('{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"stand-in","version":"0"}}}');
+  });
+  srv.on('connection', () => { seen.connections += 1; });
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    srv.listen(port, '127.0.0.1');
+    try { await once(srv, 'listening'); break; } catch (e) { if (e.code !== 'EADDRINUSE' || Date.now() > deadline) throw e; }
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  const close = () => (srv.listening ? new Promise((r) => { srv.close(r); srv.closeAllConnections(); }) : undefined);
+  defer(close);
+  return { seen, close };
+}
+
+/** After the stranger has the port: one attempt still running (3 s limit) and the pause
+ *  before the next one, so every retry the identity check could make falls inside. */
+const RETRIES_MS = 3500;
+
+/** A restart whose identity request is held by our own server; \`leave\` then takes the port
+ *  away from it and resolves with the stranger that has it. The stranger must get nothing. */
+async function assertStrangerGetsNothing(t, defer, leave, message) {
+  const stub = makeStub(defer);
+  const real = await startStub(defer, stub, { limits: { portFreeMs: 400 } });
+  await real.stopKeepDb();
+  stub.mode('hold');
+  const restart = real.restart({ attempts: 1 }).then(() => 'it restarted', (e) => e.message);
+  await waitUntil(() => stub.pids('held').length > 0, 'the identity check to be under way');
+  const stranger = await leave({ stub, real, stranger: () => takePort(defer, real.port, real.token) });
+  const outcome = await restart;
+  await new Promise((r) => setTimeout(r, RETRIES_MS));
+  t.diagnostic(`the stranger received ${stranger.seen.connections} connection(s): ${stranger.seen.authorizations.join(', ') || 'no request'}; restart: ${plain({ message: outcome })}`);
+  assert.deepEqual(stranger.seen, { connections: 0, authorizations: [] }, 'the stranger got no request and no token');
+  assert.match(outcome, message, 'the start failed');
+  await stranger.close();
+  await real.stop();
+  assert.equal(existsSync(real.dbDir), false, 'the folder is deleted once the port is free');
+}
+
+test('KBT-SG1-S2: after a cancelled start, a stand-in that takes the port receives no request and no token', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures((defer) => assertStrangerGetsNothing(t, defer, async ({ real, stranger }) => {
+  // The cancelling stop may see the stranger on the port, or see the port free just before.
+  const stopped = real.stopKeepDb().then(() => 'free', (e) => e.message);
+  const taken = await stranger();
+  assert.match(await stopped, /^free$|"confirm the port is free"/);
+  return taken;
+}, /restart cancelled by a stop/)));
+
+test('KBT-SG1-S2: after Spine exits by itself during the identity check, a stand-in that takes the port receives no request and no token', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures((defer) => assertStrangerGetsNothing(t, defer, ({ stub, stranger }) => {
+  stub.flag('server-exit');
+  return stranger();
+}, /spine-unavailable: /)));
+
+test('KBT-SG1-S2: after Spine gives up the port but keeps running, a stand-in that takes it receives no request and no token, and the start fails', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures((defer) => assertStrangerGetsNothing(t, defer, async ({ stub, stranger }) => {
+  stub.flag('give-up-port');
+  const taken = await stranger();
+  stub.flag('drop-request'); // only now can the identity check go on to its next request
+  return taken;
+}, /spine-unavailable: .*no longer held by the harness's own processes/)));
 
 /** An in-process server that knows \`token\`; \`answer(res)\` writes the reply to the holder of it. */
 async function identityServer(defer, answer, remove = (res) => res.end()) {
@@ -780,6 +893,30 @@ test('KBT-LH3-S6: a folder counts as deleted only after the deletion succeeded, 
   assert.equal(existsSync(real.dbDir), true);
   await real.stop();
   assert.equal(existsSync(real.dbDir), false, 'the later stop() finished the deletion');
+}));
+
+test('KBT-SG1-S4: a database-check error still shuts down the helper, keeps the folder, and a later stop() finishes', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {
+  const real = await startStub(defer, makeStub(defer), { limits: { portFreeMs: 400 } });
+  let injected = 0;
+  const restore = patchFs(defer, { lstatSync: (lstat) => (path, options) => {
+    if (path === real.dbPath && injected === 0) { injected += 1; throw Object.assign(new Error('EIO for the test'), { code: 'EIO' }); }
+    return lstat(path, options);
+  } });
+  const error = await real.stop().then(() => null, (e) => e);
+  restore();
+  const helpers = real.helperPids().filter(alive);
+  t.diagnostic(`errors injected: ${injected}; helper PIDs alive after the failed stop(): ${helpers.length}; stop(): ${plain(error)}`);
+  assert.equal(injected, 1);
+  assert.deepEqual(helpers, [], 'no helper PID is alive');
+  assert.match(error?.message ?? 'it stopped', /"record the database": EIO for the test; the scratch folder is kept: /);
+  assert.equal(existsSync(real.dbPath), true, 'the folder and its database are kept');
+  assert.equal(real.isRunning(), false, 'the group is confirmed ended');
+  await assert.rejects(real.restart(), /restart after stop\(\)/);
+
+  await holdPort(defer, real.port); // the port check was passed by the failed stop(): not owed any more
+  await real.stop();
+  assert.equal(existsSync(real.dbDir), false, 'the later stop() recorded the database and finished');
+  assert.deepEqual(real.helperPids().filter(alive), []);
 }));
 
 test('KBT-LH3-S8: withFixtures runs every cleanup, last first, after a failed body and after a failed cleanup, and reports the first failure', async () => {
