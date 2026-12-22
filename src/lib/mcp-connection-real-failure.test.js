@@ -11,8 +11,8 @@
  * always stopped (and its DB deleted) in a finally.
  *
  * Timers: real timers. Poll timers (POLL_MS) and the handshake/first-poll timeout
- * (PING_MS) run as given; backoff timers (every other delay — the controller's steps
- * are 5 s and up) are shortened to BACKOFF_FAST_MS so recovery is quick. Timer
+ * (each harness's own pingMs) run as given; backoff timers (every other delay — the
+ * controller's steps are 5 s and up) are shortened to BACKOFF_FAST_MS so recovery is quick. Timer
  * ownership is asserted at scheduling transitions, not sampled (see harness()).
  *
  * Needs CLAUNKER_SPINE_REPO_PATH (the spine checkout, read only) like the parity probe.
@@ -21,6 +21,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import process from 'node:process';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -45,8 +46,9 @@ export function assertScratchSpine(real) {
   assert.equal(real.url, `http://127.0.0.1:${real.port}/mcp`, 'the URL is the scratch port');
   assert.equal(real.dbFresh, true, 'refusing: the database is not a fresh file');
   const db = resolve(real.dbPath).toLowerCase();
-  const tmp = resolve(tmpdir()).toLowerCase();
-  assert.ok(db.startsWith(tmp + sep), `refusing: the database is not under the OS temp dir (${real.dbPath})`);
+  // The harness uses the resolved temp folder; the plain path counts too.
+  const tmps = [resolve(tmpdir()), realpathSync.native(tmpdir())].map((p) => p.toLowerCase() + sep);
+  assert.ok(tmps.some((tmp) => db.startsWith(tmp)), `refusing: the database is not under the OS temp dir (${real.dbPath})`);
   assert.match(basename(dirname(real.dbPath)), /^spine_probe_/, 'refusing: not a harness temp directory');
   // The protected roots (e.g. the live Spine data folder) come from KANBANTT_PROTECTED_ROOTS.
   for (const root of protectedRoots()) {
@@ -76,7 +78,9 @@ async function waitFor(cond, label, ms = WAIT_MS) {
  *    before it emits connected; enterReconnecting stops polling before it emits);
  *  - `timers.maxPolls` is the most poll timers ever armed at once (must stay ≤ 1);
  *  - `timers.armedWhileReconnecting` counts poll timers armed while the state was
- *    reconnecting (must stay 0).
+ *    reconnecting (must stay 0);
+ *  - `timers.pingTimeouts` counts the handshake/first-poll timeouts that ran out. They run
+ *    at the length given (KBT-LH3-S4), so a test can say an attempt did not end that way.
  * That polling continues is checked separately: a new snapshot arrives.
  *
  * `gate.hold` (a promise) holds every backoff timer that fires meanwhile until it
@@ -88,12 +92,14 @@ function harness(real, { pingMs = PING_MS } = {}) {
   const states = [];
   const providers = [];
   const transitions = [];
-  const timers = { maxPolls: 0, armedWhileReconnecting: 0 };
+  const timers = { maxPolls: 0, armedWhileReconnecting: 0, pingTimeouts: 0 };
   const gate = { hold: null };
   const backoffs = new Map();
   const hooks = { onFirstPoll: null }; // one-shot, runs inside a candidate's first board_get
   let conn = null;
-  const schedule = (fn, ms) => {
+  const schedule = (run, ms) => {
+    // Counted whichever branch runs it, so a pingMs timer mistaken for a backoff shows.
+    const fn = ms === pingMs ? () => { timers.pingTimeouts += 1; run(); } : run;
     if (ms === POLL_MS) {
       const h = setTimeout(() => { livePolls.delete(h); fn(); }, ms);
       livePolls.add(h);
@@ -101,6 +107,8 @@ function harness(real, { pingMs = PING_MS } = {}) {
       if (conn && conn.getState().reconnecting) timers.armedWhileReconnecting += 1;
       return h;
     }
+    // Before the backoff rule: a long pingMs is not a backoff and is never shortened.
+    if (ms === pingMs) return setTimeout(fn, ms);
     if (ms >= 4000) {
       const rec = { cancelled: false };
       const h = setTimeout(async () => {
@@ -152,7 +160,7 @@ function harness(real, { pingMs = PING_MS } = {}) {
       transitions.push({ mode: m, polls: livePolls.size, polling: conn.isPolling(), indicator: st.indicator });
     }
   });
-  return { conn, livePolls, applies, states, providers, hooks, transitions, timers, gate };
+  return { conn, livePolls, applies, states, providers, hooks, transitions, timers, gate, schedule, cancel };
 }
 
 const lastTransition = (h, mode) => [...h.transitions].reverse().find((t) => t.mode === mode);
@@ -201,6 +209,22 @@ test('KBT-LH1 part B: the scratch guard refuses the live port and a non-temporar
   } finally {
     if (had) process.env[PROTECTED_ROOTS_ENV] = prev;
     else delete process.env[PROTECTED_ROOTS_ENV];
+  }
+});
+
+test('KBT-LH3-S4: the test scheduler runs a long first-poll timeout at the length it states and shortens only backoffs (no Spine needed)', async () => {
+  const h = harness({ url: 'http://127.0.0.1:1/mcp', token: 'unused' }, { pingMs: 27_000 }); // never connects
+  const ran = [];
+  const ping = h.schedule(() => ran.push('first-poll timeout'), 27_000);
+  const backoff = h.schedule(() => ran.push('backoff'), 29_500);
+  try {
+    await new Promise((r) => setTimeout(r, BACKOFF_FAST_MS * 5));
+    assert.deepEqual(ran, ['backoff']);
+    assert.equal(h.timers.pingTimeouts, 0);
+  } finally {
+    h.cancel(ping);
+    h.cancel(backoff);
+    h.conn.disconnect();
   }
 });
 
@@ -283,10 +307,12 @@ test('KBT-LH1 part B: real Spine stops AGAIN during the first poll after the rec
     t.diagnostic(`scratch spine on 127.0.0.1:${real.port} (live port ${LIVE_SPINE_PORT} refused), fresh temp DB`);
     const port = real.port;
     // The hook stops the spine INSIDE the first board_get, so the stop's own time counts
-    // against that call's timeout. A first-poll timeout well above the harness's stop
-    // limits (5 s exit + 10 s port close) means the attempt always fails because the
-    // spine is gone, never because the timer won the race (KBT-LH2-S6/N4).
-    const FIRST_POLL_PING_MS = 20_000;
+    // against that call's timeout. A first-poll timeout above the harness's stop limits
+    // (5 s empty group + 10 s port free + 2 × 5 s helper exit) means the attempt always
+    // fails because the spine is gone, never because the timer won the race (KBT-LH2-S6/N4);
+    // the test asserts that no such timer ran out (KBT-LH3-S4). It lies between the
+    // controller's backoff steps, so the scheduler can tell them apart.
+    const FIRST_POLL_PING_MS = 27_000;
     const h = harness(real, { pingMs: FIRST_POLL_PING_MS });
     conn = h.conn;
     await silenced(async () => {
@@ -311,9 +337,14 @@ test('KBT-LH1 part B: real Spine stops AGAIN during the first poll after the rec
         h.gate.hold = real.stopKeepDb();
         try { await h.gate.hold; } finally { h.gate.hold = null; stopMs = Date.now() - t0; }
       };
-      await real.restart();
+      // A stop cancels a restart that is still running (KBT-LH3-S6), so no attempt may reach
+      // the spine before restart() has resolved: none is in flight, and backoffs are held.
+      await waitFor(() => !conn.isAttempting(), 'no attempt in flight');
+      h.gate.hold = real.restart();
+      try { await h.gate.hold; } finally { h.gate.hold = null; }
       assert.equal(real.port, port, 'same scratch port');
-      await waitFor(() => stoppedInFirstPoll === 1 && stopMs != null && !conn.isAttempting(), 'the first-poll attempt ended');
+      await waitFor(() => stoppedInFirstPoll === 1 && stopMs != null && !conn.isAttempting(), 'the first-poll attempt ended', FIRST_POLL_PING_MS + WAIT_MS);
+      assert.equal(h.timers.pingTimeouts, 0, 'the attempt did not end by timeout: the spine was gone');
       assert.ok(stopMs < FIRST_POLL_PING_MS, `the stop (${stopMs} ms) finished inside the first-poll timeout`);
       t.diagnostic(`stop inside the first poll took ${stopMs} ms (first-poll timeout ${FIRST_POLL_PING_MS} ms)`);
       let st = conn.getState();
