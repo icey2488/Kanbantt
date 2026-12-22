@@ -30,8 +30,8 @@ import process from 'node:process';
 
 import { HELPER_SCRIPT, JobGroup } from './parity-job-group.js';
 import { spawnRealSpine, verifySpineIdentity, PROTECTED_ROOTS_ENV } from './parity-lifecycle.js';
-import { ScratchFolder } from './parity-scratch-folder.js';
-import { alive, withFixtures } from './parity-test-fixtures.js';
+import { ScratchFolder, identityAt } from './parity-scratch-folder.js';
+import { alive, endScratch, removeSameFolder, withFixtures } from './parity-test-fixtures.js';
 
 const TIMEOUT_MS = 90_000;
 const WINDOWS_ONLY = process.platform === 'win32' ? false : 'Windows job objects only';
@@ -263,30 +263,30 @@ const tempFolder = (defer, prefix) => {
   return dir;
 };
 
-/** Removes a scratch folder a test left on purpose, and nothing else. */
-const removeScratch = (dir) => { if (dir && /spine_probe_[^\\/]+$/.test(dir)) removeTree(dir); };
+/** Starts the harness on a stub checkout and registers its teardown (endScratch), whether the
+ *  start succeeds or fails. Resolves { real } or { error }. `teardown` is endScratch's:
+ *  { unknownGroup: true } only where the test itself makes the group \`unknown\`. */
+async function tryStart(defer, stub, options, teardown) {
+  const outcome = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath, ...options }).then((real) => ({ real }), (error) => ({ error }));
+  const { real, error } = outcome;
+  if (real) defer(() => endScratch({ ...real, pids: () => [...stub.pids(), ...real.spawnedPids(), ...real.helperPids()] }, teardown));
+  // An error without cleanup() is a refusal before anything was started.
+  else if (error.cleanup) defer(() => endScratch({ ...error, stop: error.cleanup, pids: () => [...stub.pids(), ...error.spawnedPids, ...error.helperPids] }, teardown));
+  return outcome;
+}
 
-/** Starts the harness on a stub checkout; stops it (and removes its folder) at the end. */
-async function startStub(defer, stub, options = {}) {
-  const real = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath, ...options }).catch((e) => {
-    defer(() => removeScratch(e.dbDir));
-    defer(() => e.cleanup?.().catch(() => { /* the start's own error is the one to report */ }));
-    throw e;
-  });
-  defer(() => removeScratch(real.dbDir));
-  defer(() => real.stop().catch(() => { /* the test itself asserts what a stop does */ }));
+/** A started harness on a stub checkout. */
+async function startStub(defer, stub, options = {}, teardown = {}) {
+  const { real, error } = await tryStart(defer, stub, options, teardown);
+  if (error) throw error;
   return real;
 }
 
-/** The error of a start that must fail; its folder is removed at the end if it was kept. */
-async function failedStart(defer, stub, options = {}) {
-  const e = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath, ...options }).then(
-    async (real) => { await real.stop(); return null; },
-    (error) => error,
-  );
-  assert.ok(e, 'the start must fail');
-  defer(() => removeScratch(e.dbDir));
-  return e;
+/** The error of a start that must fail. */
+async function failedStart(defer, stub, options = {}, teardown = {}) {
+  const { error } = await tryStart(defer, stub, options, teardown);
+  assert.ok(error, 'the start must fail');
+  return error;
 }
 
 /** A helper script that runs the real one with \`patch\` (Python) applied to it as \`host\`. */
@@ -478,6 +478,29 @@ test('KBT-SG1-S1: a stop that fails during test cleanup fails the test and keeps
   }
 }));
 
+test('KBT-SG1-S1: teardown deletes a folder itself only for a test that opted in to an unknown group, once every recorded process is gone, and only the same folder', { timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const parent = tempFolder(defer, 'kbt_teardown_');
+  const unknown = 'its state is unknown for good: the helper is gone';
+  // [case, the stop's error, options, recorded PIDs, replace the folder?, expected failure]
+  const cases = [
+    ['not opted in', unknown, {}, [], false, /unknown for good/],
+    ['another failure', '1 process(es) still active', { unknownGroup: true }, [], false, /still active/],
+    ['a recorded process is alive', unknown, { unknownGroup: true, goneMs: 100 }, [process.pid], false, new RegExp(`still alive: pid ${process.pid}$`)],
+    ['the folder was replaced', unknown, { unknownGroup: true }, [], true, /not the folder the harness created/],
+    ['all gone', unknown, { unknownGroup: true }, [], false, null],
+  ];
+  for (const [name, stopError, options, pids, replaced, failure] of cases) {
+    const dbDir = join(parent, `spine_probe_${name.replaceAll(' ', '_')}`);
+    mkdirSync(dbDir);
+    const scratch = { dbDir, dbDirIdentity: identityAt(dbDir), stop: async () => { throw new Error(stopError); }, pids: () => pids };
+    if (replaced) { renameSync(dbDir, `${dbDir}_aside`); mkdirSync(dbDir); }
+    const result = await endScratch(scratch, options).then(() => null, (e) => e);
+    if (failure) assert.match(result?.message ?? 'it passed', failure, name);
+    else assert.equal(result, null, name);
+    assert.equal(existsSync(dbDir), failure !== null, `${name}: the folder`);
+  }
+}));
+
 /* ---------------- tracking, and losing the helper (section 1.5) ---------------- */
 
 test('KBT-LH3-S1: a group that is not confirmed empty stays recorded: the folder is kept, no restart starts, and a later stop() that confirms zero deletes it', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
@@ -511,7 +534,7 @@ test('KBT-LH3-S1: a failed first start whose group is not confirmed empty keeps 
   const stub = makeStub(defer, 'idle');
   stub.flag('refuse-stop');
   const e = await failedStart(defer, stub, { helperScript: patchedHelper(stub, REFUSE_STOP), readyTimeoutMs: 700 });
-  defer(() => { stub.unflag('refuse-stop'); return e.cleanup().catch(() => {}); });
+  defer(() => stub.unflag('refuse-stop'));
   const [child] = stub.pids('server');
   assert.equal(alive(child), true);
   assert.equal(existsSync(e.dbDir), true, 'the folder is kept');
@@ -525,7 +548,7 @@ test('KBT-LH3-S1: a failed first start whose group is not confirmed empty keeps 
 
 test('KBT-LH3-S1: a helper lost before the group is confirmed empty ends the whole group, and the state stays unknown: the folder is kept for good', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
   const stub = makeStub(defer, 'grandchild');
-  const real = await startStub(defer, stub);
+  const real = await startStub(defer, stub, {}, { unknownGroup: true });
   process.kill(real.helperPids()[0]); // the helper this test's own harness started
   await waitUntil(() => !stub.pids().some(alive), 'Windows to end the group with its helper');
   assert.equal(real.isRunning(), true, 'still recorded: nobody confirmed the group empty');
@@ -547,7 +570,7 @@ test('KBT-LH3-S1: a helper that dies early, is not the process Node spawned, or 
   };
   for (const [name, [patch, message]] of Object.entries(cases)) {
     const stub = makeStub(defer, 'idle');
-    const e = await failedStart(defer, stub, { helperScript: patchedHelper(stub, patch), readyTimeoutMs: 300, limits: { stopReplyMs: 400 } });
+    const e = await failedStart(defer, stub, { helperScript: patchedHelper(stub, patch), readyTimeoutMs: 300, limits: { stopReplyMs: 400 } }, { unknownGroup: true });
     assert.match(e.message, message, name);
     assert.match(e.message, /unknown for good/, name);
     await waitUntil(() => ![...stub.pids(), ...e.helperPids].some(alive), `${name}: the group and its helper to end`);
@@ -671,7 +694,7 @@ async function takePort(defer, port, token) {
   }
   const close = () => (srv.listening ? new Promise((r) => { srv.close(r); srv.closeAllConnections(); }) : undefined);
   defer(close);
-  return { seen, close };
+  return { seen, close, port: srv.address().port };
 }
 
 /** After the stranger has the port: one attempt still running (3 s limit) and the pause
@@ -717,6 +740,37 @@ test('KBT-SG1-S2: after Spine gives up the port but keeps running, a stand-in th
   stub.flag('drop-request'); // only now can the identity check go on to its next request
   return taken;
 }, /spine-unavailable: .*no longer held by the harness's own processes/)));
+
+test('KBT-SG1-S2: the identity check asks before every request, the session delete and each retry included, and a refusal or a cancel sends nothing more', { timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const token = 'kbt-sg1-identity-token';
+  const all = ['POST with a wrong token', 'POST with THE REAL TOKEN', 'DELETE with THE REAL TOKEN'];
+  /** Runs the check; `beforeRequest` number `last` + 1 does `then`. Resolves [calls, error]. */
+  const check = async (port, last, then, signal) => {
+    let calls = 0;
+    const beforeRequest = async () => { calls += 1; if (calls > last) then(); };
+    const error = await verifySpineIdentity({ host: '127.0.0.1', port, token, signal, beforeRequest }).then(() => null, (e) => e.message);
+    return [calls, error];
+  };
+  const refuse = () => { throw new Error('not ours any more'); };
+  for (let sent = 0; sent <= all.length; sent += 1) {
+    const server = await takePort(defer, 0, token);
+    const passes = sent === all.length;
+    assert.deepEqual(await check(server.port, sent, refuse), passes ? [3, null] : [sent + 1, 'not ours any more']);
+    assert.deepEqual(server.seen, { connections: sent, authorizations: all.slice(0, sent) });
+
+    const cancelled = await takePort(defer, 0, token);
+    const controller = new AbortController();
+    const [calls, error] = await check(cancelled.port, sent, () => controller.abort(), controller.signal);
+    assert.equal(calls, passes ? 3 : sent + 1);
+    assert.match(error ?? 'passed', passes ? /^passed$/ : /identity check on port \d+ was cancelled/);
+    assert.deepEqual(cancelled.seen, { connections: sent, authorizations: all.slice(0, sent) });
+  }
+  for (const sent of [1, 2]) { // a server that drops every connection: each retry asks again
+    const dropper = await holdPort(defer);
+    assert.deepEqual(await check(dropper.port, sent, refuse), [sent + 1, 'not ours any more']);
+    assert.equal(dropper.connections, sent);
+  }
+}));
 
 /** An in-process server that knows \`token\`; \`answer(res)\` writes the reply to the holder of it. */
 async function identityServer(defer, answer, remove = (res) => res.end()) {
@@ -824,7 +878,7 @@ test('KBT-LH3-S3: with no protected roots configured the harness warns once per 
   setEnv(defer, { [PROTECTED_ROOTS_ENV]: undefined });
   for (let i = 0; i < 2; i += 1) {
     const folder = new ScratchFolder({ hermesRepoPath: join(TEMP, 'kbt_no_checkout') });
-    defer(() => removeScratch(folder.dir));
+    defer(() => removeSameFolder(folder.dir, folder.identity)); // no process ever used it
     folder.remove();
   }
   assert.equal(warnings.length, 1);
@@ -835,11 +889,14 @@ test('KBT-LH3-S3: with no protected roots configured the harness warns once per 
 test('KBT-LH3-S3: a database or side file that already exists before the first writer refuses the start', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
   for (const name of ['spine.db', 'spine.db-wal', 'spine.db-shm', 'spine.db-journal']) {
     const stub = makeStub(defer);
-    const restore = patchFs(defer, { mkdtempSync: (make) => (prefix) => { const dir = make(prefix); writeFileSync(join(dir, name), 'old'); defer(() => removeScratch(dir)); return dir; } });
-    const e = await spawnRealSpine({ hermesRepoPath: stub.dir, pythonPath }).then(() => null, (error) => error);
+    let created = null;
+    const restore = patchFs(defer, { mkdtempSync: (make) => (prefix) => { const dir = make(prefix); created = { dir, identity: identityAt(dir) }; writeFileSync(join(dir, name), 'old'); return dir; } });
+    const e = await failedStart(defer, stub);
     restore();
-    assert.match(e?.message ?? 'it started', /already exists|not the database/, name);
+    assert.match(e.message, /already exists|not the database/, name);
     assert.deepEqual(stub.pids(), [], `${name}: nothing ran`);
+    assert.deepEqual(e.helperPids ?? [], [], `${name}: not even a helper`);
+    removeSameFolder(created.dir, created.identity); // so no process can be using it
   }
 }));
 
@@ -917,6 +974,29 @@ test('KBT-SG1-S4: a database-check error still shuts down the helper, keeps the 
   await real.stop();
   assert.equal(existsSync(real.dbDir), false, 'the later stop() recorded the database and finished');
   assert.deepEqual(real.helperPids().filter(alive), []);
+}));
+
+test('KBT-SG1-S4: while the database is not recorded nothing starts, and a file changed after the group ended is neither recorded nor deleted', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
+  const real = await startStub(defer, makeStub(defer));
+  const restore = patchFs(defer, { lstatSync: (lstat) => (path, options) => { if (path === real.dbPath) throw new Error('EIO for the test'); return lstat(path, options); } });
+  for (let i = 0; i < 2; i += 1) await assert.rejects(real.stopKeepDb(), /"record the database": EIO for the test/, 'still owed');
+  restore();
+  await assert.rejects(real.restart(), /restart refused: the database of the last start is not recorded yet/);
+  assert.equal(real.spawnedPids().length, 1, 'nothing was started');
+  await real.stopKeepDb();
+  await real.restart();
+
+  const folder = new ScratchFolder({ hermesRepoPath: join(TEMP, 'kbt_no_checkout') });
+  defer(() => removeSameFolder(folder.dir, folder.identity)); // no process ever used it
+  writeFileSync(folder.dbPath, 'ours');
+  await new Promise((r) => setTimeout(r, 50));
+  const emptyAt = Date.now();
+  await new Promise((r) => setTimeout(r, 50));
+  unlinkSync(folder.dbPath);
+  writeFileSync(folder.dbPath, 'a stranger\'s');
+  assert.throws(() => folder.recordDatabase(emptyAt), /spine\.db changed after the harness's own processes had ended/);
+  assert.throws(() => folder.remove(), /not the database the harness's own processes wrote/);
+  assert.equal(existsSync(folder.dbPath), true, 'the stranger\'s file is kept');
 }));
 
 test('KBT-LH3-S8: withFixtures runs every cleanup, last first, after a failed body and after a failed cleanup, and reports the first failure', async () => {

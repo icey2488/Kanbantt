@@ -1,4 +1,6 @@
+import { rmSync } from 'node:fs';
 import process from 'node:process';
+import { identityAt } from './parity-scratch-folder.js';
 
 /** Test support for the parity harness's lifecycle tests. */
 
@@ -23,4 +25,37 @@ export async function withFixtures(body) {
 /** Whether a PID is alive (signal 0 only checks; it never signals). */
 export function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+/** Deletes `dir` only if it is still the folder with `identity`, never on its name alone
+ *  (KBT-SG1-S1). For a folder no process uses any more; an absent one is fine. */
+export function removeSameFolder(dir, identity) {
+  const now = identityAt(dir);
+  if (now === null) return;
+  if (now !== identity) throw new Error(`the scratch folder is kept: ${dir} is not the folder the harness created`);
+  rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+}
+
+/** The teardown of one scratch spine (KBT-SG1-S1). `stop` is the target's stop() or a failed
+ *  start's cleanup(): it deletes the folder itself, after the group is confirmed empty. If it
+ *  fails, this fails and the folder stays.
+ *
+ *  `unknownGroup` is only for a test that makes its group `unknown` on purpose: no stop can
+ *  succeed there, because nothing can count the group any more. Then every process in
+ *  `pids()` must be gone within `goneMs` before the folder is deleted here. */
+export async function endScratch({ dbDir, dbDirIdentity, stop, pids }, { unknownGroup = false, goneMs = 10_000 } = {}) {
+  try {
+    await stop();
+    return;
+  } catch (e) {
+    if (!unknownGroup || !/unknown for good/.test(e.message)) throw e;
+  }
+  const deadline = Date.now() + goneMs;
+  for (;;) {
+    const left = pids().filter(alive);
+    if (left.length === 0) break;
+    if (Date.now() > deadline) throw new Error(`the scratch folder is kept: ${dbDir}: still alive: pid ${left.join(', ')}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  removeSameFolder(dbDir, dbDirIdentity);
 }
