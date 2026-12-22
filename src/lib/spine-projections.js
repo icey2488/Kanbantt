@@ -1,11 +1,11 @@
 /**
  * Spine boundary PROJECTIONS — pure read-boundary functions, nothing stored.
  *
- * Per claunker-spine-schema-ratified.md "two-projection state boundary". Two
+ * Per the ratified spine schema document, "two-projection state boundary". Two
  * pure mappings, both adapting at a boundary (the MCP spec's "task-semantic
  * servers adapt at the boundary" rule applied at both ends):
  *
- *   PART B — INGEST  (Hermes → spine):   hermes_state → Task.state
+ *   PART B — INGEST  (orchestrator → spine): hermes_state → Task.state
  *   PART C — RENDER  (spine → Kanbantt): Task.state  → reserved column
  *
  * The column is NEVER stored — storing it would create the two-sources-of-truth
@@ -22,7 +22,7 @@ import { projectTask } from './spine-mi3-restoration.js';
 import { SpineError } from './spine-entities.js';
 
 /* ====================================================================== */
-/* PART B — INGEST projection (Hermes → spine Task.state)                  */
+/* PART B — INGEST projection (orchestrator → spine Task.state)            */
 /* ---------------------------------------------------------------------- */
 /* The many-to-one rows are NOT dumb string swaps — they derive from        */
 /* spine-side fields the spine already holds (write-once tier; presence of   */
@@ -30,7 +30,7 @@ import { SpineError } from './spine-entities.js';
 /* ====================================================================== */
 
 /**
- * Map a Hermes orchestration state to the canonical spine Task.state.
+ * Map an orchestrator state to the canonical spine Task.state.
  * @param hermesState  one of ready|claimed|running|blocked|done
  * @param task         the spine Task (read for `tier` on the ready/claimed row)
  * @param artifactsForTask  the Task's Artifacts (read for a kind:delivery receipt
@@ -52,7 +52,7 @@ export function ingestState(hermesState, task, artifactsForTask = []) {
         ? 'delivered'
         : 'judged';
     default:
-      throw new SpineError('unknown_hermes_state', `no spine ingest mapping for Hermes state ${JSON.stringify(hermesState)}`, { hermesState });
+      throw new SpineError('unknown_hermes_state', `no spine ingest mapping for orchestrator state ${JSON.stringify(hermesState)}`, { hermesState });
   }
 }
 

@@ -54,9 +54,9 @@ const payloadOf = (r) => (r.structuredContent ?? JSON.parse(r.content[0].text));
 /* ================================================================== */
 
 test('connect → initialize + tools/list; server name and capabilities from advertised tools', async () => {
-  const { provider, harness } = await connected();
+  const { provider, harness } = await connected({ name: 'Reference Spine' });
   const { server, capabilities } = provider.getCapabilities();
-  assert.equal(server.name, 'Claunker');
+  assert.equal(server.name, 'Reference Spine');
   assert.equal(server.schema_version, 1);
   assert.deepEqual(capabilities, {
     projects: true, tasks: true,
@@ -828,7 +828,7 @@ test('cardUpdate effort/impact null: explicit null round-trips (unset sentinel);
 
 const TWO_PROJECTS = [
   { id: 'p2', name: 'Dispatch Log', created_at: '2026-02-01T00:00:00Z' },
-  { id: 'p1', name: 'Claunker First Light', created_at: '2026-01-01T00:00:00Z' },
+  { id: 'p1', name: 'Sample First Light', created_at: '2026-01-01T00:00:00Z' },
   { id: 'p3', name: 'Retired', created_at: '2026-03-01T00:00:00Z', deleted_at: '2026-04-01T00:00:00Z' },
 ];
 
@@ -839,7 +839,7 @@ test('projectList: live projects only, server (created_at, id) order preserved, 
   // The tombstoned fixture entry is omitted; the harness serves (created_at, id)
   // ascending and the provider preserves that order verbatim (never re-sorts).
   assert.deepEqual(projects, [
-    { id: 'p1', name: 'Claunker First Light', created_at: '2026-01-01T00:00:00Z' },
+    { id: 'p1', name: 'Sample First Light', created_at: '2026-01-01T00:00:00Z' },
     { id: 'p2', name: 'Dispatch Log', created_at: '2026-02-01T00:00:00Z' },
   ]);
   await provider.disconnect();

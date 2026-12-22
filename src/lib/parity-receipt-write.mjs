@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { writeReceipt } from './parity-receipt.js';
-import { identityBlock } from './parity-identity.js';
+import { identityBlock, defaultSpineRepoPath } from './parity-identity.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..', '..');
@@ -34,7 +34,7 @@ if (run.status !== 0) {
   process.exit(run.status || 1);
 }
 
-const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH || 'C:\\Users\\Raide\\code\\claunker-hermes';
+const hermesRepoPath = defaultSpineRepoPath();
 const { board, spine } = identityBlock({ boardRepoPath: repoRoot, hermesRepoPath });
 
 const receipt = writeReceipt({

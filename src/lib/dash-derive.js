@@ -125,7 +125,7 @@ const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 // identities, then the whole row. Grouping and the "latest" pick run in this
 // order, so the same rows in any input order give the same result.
 function rowOrder(r) {
-  let whole = '';
+  let whole;
   try { whole = JSON.stringify(r) ?? ''; } catch { whole = ''; }
   return [String(r.id ?? ''), cardIdentity(r) || '', sourceIdentities(r).join('\n'), whole];
 }

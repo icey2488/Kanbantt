@@ -269,6 +269,8 @@ async function launchSpineProcess({ resolvedPython, hermesRepoPath, host, port, 
   if (host !== '127.0.0.1') throw new Error(`spine-unavailable: refusing a non-loopback host ${host}`);
   const child = spawn(resolvedPython, ['-m', 'spine_server.server'], {
     cwd: hermesRepoPath,
+    // These variable names are read by the spine server (a separate repository),
+    // so they are kept exactly as it expects them (risk register C10).
     env: {
       ...process.env,
       // Read-only use of the spine checkout: no __pycache__ written into it.

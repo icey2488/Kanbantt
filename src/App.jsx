@@ -1691,7 +1691,7 @@ function BoardView({ tasks, tags, columns, onTaskClick, onMove, onQuickAdd, read
               {/* Quick-add is a create. Local mode: every column. On a writable
                   spine it is HUMAN INTAKE — pinned to the intake column alone
                   (quickAddColumnId, the first served column: 'created' on the
-                  Claunker spine) so a board create can never enter mid-ladder,
+                  upstream spine) so a board create can never enter mid-ladder,
                   and carrying the project targeting the picker resolved. Distinct
                   from the readOnly drag gate above. */}
               {canCreate && (quickAddColumnId == null || col.id === quickAddColumnId) && (
@@ -3286,7 +3286,7 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
               {/* Description — the spec-conformant narrative BODY (spec v0.8.0). This is the
                   SAME `description` field the local editor's Notes textarea edits (reconciled,
                   not a parallel field); it is DISTINCT from Acceptance criteria below (the
-                  Claunker extension the judge / SG-1 framing pass read). */}
+                  upstream spine's extension the judge / SG-1 framing pass read). */}
               <label style={fieldLabel}>Description — the card's narrative body (markdown)</label>
               <textarea value={draft.description || ''}
                 onChange={(e) => setDraft({ ...draft, description: e.target.value })}
@@ -4615,6 +4615,8 @@ function SettingsModal({
   // window.location is the ONE honest source for the origin to whitelist + the https
   // detection (correct whether served from the deployed host, localhost:5173, or a fork).
   const origin = (typeof window !== 'undefined' && window.location && window.location.origin) || '';
+  // The variable name is read by the spine server (a separate repository), not by
+  // this app, so it is kept as the server expects it (risk register C10).
   const originEnvLine = `CLAUNKER_SPINE_ORIGIN=${origin}`;
   const pageIsHttps = typeof window !== 'undefined' && window.location && window.location.protocol === 'https:';
   // Contextual localhost hint: a DEPLOYED (https) page cannot reach a http://localhost
@@ -5977,7 +5979,7 @@ export default function App() {
   // least one live project to target.
   const mcpCanCreate = mcpWritable && (!mcpCanTargetProjects || !!(spineProjects && spineProjects.length));
   // HUMAN-INTAKE pinning: a board-side create enters the spine's intake column — the
-  // FIRST served column ('created' on the Claunker spine) — never an arbitrary rung.
+  // FIRST served column ('created' on the upstream spine) — never an arbitrary rung.
   const mcpIntakeColumnId = (mcpActive && spineModel && spineModel.columns.length) ? spineModel.columns[0].id : null;
   // Persistent-banner copy for a failed spine write. A stale write (code
   // 'conflict') and a deleted target get clearer lines; everything else carries

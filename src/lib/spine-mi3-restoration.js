@@ -20,8 +20,8 @@
  */
 
 /**
- * Rank over the SIX ratified spine lifecycle states (claunker-spine-schema-
- * ratified.md): created → tiered → dispatched → judged → delivered, with
+ * Rank over the SIX ratified spine lifecycle states (the ratified spine
+ * schema document): created → tiered → dispatched → judged → delivered, with
  * 'escalated' as the human branch (co-located at the dispatch branch-point).
  * Used for the non-blocked projection: when there is NO live Escalation, an
  * 'escalated' raw fork is treated as resolved and remapped to 'dispatched' (its

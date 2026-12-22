@@ -79,8 +79,8 @@ test('data_source:"local" with a url present still stays Local (wantsMcp false)'
 /* Reachable server → MCPProvider active, indicator, flags, board model */
 /* ================================================================== */
 
-test('reachable server → MCPProvider active, "MCP: Claunker", flags, polling, board model applied', async () => {
-  const harness = createMcpTestServer({ seed: oneCard });
+test('reachable server → MCPProvider active, "MCP: <server name>", flags, polling, board model applied', async () => {
+  const harness = createMcpTestServer({ seed: oneCard, name: 'Reference Spine' });
   const sched = manualScheduler();
   let model = null;
   const conn = createMcpConnection({
@@ -92,7 +92,7 @@ test('reachable server → MCPProvider active, "MCP: Claunker", flags, polling, 
   });
   const st = await conn.connect();
   assert.equal(st.provider, 'mcp');
-  assert.equal(st.indicator, 'MCP: Claunker');
+  assert.equal(st.indicator, 'MCP: Reference Spine');
   assert.equal(st.reconnecting, false);
   assert.deepEqual(st.featureFlags, { escalations: true, artifacts: true, columns: true, tags: true, realtime: false });
   assert.equal(conn.supportsRealtime(), false, 'realtime:false → board polls');
@@ -125,7 +125,7 @@ test('poll reflects a server-side move on the next tick (no manual refresh)', as
   await conn.connect(); // immediate first poll
   assert.equal(model.cards.find((c) => c.id === 'c1').column_id, 'todo', 'initial poll: card in todo');
 
-  // A server-side move (the Hermes-feed analog); the board does NOT call refresh.
+  // A server-side move (the orchestrator-feed analog); the board does NOT call refresh.
   const cur = harness.store.get('c1');
   harness.store.move('c1', { column_id: 'doing' }, { expected_version: cur.version });
 
@@ -176,7 +176,7 @@ test('unreachable server → enters retry loop (LOCAL_RETRYING, not one-shot Loc
 
 test('retry: manual retry after initial connect failure recovers when server comes up', async () => {
   let up = false;
-  const harness = createMcpTestServer({ seed: oneCard });
+  const harness = createMcpTestServer({ seed: oneCard, name: 'Reference Spine' });
   const makeProvider = () => (up
     ? createMCPProvider({ baseUrl: harness.url, fetchFn: harness.fetchFn })
     : { connect: async () => { throw Object.assign(new Error('ECONNREFUSED'), { code: 'unreachable' }); } });
@@ -193,7 +193,7 @@ test('retry: manual retry after initial connect failure recovers when server com
   up = true;
   const recovered = await conn.retry();
   assert.equal(recovered.provider, 'mcp');
-  assert.equal(recovered.indicator, 'MCP: Claunker');
+  assert.equal(recovered.indicator, 'MCP: Reference Spine');
   assert.equal(recovered.reconnecting, false);
   conn.disconnect();
   await harness.close();
