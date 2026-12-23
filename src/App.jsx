@@ -44,6 +44,7 @@ import { formatModelLabel, provenanceChipTreatment } from './lib/model-label.js'
 import { THEMES, F, ThemeContext, useTheme, useNarrow } from './theme.js';
 import { restoreView } from './lib/views.js';
 import { parseDashHash, clearDashHash } from './lib/dash-links.js';
+import { trackLocalEdits } from './lib/local-edit.js';
 import { tagCatalogNotice, visibleBoardCardIds, isCardArchiveVisible, moreLabel } from './lib/spine-tag-read-status.js';
 
 /* global __APP_VERSION__, __GIT_COMMIT__ */
@@ -5522,10 +5523,6 @@ export default function App() {
   // The active MCP connection (provider + pollNow), captured so the escalation-resolve
   // handler can reach the provider without re-deriving it. Set in the connection effect.
   const spineConnRef = useRef(null);
-  // Tracks whether the user made local card mutations during an initial-load retry loop.
-  // Prevents auto-switching to MCP (which would clobber in-progress local work) when
-  // a background retry succeeds. Reset on each new connection attempt.
-  const localEditedRef = useRef(false);
   // In-memory Bearer token (spec Auth v1: "Token held in memory by default"). Set by
   // handleSpineConnect when remember_token is false; null on page load so only a
   // remembered (persisted) token auto-connects on reload. Cleared on disconnect.
@@ -5783,7 +5780,6 @@ export default function App() {
         // authority over archived cards requires an include_archived:true fetch —
         // which the poll runs exactly when "Show archived" is on (the ref-backed
         // getter below, re-read every tick).
-        localEditedRef.current = false; // reset per-connection local-edit tracking
         conn = createMcpConnectionFromConfig({
           config,
           // Auth v1: in-memory token (remember_token: false) passed explicitly; null on
@@ -5798,12 +5794,10 @@ export default function App() {
           // Mid-session reconnecting: provider stays 'mcp', keep last-known spineModel.
           // Initial-load failure/retrying: provider is 'local', clear to avoid stale data.
           if (st.provider !== 'mcp') setSpineModel(null);
-          // Auto-switch on initial-load recovery — but ONLY if no local edits were made
-          // (prevents clobbering in-progress local work). If local edits exist, we let the
-          // "server reachable — switch?" affordance (rendered below) handle it explicitly.
-          if (st.serverReachable && !localEditedRef.current) {
-            conn.switchToMcp({ automatic: true }).catch(() => {});
-          }
+          // Auto-switch on initial-load recovery. The connection declines it after a local
+          // edit (KBT-TS1-S1); the "server reachable — switch?" affordance (rendered below)
+          // then lets the user decide.
+          if (st.serverReachable) conn.switchToMcp({ automatic: true }).catch(() => {});
         });
         conn.connect();
       })
@@ -5882,7 +5876,6 @@ export default function App() {
   // Accept the pending initial-load MCP switch (user clicked the "switch?" affordance
   // after local edits prevented the auto-switch).
   const handleSpineSwitchToMcp = () => {
-    localEditedRef.current = false;
     spineConnRef.current?.switchToMcp?.().catch(() => {});
   };
   const handleResolveCollision = async (choice) => {
@@ -5913,16 +5906,13 @@ export default function App() {
   };
   /* ---- mutation plumbing ------------------------------------------------ */
   const surface = (msg) => setNotice(msg);
-  // Mark that the user made a local card mutation while the initial-load retry loop
-  // is active. Prevents auto-switching to MCP when a background retry succeeds —
-  // no rug-pulls while the user has in-progress local work.
-  const markLocalEdited = () => {
-    if (spineState && spineState.provider === 'local' && spineState.reconnecting) {
-      localEditedRef.current = true;
-    }
-    // Always report it: the controller stops an automatic switch that is running (KBT-LH1-S4).
-    spineConnRef.current?.notifyLocalEdited?.();
-  };
+  // Wraps EVERY handler that writes to the card store: an edit that changed the store is
+  // reported to the connection, which prevents or stops an automatic switch to MCP
+  // (KBT-LH1-S4, KBT-TS1-S2/S3) — no rug-pulls while the user has in-progress local work.
+  const localWrite = trackLocalEdits(
+    () => store.snapshot(),
+    () => spineConnRef.current?.notifyLocalEdited?.(),
+  );
   // TRANSIENT variant — the SAME banner slot/component as surface() (one notice
   // surface, two dismissal policies; no new component), auto-dismissing after ~4s.
   // Success-class messages only (the bulk/auto sweep's "Archived N of N."); anything
@@ -6471,10 +6461,9 @@ export default function App() {
   // ── Public write handlers — the split-brain routing (Pass 2b STEP f) ─────
   // Each branches on mode: mcpWritable → provider write-through; mcpActive but
   // read-only → blocked (the mirror stays read-only); else local → the card store.
-  const saveTask = (task) => {
+  const saveTask = localWrite((task) => {
     if (mcpWritable) { saveTaskMcp(task); return; }
     if (mcpActive) { surface(READONLY_MSG); return; }
-    markLocalEdited();
     if (!task.title.trim()) return;
     if (isNew) {
       const { id, status, ...rest } = task; // drop the 'new' placeholder id + status alias
@@ -6500,12 +6489,11 @@ export default function App() {
       });
     }
     setEditing(null);
-  };
+  });
 
-  const deleteTask = (id) => {
+  const deleteTask = localWrite((id) => {
     if (mcpWritable) { deleteTaskMcp(id); return; }
     if (mcpActive) { surface(READONLY_MSG); return; }
-    markLocalEdited();
     withConflict(() => {
       const cur = store.get(id);
       if (!cur) return;
@@ -6513,7 +6501,7 @@ export default function App() {
       store.delete(id, { expected_version: cur.version });
     });
     setEditing(null);
-  };
+  });
 
   // The ONE permitted mutation in MCP mode: resolve an escalation (operator approve/
   // deny). Distinct from the board's card-writes — those are gated OFF on a read-only
@@ -6547,25 +6535,23 @@ export default function App() {
   // intake, project-targeted); read-only mirror → blocked; local unchanged. The
   // modal "New task" stays LOCAL-ONLY (Header canCreate) — in MCP mode intake is
   // the title-only quick-add on the intake column, nothing richer.
-  const quickAdd = (colId, title, projectId) => {
+  const quickAdd = localWrite((colId, title, projectId) => {
     if (mcpWritable) { createTaskMcp(colId, title, projectId); return; }
     if (mcpActive) { surface(READONLY_MSG); return; }
-    markLocalEdited();
     const t = new Date();
     store.create({
       title, description: '', column_id: colId,
       startDate: iso(t), dueDate: iso(addDays(t, 3)),
       priority: 'med', tags: [], checklist: [],
     });
-  };
+  });
 
   // Drag-and-drop. Mint the order from the drop neighbors (computeDropOrder handles
   // the null-neighbor cases: empty column, drop-before-first, append-to-end) then
   // route by mode — the destination is the only thing that changes (Pass 2b STEP b).
-  const moveTask = (draggedId, target) => {
+  const moveTask = localWrite((draggedId, target) => {
     if (mcpWritable) { moveTaskMcp(draggedId, target); return; }
     if (mcpActive) { surface(READONLY_MSG); return; }
-    markLocalEdited();
     withConflict(() => {
       const dragged = store.get(draggedId);
       if (!dragged || dragged.deleted_at) { surface('That card was deleted'); return; }
@@ -6573,7 +6559,7 @@ export default function App() {
       if (!computed) return;
       store.move(draggedId, { column_id: computed.columnId, order: computed.order }, { expected_version: dragged.version });
     });
-  };
+  });
 
   /* ---- board config (columns + tags) via the store --------------------- */
   // Every board-config mutation routes through a card-store method that owns the
@@ -6581,24 +6567,24 @@ export default function App() {
   // delete). The app no longer computes replacement columns/tags arrays itself;
   // it only mints ids and picks the next accent/hue (UI palette concerns) before
   // handing the change to the store.
-  const createTag = (tag) => {
+  const createTag = localWrite((tag) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     store.tagCreate(tag);
-  };
+  });
 
-  const addColumn = (label) => {
+  const addColumn = localWrite((label) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     const trimmed = label.trim();
     if (!trimmed) return;
     const id = `col-${uid('').slice(2, 8)}`;
     const accentKey = COLUMN_ACCENTS[columns.length % COLUMN_ACCENTS.length];
     store.columnCreate({ id, label: trimmed, accentKey });
-  };
-  const renameColumn = (id, label) => {
+  });
+  const renameColumn = localWrite((id, label) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     store.columnUpdate(id, { label });
-  };
-  const recolorColumn = (id, accentKey) => {
+  });
+  const recolorColumn = localWrite((id, accentKey) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     // Explicit accent from the palette picker; fall back to cycling when omitted.
     let next = accentKey;
@@ -6608,28 +6594,28 @@ export default function App() {
       next = COLUMN_ACCENTS[(idx + 1) % COLUMN_ACCENTS.length];
     }
     store.columnUpdate(id, { accentKey: next });
-  };
-  const reorderColumn = (id, direction) => {
+  });
+  const reorderColumn = localWrite((id, direction) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     const idx = columns.findIndex((c) => c.id === id);
     const target = idx + direction;
     if (idx < 0 || target < 0 || target >= columns.length) return;
     store.columnReorder(id, target);
-  };
-  const deleteColumn = (id) => {
+  });
+  const deleteColumn = localWrite((id) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     // Guard mirrors the disabled delete control: the last column can't be deleted,
     // and we never call with a null destination. The store moves orphaned cards.
     if (columns.length <= 1) return;
     const fallback = columns.find((c) => c.id !== id).id;
     store.columnDelete(id, fallback);
-  };
+  });
 
-  const renameTag = (id, name) => {
+  const renameTag = localWrite((id, name) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     store.tagUpdate(id, { name });
-  };
-  const recolorTag = (id, color) => {
+  });
+  const recolorTag = localWrite((id, color) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     // Explicit hue from the palette picker; fall back to cycling when omitted.
     let next = color;
@@ -6639,21 +6625,21 @@ export default function App() {
       next = TAG_COLOR_CYCLE[(idx + 1) % TAG_COLOR_CYCLE.length];
     }
     store.tagUpdate(id, { color: next });
-  };
-  const deleteTag = (id) => {
+  });
+  const deleteTag = localWrite((id) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     store.tagDelete(id); // store strips refs (live + tombstoned)
-  };
-  const addTag = (name) => {
+  });
+  const addTag = localWrite((name) => {
     if (mcpActive) { surface(READONLY_MSG); return; }
     const trimmed = name.trim();
     if (!trimmed) return;
     const id = `tag-${uid('').slice(2, 8)}`;
     const color = TAG_COLOR_CYCLE[tags.length % TAG_COLOR_CYCLE.length];
     store.tagCreate({ id, name: trimmed, color });
-  };
+  });
 
-  const classifyTask = (taskId, update) => {
+  const classifyTask = localWrite((taskId, update) => {
     if (mcpWritable) { classifyTaskMcp(taskId, update); return; }
     if (mcpActive) { surface(READONLY_MSG); return; }
     withConflict(() => {
@@ -6664,7 +6650,7 @@ export default function App() {
       if ('impact' in update) patch.impact = update.impact ?? null;
       store.update(taskId, patch, { expected_version: cur.version });
     });
-  };
+  });
 
   // Apply filters over the active board source (local store, or the live spine
   // model while MCP is active). This memo is the ONE filtering seam every view
