@@ -29,7 +29,9 @@ export { PROTECTED_ROOTS_ENV, protectedRoots, assertScratchDbPath } from './pari
 export const LIVE_SPINE_PORT = 8848;
 
 const HOST = '127.0.0.1';
-const PORT_FREE_MS = 10_000;
+/** How long a stop waits for the port to be free. Its last look at the listener table may
+ *  start just before this runs out, and then take HELPER_LIMITS.queryMs more. */
+export const PORT_FREE_MS = 10_000;
 const SEED_MS = 60_000;
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));

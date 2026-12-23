@@ -28,13 +28,32 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 
 import { createMcpConnection } from './mcp-connection.js';
 import { createMCPProvider } from './spine-mcp-provider.js';
-import { spawnRealSpine, LIVE_SPINE_PORT, PROTECTED_ROOTS_ENV, protectedRoots } from './parity-lifecycle.js';
+import { HELPER_LIMITS } from './parity-job-group.js';
+import { spawnRealSpine, LIVE_SPINE_PORT, PORT_FREE_MS, PROTECTED_ROOTS_ENV, protectedRoots } from './parity-lifecycle.js';
 
 const POLL_MS = 200;
 const PING_MS = 3000;
 const BACKOFF_FAST_MS = 100;
 const WAIT_MS = 20_000;
 const TEST_TIMEOUT_MS = 90_000;
+
+/** The limits of the harness that a slow stop runs through, one after another, while its
+ *  helper keeps answering (KBT-SG1-S3). */
+const STOP_LIMITS_MS = [
+  HELPER_LIMITS.stopReplyMs, // the helper answers that the group is empty
+  PORT_FREE_MS, // the port is seen free
+  HELPER_LIMITS.queryMs, // the last look at the listener table overruns that
+  HELPER_LIMITS.helperExitMs, // the helper exits once its stdin closes
+  HELPER_LIMITS.helperExitMs, // or else after the kill
+].reduce((a, b) => a + b);
+
+/** The handshake/first-poll timeout of the test that stops the spine INSIDE the first poll:
+ *  derived from those limits, so it stays above them when they change. The margin is for the
+ *  poll itself, which fails on the dead port only after the stop. */
+const FIRST_POLL_PING_MS = STOP_LIMITS_MS + 5000;
+/** That test's own limit: its wait for the attempt to end (FIRST_POLL_PING_MS + WAIT_MS), and
+ *  the 43 s that TEST_TIMEOUT_MS left for the rest when the first-poll timeout was 27 s. */
+const FIRST_POLL_TEST_TIMEOUT_MS = FIRST_POLL_PING_MS + WAIT_MS + 43_000;
 
 const hermesRepoPath = process.env.CLAUNKER_SPINE_REPO_PATH;
 
@@ -212,20 +231,25 @@ test('KBT-LH1 part B: the scratch guard refuses the live port and a non-temporar
   }
 });
 
-test('KBT-LH3-S4: the test scheduler runs a long first-poll timeout at the length it states and shortens only backoffs (no Spine needed)', async () => {
-  const h = harness({ url: 'http://127.0.0.1:1/mcp', token: 'unused' }, { pingMs: 27_000 }); // never connects
+test('KBT-SG1-S3: the first-poll timeout is above the sum of the limits a slow stop runs through (no Spine needed)', (t) => {
+  t.diagnostic(`first-poll timeout ${FIRST_POLL_PING_MS} ms, stop limits ${STOP_LIMITS_MS} ms`);
+  assert.ok(FIRST_POLL_PING_MS > STOP_LIMITS_MS, `the first-poll timeout (${FIRST_POLL_PING_MS} ms) must be above the stop limits (${STOP_LIMITS_MS} ms)`);
+});
+
+test('KBT-LH3-S4: the test scheduler runs the first-poll timeout at its full length, longer than a slow stop, and shortens every backoff, however close to it (no Spine needed)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness({ url: 'http://127.0.0.1:1/mcp', token: 'unused' }, { pingMs: FIRST_POLL_PING_MS }); // never connects
   const ran = [];
-  const ping = h.schedule(() => ran.push('first-poll timeout'), 27_000);
-  const backoff = h.schedule(() => ran.push('backoff'), 29_500);
-  try {
-    await new Promise((r) => setTimeout(r, BACKOFF_FAST_MS * 5));
-    assert.deepEqual(ran, ['backoff']);
-    assert.equal(h.timers.pingTimeouts, 0);
-  } finally {
-    h.cancel(ping);
-    h.cancel(backoff);
-    h.conn.disconnect();
-  }
+  h.schedule(() => ran.push('first-poll timeout'), FIRST_POLL_PING_MS);
+  const backoffs = [FIRST_POLL_PING_MS - 0.5, FIRST_POLL_PING_MS + 0.5, 4000, 29_500, 61_000];
+  for (const ms of backoffs) h.schedule(() => ran.push(ms), ms);
+  t.mock.timers.tick(BACKOFF_FAST_MS);
+  assert.deepEqual(ran, backoffs, 'every backoff ran early, the first-poll timeout did not');
+  t.mock.timers.tick(STOP_LIMITS_MS - BACKOFF_FAST_MS);
+  assert.equal(h.timers.pingTimeouts, 0, `no first-poll timeout after ${STOP_LIMITS_MS} ms, the longest stop`);
+  t.mock.timers.tick(FIRST_POLL_PING_MS - STOP_LIMITS_MS);
+  assert.deepEqual([h.timers.pingTimeouts, ran.at(-1)], [1, 'first-poll timeout'], 'it runs at the length it states');
+  h.conn.disconnect();
 });
 
 test('KBT-LH1 part B: real Spine stopped mid-session → MCP reconnecting; restarted on the same scratch port → recovered with exactly one poll timer and a fresh snapshot from the same DB', { timeout: TEST_TIMEOUT_MS }, async (t) => {
@@ -298,7 +322,7 @@ test('KBT-LH1 part B: real Spine stopped mid-session → MCP reconnecting; resta
   }
 });
 
-test('KBT-LH1 part B: real Spine stops AGAIN during the first poll after the reconnect handshake → still reconnecting, candidate dropped; recovers on the next start', { timeout: TEST_TIMEOUT_MS }, async (t) => {
+test('KBT-LH1 part B: real Spine stops AGAIN during the first poll after the reconnect handshake → still reconnecting, candidate dropped; recovers on the next start', { timeout: FIRST_POLL_TEST_TIMEOUT_MS }, async (t) => {
   requireRepo();
   const real = await spawnRealSpine({ hermesRepoPath });
   let conn = null;
@@ -307,12 +331,10 @@ test('KBT-LH1 part B: real Spine stops AGAIN during the first poll after the rec
     t.diagnostic(`scratch spine on 127.0.0.1:${real.port} (live port ${LIVE_SPINE_PORT} refused), fresh temp DB`);
     const port = real.port;
     // The hook stops the spine INSIDE the first board_get, so the stop's own time counts
-    // against that call's timeout. A first-poll timeout above the harness's stop limits
-    // (5 s empty group + 10 s port free + 2 × 5 s helper exit) means the attempt always
-    // fails because the spine is gone, never because the timer won the race (KBT-LH2-S6/N4);
-    // the test asserts that no such timer ran out (KBT-LH3-S4). It lies between the
-    // controller's backoff steps, so the scheduler can tell them apart.
-    const FIRST_POLL_PING_MS = 27_000;
+    // against that call's timeout. FIRST_POLL_PING_MS is above the harness's stop limits, so
+    // the attempt fails because the spine is gone, not because the timer won the race
+    // (KBT-LH2-S6/N4); the test asserts that no such timer ran out (KBT-LH3-S4). The
+    // scheduler knows it by its exact value, so it need not lie between the backoff steps.
     const h = harness(real, { pingMs: FIRST_POLL_PING_MS });
     conn = h.conn;
     await silenced(async () => {
