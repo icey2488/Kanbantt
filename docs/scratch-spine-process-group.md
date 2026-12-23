@@ -129,6 +129,8 @@ The tests use a **stub checkout** in a temp folder: a tiny `spine_server` packag
 
 A test that makes its group `unknown` on purpose can never have a successful stop. It opts in with `unknownGroup: true`. Teardown then waits until every PID the stub recorded, every PID the harness spawned and every helper is gone, checks that the folder is still the one the harness created (volume and file ID, exposed as `dbDirIdentity`), and deletes it. If either cannot be confirmed, the folder stays and the test fails. The folder is checked again before every delete try (KBT-SG2-S1). Only the two "helper lost" tests of 4.2 opt in.
 
+**Tests with sessions (KBT-TC-1).** The boundary, coverage, manifest and probe tests end their targets with `endTargets` in the same file: every session close is attempted, then every target is stopped, whatever failed before, and the first failure is thrown. A target that was never started is left out. The body's own error is still reported first.
+
 ### 4.1 Named tests
 
 **`KBT-LH3-S1: a restart that fails with its child still alive stays tracked, and stop() ends it before deleting the folder`.** Start, `stopKeepDb()`, then restart with the stub told to run but never listen. Once its PID is recorded, point `SystemRoot` at an empty folder so `taskkill` cannot be found. On 581cc42 the restart fails, the child survives, and `stop()` succeeds and deletes the folder while that PID is alive. On the new code the failed restart's own cleanup already ends the child; the first tracking test in 4.2 covers a child that survives it.

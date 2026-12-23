@@ -31,7 +31,7 @@ import process from 'node:process';
 import { HELPER_SCRIPT, JobGroup } from './parity-job-group.js';
 import { spawnRealSpine, verifySpineIdentity, PROTECTED_ROOTS_ENV } from './parity-lifecycle.js';
 import { ScratchFolder, identityAt } from './parity-scratch-folder.js';
-import { alive, endScratch, removeSameFolder, removeTree, withFixtures } from './parity-test-fixtures.js';
+import { alive, endScratch, endTargets, removeSameFolder, removeTree, withFixtures } from './parity-test-fixtures.js';
 
 const TIMEOUT_MS = 90_000;
 const WINDOWS_ONLY = process.platform === 'win32' ? false : 'Windows job objects only';
@@ -1030,6 +1030,34 @@ test('KBT-LH3-S8: withFixtures runs every cleanup, last first, after a failed bo
   }), /^Error: body$/);
   assert.deepEqual(ran, ['third', 'second', 'first']);
   await assert.rejects(withFixtures((defer) => { defer(() => { throw new Error('only a cleanup'); }); }), /^Error: only a cleanup$/);
+});
+
+test('KBT-TC-1: a failed session close still stops Spine and fails the cleanup', async (t) => {
+  const all = ['close real', 'close mock', 'stop real', 'stop mock'];
+  const bodyError = new Error('the body failed');
+  // [case, the steps that fail, was the real target started, the body's error, expected calls, expected error]
+  const cases = [
+    ['the real close fails', ['close real'], true, null, all, 'close real'],
+    ['the mock close fails', ['close mock'], true, null, all, 'close mock'],
+    ['every step fails', all, true, null, all, 'close real'],
+    ['the body failed first', ['close real', 'stop real'], true, bodyError, all, bodyError.message],
+    ['Spine was never started', ['close mock'], false, null, ['close mock', 'stop mock'], 'close mock'],
+    ['nothing fails', [], true, null, all, null],
+  ];
+  const wrong = [];
+  for (const [name, failing, started, body, expectedCalls, expectedError] of cases) {
+    const calls = [];
+    const step = (what) => async () => { calls.push(what); if (failing.includes(what)) throw new Error(what); };
+    const real = started ? { kind: 'real', close: step('close real'), stop: step('stop real') } : undefined;
+    const mock = { kind: 'mock', close: step('close mock'), _server: { close: step('stop mock') } };
+    const error = await withFixtures((defer) => {
+      defer(() => endTargets([real, mock], (target) => target.close()));
+      if (body) throw body;
+    }).then(() => null, (e) => e.message);
+    t.diagnostic(`${name}: calls: ${calls.join(', ')}; the test: ${error ?? 'passed'}`);
+    try { assert.deepEqual({ calls, error }, { calls: expectedCalls, error: expectedError }, name); } catch (e) { wrong.push(e); }
+  }
+  if (wrong.length) throw wrong[0];
 });
 
 /* ---------------- overlapping calls (section 2.3) and bystanders ---------------- */

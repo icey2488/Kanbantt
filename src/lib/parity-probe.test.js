@@ -14,8 +14,9 @@ import assert from 'node:assert/strict';
 import { diffStepResults } from './parity-differ.js';
 import { assertParity, assertSelfConsistent } from './parity-assertions.js';
 import { MASK_INVENTORY, SERVER_MINTED_TIMESTAMP_KEYS } from './parity-mask.js';
-import { spawnRealSpine, createMockTarget, stopMockTarget } from './parity-lifecycle.js';
-import { sendWireStep, closeSession } from './parity-wire-step.js';
+import { spawnRealSpine, createMockTarget } from './parity-lifecycle.js';
+import { endTargets, withFixtures } from './parity-test-fixtures.js';
+import { sendWireStep } from './parity-wire-step.js';
 import { identityBlock, defaultSpineRepoPath } from './parity-identity.js';
 import { PARITY_REGISTER, getStaleEntries, printRegisterReport } from './parity-register.js';
 
@@ -262,23 +263,19 @@ test('T10d: a genuine mask-format violation on a server-minted key still reds �
  * Task-state columns — a genuine, currently-expected divergence (see build
  * report) this asserts the engine actually catches. ── */
 
-test('harness smoke: spawn real spine + mock target, board_get parity reds on the current real divergence', async () => {
+test('harness smoke: spawn real spine + mock target, board_get parity reds on the current real divergence', () => withFixtures(async (defer) => {
   const hermesRepoPath = defaultSpineRepoPath();
-  const real = await spawnRealSpine({ hermesRepoPath });
-  const mock = createMockTarget();
-  try {
-    const realResult = await sendWireStep(real, 'board_get', {});
-    const mockResult = await sendWireStep(mock, 'board_get', {});
-    assert.equal(realResult.status, 200);
-    assert.equal(mockResult.status, 200);
-    assert.throws(() => assertParity('board_get', mockResult, realResult));
-  } finally {
-    await closeSession(real);
-    await closeSession(mock);
-    await real.stop();
-    await stopMockTarget(mock);
-  }
-});
+  let real;
+  let mock;
+  defer(() => endTargets([real, mock]));
+  real = await spawnRealSpine({ hermesRepoPath });
+  mock = createMockTarget();
+  const realResult = await sendWireStep(real, 'board_get', {});
+  const mockResult = await sendWireStep(mock, 'board_get', {});
+  assert.equal(realResult.status, 200);
+  assert.equal(mockResult.status, 200);
+  assert.throws(() => assertParity('board_get', mockResult, realResult));
+}));
 
 test('identityBlock reports a sha + dirty flag for both repos', () => {
   const hermesRepoPath = defaultSpineRepoPath();

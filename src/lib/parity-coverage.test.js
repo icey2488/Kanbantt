@@ -30,10 +30,11 @@
  *
  * Run:  node --test src/lib/parity-coverage.test.js
  */
-import { test, after } from 'node:test';
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { spawnRealSpine, createMockTarget, stopMockTarget } from './parity-lifecycle.js';
+import { endTargets } from './parity-test-fixtures.js';
 import { sendWireStep, closeSession } from './parity-wire-step.js';
 import { assertParity, assertSelfConsistent } from './parity-assertions.js';
 import { defaultSpineRepoPath } from './parity-identity.js';
@@ -41,17 +42,18 @@ import { defaultSpineRepoPath } from './parity-identity.js';
 const hermesRepoPath = defaultSpineRepoPath();
 const MOCK_PROJECT = { id: '22222222-2222-4222-8222-222222222222', name: 'probe-fixture', created_at: '2026-01-01T00:00:00.000Z' };
 
-const real = await spawnRealSpine({ hermesRepoPath, seedProjects: ['probe-fixture'] });
-const mock = createMockTarget({ projects: [MOCK_PROJECT] });
-const projA = real.seededProjects[0].id;
 const projB = MOCK_PROJECT.id;
+let real;
+let mock;
+let projA;
 
-after(async () => {
-  await closeSession(real);
-  await closeSession(mock);
-  await real.stop();
-  await stopMockTarget(mock);
+// In a hook, not at the top level: after() then runs even when this setup fails (KBT-TC-1).
+before(async () => {
+  real = await spawnRealSpine({ hermesRepoPath, seedProjects: ['probe-fixture'] });
+  mock = createMockTarget({ projects: [MOCK_PROJECT] });
+  projA = real.seededProjects[0].id;
 });
+after(() => endTargets([real, mock]));
 
 let idCounter = 0;
 /** A fresh v4-shaped, mask-valid id per case — client-minted (spec-legal) and
