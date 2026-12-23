@@ -119,6 +119,7 @@ function testServer({ canWrite = true, up = true, caps = {} } = {}) {
   const s = {
     cards: new Map([['L1', liveCard('L1', 'Live one')], ['L2', liveCard('L2', 'Live two')]]),
     writes: [], down: up ? null : 'unreachable', gate: null, hold: null, failWrite: null, edits: 0,
+    polls: 0, refuseArchive: true,
   };
   const guarded = (hooks, fn) => async (...args) => {
     if (s.down) { const e = failure(s.down, `server ${s.down}`); hooks.onFatal?.(e); throw e; }
@@ -133,6 +134,11 @@ function testServer({ canWrite = true, up = true, caps = {} } = {}) {
     if (cur.version !== expected_version) throw failure('conflict', 'version conflict', { current: { ...cur } });
     return apply(cur, patch);
   });
+  const change = (cur, patch) => {
+    const next = { ...cur, ...patch, version: cur.version + 1 };
+    s.cards.set(cur.id, next);
+    return { ...next };
+  };
   s.makeProvider = (hooks) => ({
     connect: async () => {
       await s.gate?.promise;
@@ -140,15 +146,25 @@ function testServer({ canWrite = true, up = true, caps = {} } = {}) {
       return { server: { name: 'Test server' }, capabilities: { canWrite, ...caps } };
     },
     disconnect() {},
-    getBoard: guarded(hooks, () => ({ board: { columns: LIVE_COLUMNS, tags: ['live-tag'] } })),
-    list: guarded(hooks, () => ({ cards: [...s.cards.values()].map((c) => ({ ...c })) })),
-    cardUpdate: write(hooks, 'update', (cur, patch) => {
-      const next = { ...cur, ...patch, version: cur.version + 1 };
-      s.cards.set(cur.id, next);
-      return { ...next };
-    }),
+    getBoard: guarded(hooks, () => { s.polls += 1; return { board: { columns: LIVE_COLUMNS, tags: ['live-tag'] } }; }),
+    list: guarded(hooks, ({ includeArchived } = {}) => ({
+      cards: [...s.cards.values()].filter((c) => includeArchived || !c.archived_at).map((c) => ({ ...c })),
+    })),
+    cardUpdate: write(hooks, 'update', change),
     cardDelete: write(hooks, 'delete', (cur) => { s.cards.delete(cur.id); return { ok: true }; }),
-    cardArchive: async () => { throw failure('escalation_unresolved', 'unresolved escalation'); },
+    cardArchive: async (id, expected_version) => {
+      if (s.refuseArchive) throw failure('escalation_unresolved', 'unresolved escalation');
+      return write(hooks, 'archive', (cur) => change(cur, { archived_at: '2026-01-02' }))(id, { expected_version });
+    },
+    cardUnarchive: (id, expected_version) => write(hooks, 'unarchive', (cur) => change(cur, { archived_at: null }))(id, { expected_version }),
+    cardRetier: (id, tier, expected_version, reason) => write(hooks, 'retier', (cur) => change(cur, { tier }))(id, { tier, reason, expected_version }),
+    escalationResolve: guarded(hooks, async (id, patch) => {
+      s.writes.push({ op: 'resolve', id, patch });
+      await s.hold?.promise;
+      if (s.failWrite) throw s.failWrite;
+      for (const c of s.cards.values()) if (c.badge?.id === id) c.badge = null;
+      return {};
+    }),
   });
   return s;
 }
@@ -160,30 +176,37 @@ const propsOf = (el) => el[Object.keys(el).find((k) => k.startsWith('__reactProp
 const plain = (el) => el.textContent.trim();
 const settle = () => React.act(async () => { for (let i = 0; i < 4; i += 1) await new Promise((r) => { setTimeout(r, 0); }); });
 
-/** The app with local cards `local`; with a `server`, also connecting to it. */
-async function mount({ local = ['Local one'], server = null } = {}) {
+const SERVER_URL = 'http://server.test/mcp';
+const OTHER_URL = 'http://other.test/mcp';
+
+/** The app (in StrictMode, as main.jsx mounts it) with local cards `local`; with a `server`,
+ *  also connecting to it. `other` is a second server, reached through Settings. */
+async function mount({ local = ['Local one'], server = null, other = null, config = {} } = {}) {
   data.clear();
   storageFull = false;
   store.load();
   store.tagCreate({ id: 'tag-local', name: 'local-tag', color: 'blue' });
   for (const title of local) store.create({ title, description: '', column_id: 'todo', priority: 'med', tags: [], checklist: [], startDate: '2026-01-01', dueDate: '2099-01-01' });
-  if (server) localStorage.setItem('kanbantt_config', JSON.stringify({ mcp: { url: 'http://server.test/mcp' } }));
+  if (server) localStorage.setItem('kanbantt_config', JSON.stringify({ ...config, mcp: { url: SERVER_URL } }));
   const timers = new Set();
   let conn = null;
+  let connections = 0;
   globalThis.connectToTestServer = (createMcpConnection, o) => {
+    connections += 1;
+    const target = o.config.mcp.url === OTHER_URL ? other : server;
     conn = createMcpConnection({
-      ...o, makeProvider: server.makeProvider,
+      ...o, makeProvider: target.makeProvider,
       schedule: (fn, ms) => { const t = { fn, ms }; timers.add(t); return t; },
       cancel: (t) => timers.delete(t),
     });
     const notify = conn.notifyLocalEdited;
-    conn.notifyLocalEdited = () => { server.edits += 1; notify(); };
+    conn.notifyLocalEdited = () => { target.edits += 1; notify(); };
     return conn;
   };
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
   mounted = async () => { await React.act(async () => root.unmount()); document.body.removeChild(container); };
-  await React.act(async () => root.render(React.createElement(App)));
+  await React.act(async () => root.render(React.createElement(React.StrictMode, null, React.createElement(App))));
   await settle();
 
   /** The open card's frame (its backdrop), or null. */
@@ -211,8 +234,30 @@ async function mount({ local = ['Local one'], server = null } = {}) {
     await React.act(async () => { propsOf(reachable(el)).onClick({ target: el, stopPropagation() {}, preventDefault() {} }); });
     await settle();
   };
+  /** An input by its placeholder, in the open card unless `within` says otherwise. */
+  const box = (placeholder, within = modal()) => all(within, (n) => propsOf(n).placeholder === placeholder)[0];
+  const typeInto = (el, value) => React.act(async () => { propsOf(reachable(el)).onChange({ target: { value } }); });
   return {
-    server, modal, button, field, click, conn: () => conn,
+    server, modal, button, field, click, box, typeInto, conn: () => conn, connections: () => connections,
+    /** Point the app at a server in Settings, as a user does; Settings is closed again. */
+    async connectTo(url, token = '') {
+      await click(all(container, (n) => propsOf(n).title === 'Settings')[0]);
+      await click(button('Connection', container));
+      await typeInto(box('http://localhost:8848/mcp', container), url);
+      await typeInto(box('optional — Bearer token', container), token);
+      await click(button('Save & reconnect', container) || button('Connect', container));
+      await settle();
+      const tab = button('Connection', container);
+      let frame = tab;
+      while (frame.style.position !== 'fixed') frame = frame.parentNode;
+      await click(frame); // its backdrop
+    },
+    /** Call the button's handler even if it is disabled: what a click that slips through does. */
+    async force(name) {
+      const el = button(name);
+      await React.act(async () => { propsOf(el).onClick({ target: el, stopPropagation() {}, preventDefault() {} }); });
+      await settle();
+    },
     shows: (text) => container.textContent.includes(text),
     /** The open card's title text; null when no card is open. */
     title: () => (modal() ? propsOf(field('Title')).value : null),
@@ -665,3 +710,681 @@ test('KBT-TS2-S3: a successful save closes the card, on Local and on live', asyn
   assert.equal(app.title(), null);
   assert.equal(server.cards.get('L1').title, 'Typed');
 });
+
+/* ================ KBT-OC1: what Save stores, and what it leaves alone ================ */
+
+const stale = (board) => `alert: This card changed on the ${board} board while it was open. Nothing was saved. Your text is still here; Save again to write it over the newer card.`;
+const ELSEWHERE = 'alert: The app is now connected to a different live board. Nothing was saved. Your text is still here.';
+const NO_COLUMN = 'alert: That column no longer exists on the local board. Nothing was saved. Your text is still here; pick another column under Status and save again.';
+
+/** Drive sync adopts a board on which someone else changed something. */
+const adopt = (edit) => React.act(async () => {
+  const blob = store.snapshot();
+  edit(blob, blob.cards[0]);
+  store.hydrate(blob);
+});
+const theirs = (more) => adopt((_blob, card) => Object.assign(card, more, { version: card.version + 1 }));
+const dropColumn = (id, to) => adopt((blob) => {
+  blob.columns = blob.columns.filter((c) => c.id !== id);
+  for (const c of blob.cards) if (c.column_id === id) c.column_id = to;
+});
+const dropTag = (id) => adopt((blob) => {
+  blob.tags = blob.tags.filter((t) => t.id !== id);
+  for (const c of blob.cards) c.tags = c.tags.filter((t) => t !== id);
+});
+const enter = (el) => React.act(async () => { propsOf(el).onKeyDown({ key: 'Enter' }); });
+const pressable = (app, text) => all(app.modal(), (n) => propsOf(n).onClick && plain(n).endsWith(text)).at(-1);
+const reloaded = () => { store.load(); return localCards(); };
+const ITEM = 'Add item, press Enter';
+
+/* ---------------- A: "saved" is true (KBT-OC1-S4) ---------------- */
+
+test('KBT-OC1-S4: Effort and Impact changed on an existing Local card are stored', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.type('Effort', 'high');
+  await app.type('Impact', 'low');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.deepEqual(reloaded().map((c) => [c.effort, c.impact]), [['high', 'low']]);
+  await app.open('Local one');
+  await app.type('Effort', '');
+  await app.press('Save');
+  assert.deepEqual(reloaded().map((c) => [c.effort, c.impact]), [[null, 'low']], 'cleared again');
+});
+
+test('KBT-OC1-S4: every field the Local form can edit is stored', async () => {
+  const app = await mount({ local: ['Local one', 'Local two'] });
+  await app.open('Local one');
+  const values = { Title: 'T', Notes: 'N', Start: '2026-02-01', Due: '2026-03-01', Status: 'done', Priority: 'high', Effort: 'med', Impact: 'high' };
+  for (const [label, value] of Object.entries(values)) await app.type(label, value);
+  await app.typeInto(app.box('Search cards to add…'), 'two');
+  await app.click(pressable(app, 'Local two'));
+  await app.click(pressable(app, 'local-tag'));
+  await app.typeInto(app.box(ITEM), 'an item');
+  await enter(app.box(ITEM));
+  await app.press('Save');
+  const [one, two] = ['T', 'Local two'].map((title) => reloaded().find((c) => c.title === title));
+  assert.deepEqual(
+    [one.description, one.startDate, one.dueDate, one.column_id, one.priority, one.effort, one.impact, one.depends_on, one.tags, one.checklist.map((i) => [i.text, i.done])],
+    ['N', '2026-02-01', '2026-03-01', 'done', 'high', 'med', 'high', [two.id], ['tag-local'], [['an item', false]]],
+  );
+});
+
+test('KBT-OC1-S4: every field the live form can edit is sent', async () => {
+  const { app, server } = await mountLive();
+  await app.open('Live one');
+  const values = { Title: 'T', Description: 'D', 'Acceptance criteria': 'A', Tier: 'tier-2', Due: '2026-03-01', Effort: 'med', Impact: 'high' };
+  for (const [label, value] of Object.entries(values)) await app.type(label, value);
+  await app.typeInto(app.box('Search cards to add…'), 'two');
+  await app.click(pressable(app, 'Live two'));
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.deepEqual(server.writes.map((w) => w.patch), [{
+    title: 'T', description: 'D', acceptance_criteria: 'A', tier: 'tier-2', due: '2026-03-01', effort: 'med', impact: 'high', depends_on: ['L2'],
+  }]);
+});
+
+test('KBT-OC1-S4: text still in the checklist box is stored by Save, once', async () => {
+  const { app, goLive } = await mountThenSwitch();
+  await app.open('Local one');
+  await goLive(); // so that the card stays open after a Save
+  await app.typeInto(app.box(ITEM), ' pending item ');
+  await app.press('Save');
+  const items = () => persisted()[0].checklist.map((i) => [i.text, i.done]);
+  assert.deepEqual(items(), [['pending item', false]]);
+  assert.equal(propsOf(app.box(ITEM)).value, '', 'the box is empty, as after Enter');
+  assert.equal(app.message(), SAVED_LOCAL);
+  await app.press('Save');
+  assert.deepEqual(items(), [['pending item', false]], 'not added again');
+});
+
+test('KBT-OC1-S4: checklist text whose Save fails is stored once by the next Save, which closes the card', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.type('Title', 'Typed');
+  await app.typeInto(app.box(ITEM), 'pending item');
+  storageFull = true;
+  await quietly(() => app.press('Save'));
+  stillOpen(app, 'Typed');
+  storageFull = false;
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.deepEqual(persisted()[0].checklist.map((i) => i.text), ['pending item']);
+});
+
+for (const blurFirst of [false, true]) {
+  test(`KBT-OC1-S4: text still in the tag box is stored by Save, once${blurFirst ? ', also when the box lost focus first' : ''}`, async () => {
+    const { app, goLive } = await mountThenSwitch();
+    await app.open('Local one');
+    await goLive();
+    await app.press('new');
+    await app.typeInto(app.box('tag name'), 'Fresh Tag');
+    if (blurFirst) await React.act(async () => { propsOf(app.box('tag name')).onBlur(); });
+    await app.press('Save');
+    const fresh = () => store.snapshot().tags.filter((t) => t.name === 'fresh-tag').map((t) => t.id);
+    assert.equal(fresh().length, 1);
+    assert.deepEqual(persisted()[0].tags, fresh());
+    await app.press('Save');
+    assert.equal(fresh().length, 1, 'not made again');
+    assert.deepEqual(persisted()[0].tags, fresh());
+  });
+}
+
+test('KBT-OC1-S4: tag text whose Save fails is kept, and the next Save makes that tag once', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.type('Title', 'Typed');
+  await app.press('new');
+  await app.typeInto(app.box('tag name'), 'fresh');
+  storageFull = true;
+  await quietly(() => app.press('Save'));
+  stillOpen(app, 'Typed');
+  storageFull = false;
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.equal(reloaded()[0].title, 'Typed');
+  const fresh = store.snapshot().tags.filter((t) => t.name === 'fresh').map((t) => t.id);
+  assert.equal(fresh.length, 1);
+  assert.deepEqual(persisted()[0].tags, fresh);
+});
+
+test('KBT-OC1-S4: a tag name corrected after a failed Save is the name that is stored', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.press('new');
+  await app.typeInto(app.box('tag name'), 'frehs');
+  storageFull = true;
+  await quietly(() => app.press('Save'));
+  storageFull = false;
+  await app.typeInto(app.box('tag name'), 'fresh');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  const [id] = persisted()[0].tags;
+  assert.deepEqual(store.snapshot().tags.filter((t) => t.id === id || /^fr/.test(t.name)).map((t) => t.name), ['fresh']);
+});
+
+const ESCALATION = { kind: 'escalation', id: 'E1', status: 'unresolved', reason: 'why', control_diff: null };
+const ALL_CAPS = { canRetier: true, canResolve: true, canArchive: true, canUnarchive: true };
+const governed = (id, title, more) => liveCard(id, title, { tier: 'tier-2', badge: { ...ESCALATION }, ...more });
+
+for (const [name, prepare, label] of [
+  ['re-tier reason', (app) => app.press('Unlock to re-tier'), 'Reason (required)'],
+  ['rationale', () => {}, 'Rationale'],
+]) {
+  test(`KBT-OC1-S4: a ${name} that Save does not send keeps the card open, and the card says so`, async () => {
+    const server = testServer({ caps: ALL_CAPS });
+    server.cards.set('L1', governed('L1', 'Live one'));
+    const app = await mount({ server });
+    await app.open('Live one');
+    await app.type('Title', 'Typed');
+    await prepare(app);
+    await app.type(label, 'Because of this');
+    await app.press('Save');
+    assert.equal(server.cards.get('L1').title, 'Typed', 'the save itself is done');
+    stillOpen(app, 'Typed');
+    assert.equal(propsOf(app.field(label)).value, 'Because of this');
+    assert.equal(app.message(), `status: Saved to the live board. The ${name} you typed was not sent.`);
+  });
+}
+
+/* ---------------- B: Save leaves other people's changes alone (KBT-OC1-S2) ---------------- */
+
+const THEIR_LIVE = { description: 'theirs', acceptance_criteria: 'theirs', effort: 'high', due: '2026-05-05', depends_on: ['L2'], version: 5 };
+
+test('KBT-OC1-S2: live fields changed by a poll while the card is open are left alone by Save', async () => {
+  const { app, server } = await mountLive();
+  await app.open('Live one');
+  await app.type('Title', 'Typed');
+  server.cards.set('L1', liveCard('L1', 'Live one', THEIR_LIVE));
+  await app.tick();
+  await app.press('Save');
+  assert.deepEqual(server.writes, [{ op: 'update', id: 'L1', patch: { title: 'Typed' }, expected_version: 5 }]);
+  assert.equal(app.title(), null);
+  assert.equal(server.cards.get('L1').description, 'theirs');
+});
+
+test('KBT-OC1-S2: live fields that arrive with a conflict answer are left alone by the next Save', async () => {
+  const { app, server } = await mountLive();
+  await app.open('Live one');
+  await app.type('Title', 'Typed');
+  server.cards.set('L1', liveCard('L1', 'Live one', THEIR_LIVE));
+  await app.press('Save');
+  stillOpen(app, 'Typed');
+  assert.equal(app.message(), stale('live'));
+  await app.press('Save');
+  assert.deepEqual(server.writes.at(-1), { op: 'update', id: 'L1', patch: { title: 'Typed' }, expected_version: 5 });
+  assert.equal(app.title(), null);
+  assert.equal(server.cards.get('L1').description, 'theirs');
+});
+
+test('KBT-OC1-S2: Local fields changed by Drive sync while the card is open are left alone by Save', async () => {
+  const app = await mount({ local: ['Local one', 'Local two'] });
+  const { id } = localCards().find((c) => c.title === 'Local one');
+  await app.open('Local one');
+  await app.type('Title', 'Typed');
+  const more = { description: 'theirs', priority: 'high', dueDate: '2026-05-05', tags: ['tag-local'], checklist: [{ id: 'i', text: 'theirs', done: true }], depends_on: ['x'] };
+  await adopt((blob) => Object.assign(blob.cards.find((c) => c.id === id), more, { version: 9 }));
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  const now = store.get(id);
+  assert.deepEqual({ title: now.title, ...Object.fromEntries(Object.keys(more).map((k) => [k, now[k]])) }, { title: 'Typed', ...more });
+});
+
+test('KBT-OC1-S2: a Local column changed by Drive sync while the card is open is left alone by Save', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.type('Title', 'Typed');
+  await theirs({ column_id: 'doing' });
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.deepEqual(persisted().map((c) => [c.title, c.column_id]), [['Typed', 'doing']]);
+});
+
+for (const [label, field, mine, changes] of [['Title', 'title', 'Typed', ['Theirs', 'Theirs again']], ['Status', 'column_id', 'done', ['doing', 'backlog']]]) {
+  test(`KBT-OC1-S2: ${label} changed on both sides of a Local card: Save stops, says so, and the next Save writes it`, async () => {
+    const app = await mount();
+    await app.open('Local one');
+    await app.type(label, mine);
+    for (const newer of changes) { // a second change stops it again
+      await theirs({ [field]: newer });
+      await app.press('Save');
+      assert.equal(persisted()[0][field], newer, 'nothing was written');
+      assert.equal(propsOf(app.field(label)).value, mine);
+      assert.equal(app.message(), stale('local'));
+    }
+    await app.press('Save');
+    assert.equal(app.title(), null);
+    assert.equal(persisted()[0][field], mine);
+  });
+}
+
+test('KBT-OC1-S2: a field changed on both sides of a live card: Save stops, says so, and the next Save writes it', async () => {
+  const { app, server } = await mountLive();
+  await app.open('Live one');
+  await app.type('Title', 'Typed');
+  for (const [title, version] of [['Theirs', 5], ['Theirs again', 6]]) {
+    server.cards.set('L1', liveCard('L1', title, { version }));
+    await app.tick();
+    await app.press('Save');
+    assert.deepEqual(server.writes, [], 'nothing was sent');
+    stillOpen(app, 'Typed');
+    assert.equal(app.message(), stale('live'));
+  }
+  await app.press('Save');
+  assert.deepEqual(server.writes.map((w) => [w.patch, w.expected_version]), [[{ title: 'Typed' }, 6]]);
+  assert.equal(app.title(), null);
+});
+
+test('KBT-OC1-S2: the same change on both sides is no clash', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.type('Title', 'Same');
+  await theirs({ title: 'Same' });
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.equal(persisted()[0].title, 'Same');
+});
+
+test('KBT-OC1-S2: after a live save that leaves the card open, the next Save sends only what was typed since', async () => {
+  const { app, server, answer } = await pendingSave();
+  await app.type('Description', 'Typed since');
+  await answer();
+  stillOpen(app, 'Sent');
+  server.cards.set('L1', { ...server.cards.get('L1'), title: 'Theirs', version: 9 });
+  await app.tick();
+  await app.press('Save');
+  assert.deepEqual(server.writes.at(-1).patch, { description: 'Typed since' });
+  assert.equal(app.title(), null);
+  assert.equal(server.cards.get('L1').title, 'Theirs');
+});
+
+test('KBT-OC1-S2: after a Local save that leaves the card open, the next Save stores only what was typed since', async () => {
+  const { app, goLive } = await mountThenSwitch();
+  await app.open('Local one');
+  await app.type('Title', 'Typed');
+  await goLive();
+  await app.press('Save');
+  await theirs({ title: 'Theirs' });
+  await app.type('Notes', 'Typed since');
+  await app.press('Save');
+  assert.equal(app.message(), SAVED_LOCAL);
+  assert.deepEqual(persisted().map((c) => [c.title, c.description]), [['Theirs', 'Typed since']]);
+});
+
+test('KBT-OC1-S2: a Local save that failed part-way is completed by the next Save, with newer text and without a false "changed"', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.type('Title', 'Typed');
+  await app.type('Status', 'done');
+  const move = store.move;
+  store.move = () => { throw new Error('move failed'); };
+  try { await quietly(() => app.press('Save')); } finally { store.move = move; }
+  await app.type('Title', 'Typed more');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.deepEqual(persisted().map((c) => [c.title, c.column_id]), [['Typed more', 'done']]);
+});
+
+test('KBT-OC1-S2: text put back after a failed Local save is what the next Save stores', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.type('Title', 'Typed');
+  storageFull = true;
+  await quietly(() => app.press('Save'));
+  storageFull = false;
+  await app.type('Title', 'Local one');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.equal(store.get(localCards()[0].id).title, 'Local one');
+});
+
+/* ---------------- C: one write at a time for each card (KBT-OC1-S6) ---------------- */
+
+for (const outcome of ['success', 'failure']) {
+  test(`KBT-OC1-S6: a card closed and opened again while its save runs is not "saved" before the answer (${outcome})`, async () => {
+    const { app, server, answer } = await pendingSave();
+    await app.press('Cancel');
+    await app.open('Sent');
+    await app.force('Save');
+    stillOpen(app, 'Sent');
+    assert.equal(server.writes.length, 1, 'one write at a time');
+    assert.ok(propsOf(app.button('Save')).disabled && propsOf(app.button('Delete')).disabled, 'Save and Delete wait');
+    assert.equal(app.message(), 'status: An earlier change to this card is still on its way to the live board. You can save when it is done.');
+    if (outcome === 'failure') server.failWrite = failure('timeout', 'network error');
+    await answer();
+    server.failWrite = null;
+    stillOpen(app, 'Sent');
+    assert.equal(app.message(), null);
+    await app.press('Save');
+    assert.equal(app.title(), null);
+    assert.equal(server.cards.get('L1').title, 'Sent');
+    assert.equal(server.writes.length, outcome === 'success' ? 1 : 2);
+  });
+}
+
+test('KBT-OC1-S6: text put back after a live save without an answer is sent, not taken as already stored', async () => {
+  const { app, server } = await mountLive();
+  await app.open('Live one');
+  await app.type('Title', 'Typed');
+  server.failWrite = failure('timeout', 'network error');
+  await app.press('Save');
+  server.failWrite = null;
+  server.cards.set('L1', liveCard('L1', 'Typed', { version: 2 })); // it did land
+  await app.type('Title', 'Live one');
+  await app.press('Save');
+  stillOpen(app, 'Live one'); // the server's version check stopped it
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.equal(server.cards.get('L1').title, 'Live one');
+});
+
+/* ---------------- D: a live card belongs to its server (KBT-OC1-S1) ---------------- */
+
+/** Two servers that both have a card L1; the app shows the first. */
+async function mountTwo({ first = {}, second = {}, config } = {}) {
+  const [server, other] = [testServer({ caps: ALL_CAPS }), testServer({ caps: ALL_CAPS })];
+  for (const s of [server, other]) s.refuseArchive = false;
+  server.cards.set('L1', governed('L1', 'Live one', first));
+  other.cards.set('L1', governed('L1', 'Other one', second));
+  const app = await mount({ server, other, config });
+  const moveAway = async () => {
+    await app.connectTo(OTHER_URL);
+    assert.ok(app.shows('Other one'), 'the second board is shown');
+  };
+  return { app, server, other, moveAway };
+}
+
+const ACTIONS = {
+  Save: (app) => app.press('Save'),
+  Delete: async (app) => { await app.press('Delete'); await app.press('Delete'); },
+  Archive: (app) => app.press('Archive'),
+  Unarchive: (app) => app.press('Unarchive'),
+  'Re-tier': (app) => app.press('Confirm re-tier'),
+  Resolve: (app) => app.press('Submit decision'),
+};
+const fillRetier = async (app) => {
+  await app.press('Unlock to re-tier');
+  await app.type('New tier', 'tier-3');
+  await app.type('Reason (required)', 'Because of this');
+};
+for (const [name, press] of Object.entries(ACTIONS)) {
+  test(`KBT-OC1-S1: ${name} on a card from another server sends nothing, and the card says so`, async () => {
+    const more = name === 'Unarchive' ? { archived_at: '2026-01-02' } : {};
+    const { app, server, other, moveAway } = await mountTwo({ first: more, second: more, config: { archive: { showArchived: true } } });
+    await app.open('Live one');
+    await app.type('Title', 'Typed');
+    await fillRetier(app);
+    await app.press('approve');
+    await app.type('Rationale', 'Because of that');
+    await moveAway();
+    const { polls } = other;
+    await quietly(() => press(app));
+    assert.deepEqual([server.writes, other.writes], [[], []]);
+    assert.equal(other.polls, polls);
+    stillOpen(app, 'Typed');
+    assert.equal(app.message(), name === 'Delete' ? ELSEWHERE.replace('saved', 'deleted') : ELSEWHERE);
+    assert.equal(propsOf(app.field('Reason (required)')).value, 'Because of this');
+    assert.equal(propsOf(app.field('Rationale')).value, 'Because of that');
+    assert.ok(app.shows('Other one'));
+  });
+}
+
+for (const action of ['Save', 'Delete', 'Archive', 'Re-tier']) {
+  for (const outcome of ['success', 'failure']) {
+    test(`KBT-OC1-S1: a late ${outcome} of ${action} changes nothing on the board of another server`, async () => {
+      const { app, server, other, moveAway } = await mountTwo();
+      await app.open('Live one');
+      if (action === 'Save') await app.type('Title', 'Sent');
+      if (action === 'Re-tier') await fillRetier(app);
+      server.hold = deferred();
+      await ACTIONS[action](app);
+      await moveAway();
+      const { polls } = other;
+      if (outcome === 'failure') server.failWrite = failure('timeout', 'network error');
+      server.hold.release();
+      await quietly(settle);
+      assert.equal(server.writes.length, 1);
+      assert.equal(other.polls, polls, 'no poll');
+      assert.ok(app.shows('Other one') && !app.shows('Live one') && !app.shows('Sent'), 'the second board is as it was');
+      if (outcome === 'failure') assert.match(app.message(), /^alert: The live board did not confirm this .* \(network error\)\. Your text is still here\.$/);
+      else if (action !== 'Re-tier') assert.equal(app.title(), null, 'the card is told');
+      if (app.title() !== null) await app.press('Cancel');
+      await app.open('Other one');
+      assert.ok(app.modal().textContent.includes('tier-2'), 'not re-tiered there');
+      assert.ok(app.button('Archive'), 'not archived there');
+    });
+  }
+}
+
+test('KBT-OC1-S1: a card from another server keeps its own columns, tags and cards', async () => {
+  const { app, other, moveAway } = await mountTwo();
+  other.cards.set('L2', liveCard('L2', 'Other two'));
+  await app.open('Live one');
+  await moveAway();
+  await app.typeInto(app.box('Search cards to add…'), 'two');
+  assert.ok(app.modal().textContent.includes('Live two') && !app.modal().textContent.includes('Other two'));
+});
+
+test('KBT-OC1-S1: a new token or a reconnect to the same server keeps the card working', async () => {
+  const { app, server } = await mountTwo();
+  await app.open('Live one');
+  await app.type('Title', 'Typed');
+  await app.connectTo(`  ${SERVER_URL} `, 'stand-in');
+  assert.equal(app.connections(), 2, 'a new connection');
+  stillOpen(app, 'Typed');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.equal(server.cards.get('L1').title, 'Typed');
+});
+
+/* ---------------- E: columns and tags that are gone (KBT-OC1-S3) ---------------- */
+
+test('KBT-OC1-S3: a picked column that is gone is not written; the card says so and the board still loads', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.type('Title', 'Typed');
+  await app.type('Status', 'doing');
+  await dropColumn('doing', 'todo');
+  await app.press('Save');
+  assert.deepEqual(reloaded().map((c) => [c.title, c.column_id]), [['Local one', 'todo']], 'nothing was written');
+  stillOpen(app, 'Typed');
+  assert.equal(app.message(), NO_COLUMN);
+  const status = app.field('Status');
+  const shown = status.options.find((o) => propsOf(o).value === propsOf(status).value);
+  assert.equal(shown && plain(shown), '(column removed)', 'no other column looks selected');
+  await app.type('Status', 'done');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.deepEqual(reloaded().map((c) => [c.title, c.column_id]), [['Typed', 'done']]);
+});
+
+test('KBT-OC1-S3: a new card whose column is gone is not written; the card says so and the board still loads', async () => {
+  const app = await mount({ local: [] });
+  await app.openNew();
+  await app.type('Title', 'New card');
+  await dropColumn('todo', 'backlog');
+  await app.press('Save');
+  assert.deepEqual(reloaded(), []);
+  stillOpen(app, 'New card');
+  assert.equal(app.message(), NO_COLUMN);
+  await app.type('Status', 'backlog');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.deepEqual(reloaded().map((c) => [c.title, c.column_id]), [['New card', 'backlog']]);
+});
+
+test('KBT-OC1-S3: saving a card whose own column was removed leaves it where the board put it', async () => {
+  const app = await mount();
+  await app.open('Local one');
+  await app.type('Title', 'Typed');
+  await dropColumn('todo', 'backlog');
+  await app.press('Save');
+  assert.deepEqual(reloaded().map((c) => [c.title, c.column_id]), [['Typed', 'backlog']]);
+});
+
+for (const isNew of [false, true]) {
+  test(`KBT-OC1-S3: a tag that is gone is left out of ${isNew ? 'a new' : 'an existing'} card, and the board still loads`, async () => {
+    const app = await mount({ local: isNew ? [] : ['Local one'] });
+    await React.act(async () => { store.tagCreate({ id: 'tag-kept', name: 'kept-tag', color: 'red' }); });
+    if (isNew) await app.openNew(); else await app.open('Local one');
+    await app.type('Title', 'Typed');
+    await app.click(pressable(app, 'local-tag'));
+    await app.click(pressable(app, 'kept-tag'));
+    await dropTag('tag-local');
+    await app.press('Save');
+    assert.deepEqual(reloaded().map((c) => [c.title, c.tags]), [['Typed', ['tag-kept']]]);
+    assert.equal(app.title(), null);
+  });
+}
+
+test('KBT-OC1-S3: a tag added to a card that had a removed tag is no clash', async () => {
+  const app = await mount();
+  await React.act(async () => {
+    store.tagCreate({ id: 'tag-kept', name: 'kept-tag', color: 'red' });
+    store.update(localCards()[0].id, { tags: ['tag-local'] }, { force: true });
+  });
+  await app.open('Local one');
+  await app.click(pressable(app, 'kept-tag'));
+  await dropTag('tag-local');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.deepEqual(reloaded()[0].tags, ['tag-kept']);
+});
+
+/* ---------------- F: Archive, Resolve, unexpected errors ---------------- */
+
+async function mountArchiver() {
+  const { app, server } = await mountLive({ caps: { canArchive: true, canUnarchive: true } });
+  server.refuseArchive = false;
+  await app.open('Live one');
+  return { app, server };
+}
+
+test('KBT-OC1-S7: Archive with nothing typed closes the card', async () => {
+  const { app, server } = await mountArchiver();
+  await app.press('Archive');
+  assert.equal(app.title(), null);
+  assert.deepEqual(server.writes.map((w) => w.op), ['archive']);
+});
+
+test('KBT-OC1-S7: Archive with typed text keeps the card open and says so; Save still works', async () => {
+  const { app, server } = await mountArchiver();
+  await app.type('Title', 'Typed');
+  await app.press('Archive');
+  assert.deepEqual(server.writes.map((w) => w.op), ['archive']);
+  stillOpen(app, 'Typed');
+  assert.equal(app.message(), 'status: Archived on the live board. What you typed is not saved.');
+  assert.ok(app.button('Unarchive') && !app.button('Archive'), 'the card is archived now');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.equal(server.cards.get('L1').title, 'Typed');
+});
+
+test('KBT-OC1-S7: Unarchive with typed text keeps the card open and says so', async () => {
+  const server = testServer({ caps: ALL_CAPS });
+  server.cards.set('L1', liveCard('L1', 'Live one', { archived_at: '2026-01-02' }));
+  const app = await mount({ server, config: { archive: { showArchived: true } } });
+  await app.open('Live one');
+  await app.type('Title', 'Typed');
+  await app.press('Unarchive');
+  assert.equal(server.cards.get('L1').archived_at, null);
+  stillOpen(app, 'Typed');
+  assert.equal(app.message(), 'status: Unarchived on the live board. What you typed is not saved.');
+});
+
+test('KBT-OC1-S7: Archive cannot run while Save runs', async () => {
+  const { app, server } = await mountArchiver();
+  await app.type('Title', 'Typed');
+  server.hold = deferred();
+  await app.press('Save');
+  await app.force('Archive');
+  assert.deepEqual(server.writes.map((w) => w.op), ['update']);
+  assert.ok(propsOf(app.button('Archive')).disabled);
+  server.hold.release();
+  await settle();
+  assert.equal(app.title(), null);
+});
+
+test('KBT-OC1-S7: Save and Delete cannot run while Archive runs, and text typed meanwhile is kept', async () => {
+  const { app, server } = await mountArchiver();
+  server.hold = deferred();
+  await app.press('Archive');
+  await app.type('Title', 'Typed');
+  await app.force('Save');
+  assert.deepEqual(server.writes.map((w) => w.op), ['archive']);
+  assert.ok(propsOf(app.button('Save')).disabled && propsOf(app.button('Delete')).disabled);
+  server.hold.release();
+  await settle();
+  stillOpen(app, 'Typed');
+  assert.equal(app.message(), 'status: Archived on the live board. What you typed since then is not saved.');
+});
+
+test('KBT-OC1-S7: an Archive that sent nothing does not close the card', async () => {
+  const { app, server } = await mountArchiver();
+  server.cards.delete('L1');
+  await app.tick();
+  await app.press('Archive');
+  assert.deepEqual(server.writes, []);
+  stillOpen(app, 'Live one');
+  assert.equal(app.message(), 'alert: This card is no longer on the live board. Nothing was saved. Your text is still here.');
+});
+
+test('KBT-OC1-S7: a refused Archive keeps the card open with its text', async () => {
+  const { app, server } = await mountArchiver();
+  await app.type('Title', 'Typed');
+  server.refuseArchive = true;
+  await quietly(() => app.press('Archive'));
+  stillOpen(app, 'Typed');
+  assert.equal(app.message(), 'alert: The live board did not confirm this archive (unresolved escalation). Your text is still here.');
+});
+
+test('KBT-OC1-S8: Resolve is not offered on a Local card while the live board can resolve', async () => {
+  const { app, goLive } = await mountThenSwitch({ caps: ALL_CAPS });
+  await theirs({ badge: { ...ESCALATION } });
+  await app.open('Local one');
+  await goLive();
+  assert.ok(!app.button('Submit decision') && !app.button('approve'), 'no decision buttons');
+});
+
+test('KBT-OC1-S8: Resolve on a live card still sends the decision, and the sent rationale does not hold the card open', async () => {
+  const { app, server } = await mountTwo();
+  await app.open('Live one');
+  await app.press('approve');
+  await app.type('Rationale', 'Because of that');
+  await app.press('Submit decision');
+  assert.deepEqual(server.writes, [{ op: 'resolve', id: 'E1', patch: { resolution: 'approve', resolution_rationale: 'Because of that' } }]);
+  assert.ok(!app.button('Submit decision'), 'decided');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+});
+
+test('KBT-OC1-S4: Re-tier still sends the tier and reason, and a later Save does not send the tier', async () => {
+  const { app, server } = await mountTwo();
+  await app.open('Live one');
+  await fillRetier(app);
+  await app.press('Confirm re-tier');
+  assert.deepEqual(server.writes.map((w) => [w.op, w.patch]), [['retier', { tier: 'tier-3', reason: 'Because of this' }]]);
+  assert.equal(app.message(), null);
+  await app.type('Title', 'Typed');
+  await app.press('Save');
+  assert.deepEqual(server.writes.at(-1).patch, { title: 'Typed' });
+  assert.equal(app.title(), null);
+});
+
+for (const action of ['save', 'delete']) {
+  test(`KBT-OC1-S9: a ${action} that fails in an unexpected way does not claim that nothing was ${action}d`, async () => {
+    const app = await mount();
+    await app.open('Local one');
+    await app.type('Title', 'Typed');
+    const { snapshot } = store;
+    store.snapshot = () => { throw new Error('unexpected'); };
+    const press = propsOf(app.button(action === 'save' ? 'Save' : 'Delete')).onClick;
+    // An error that escapes the handler is caught here; the card then has no message.
+    try { await quietly(() => React.act(async () => { await press().catch(() => {}); })); } finally { store.snapshot = snapshot; }
+    stillOpen(app, 'Typed');
+    assert.equal(app.message(), `alert: This ${action} could not be confirmed. Your text is still here.`);
+    await app.press('Save');
+    assert.equal(app.title(), null, 'the card can be saved afterwards');
+  });
+}
