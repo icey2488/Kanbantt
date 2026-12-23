@@ -34,8 +34,8 @@
  * and the reconnecting state carries no operation capabilities. Only an applied first
  * snapshot ends recovery; a failed handshake or first poll disconnects the candidate
  * and schedules the next backoff attempt (a 401 from the live attempt instead goes
- * straight to auth-rejected). A superseded attempt's late result (after teardown) is
- * discarded and its candidate disconnected.
+ * straight to auth-rejected). A superseded attempt (teardown) has its candidate closed and
+ * its timeout cancelled at once, and its late result is discarded (KBT-LH1-S3).
  *
  * KBT-LH1: each first-poll call (board_get, card_list) carries the same timeout as the
  * handshake (pingTimeoutMs), so a hanging first poll fails the attempt instead of
@@ -121,9 +121,12 @@ export function toBoardColumns(columns) {
     }));
 }
 
-function withTimeout(promise, ms, schedule, cancel, message = 'mcp ping timeout') {
+/** One provider call of attempt `a`, bounded by `ms`. While it is pending, a.abort() ends
+ *  the wait at once: timer cancelled, the call's own late answer ignored (KBT-LH1-S3). */
+function withTimeout(a, promise, ms, schedule, cancel, message = 'mcp ping timeout') {
   return new Promise((resolve, reject) => {
     const h = schedule(() => reject(Object.assign(new Error(message), { code: 'timeout' })), ms);
+    a.abort = () => { cancel(h); reject(new Error('mcp attempt superseded')); };
     promise.then(
       (v) => { cancel(h); resolve(v); },
       (e) => { cancel(h); reject(e); },
@@ -404,9 +407,7 @@ export function createMcpConnection({
 
   /* ---- a 401: deterministic, a rejected token never heals ---- */
   function authReject(err) {
-    // Supersede a live attempt, if any: its late continuation sees it is no longer
-    // live and only disconnects its candidate.
-    liveAttempt = null;
+    supersedeAttempt();
     stopReconnect();
     unreachableStrikes = 0;
     strikeLimitReached = false;
@@ -426,6 +427,17 @@ export function createMcpConnection({
   /* ---- connection attempts ---- */
   const isLive = (a) => !disposed && liveAttempt === a;
   function endAttempt(a) { if (liveAttempt === a) liveAttempt = null; }
+
+  // Supersede the live attempt, if any: close its candidate and cancel its pending timeout
+  // now, not when its call settles (KBT-LH1-S3). Its continuation sees it is no longer live.
+  function supersedeAttempt() {
+    const a = liveAttempt;
+    if (!a) return;
+    liveAttempt = null;
+    closeProvider(a.candidate);
+    a.candidate = null; // closed: the continuation has nothing left to close
+    if (a.abort) a.abort();
+  }
 
   function readIncludeArchived() {
     return typeof includeArchived === 'function' ? !!includeArchived() : !!includeArchived;
@@ -476,9 +488,9 @@ export function createMcpConnection({
         a.candidate = p;
         // connect() runs the MCP initialize handshake + tools/list and rejects a
         // server missing any REQUIRED_TOOLS (incompatible_server).
-        res = await withTimeout(p.connect(), pingTimeoutMs, schedule, cancel);
+        res = await withTimeout(a, p.connect(), pingTimeoutMs, schedule, cancel);
         // Superseded while the handshake was in flight (teardown): discard, close.
-        if (!isLive(a)) { closeProvider(p); return; }
+        if (!isLive(a)) { closeProvider(a.candidate); return; }
         if (kind === 'reconnect' && !wasConnected) { parkPending(a, res); return; }
       }
       // The first poll, on the PRIVATE candidate. Nothing can reach it meanwhile:
@@ -488,12 +500,12 @@ export function createMcpConnection({
       // instead of holding it live — and Retry now disabled — forever.
       const flags = flagsOf(res.capabilities);
       const incArch = readIncludeArchived();
-      const boardOut = await withTimeout(a.candidate.getBoard(), pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (board_get)');
+      const boardOut = await withTimeout(a, a.candidate.getBoard(),pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (board_get)');
       // Superseded or torn down while board_get was in flight: send no card_list and arm
       // no timeout for it (KBT-LH2-N1).
       if (!isLive(a)) { closeProvider(a.candidate); return; }
       const { cards } = await withTimeout(
-        a.candidate.list({ includeDeleted: false, includeArchived: incArch }),
+        a, a.candidate.list({ includeDeleted: false, includeArchived: incArch }),
         pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (card_list)',
       );
       if (!isLive(a)) { closeProvider(a.candidate); return; }
@@ -829,11 +841,11 @@ export function createMcpConnection({
       // Idempotent teardown (FIX A): flip disposed FIRST so every in-flight continuation
       // (attempt, poll, subscriber notify, applyModel, degradeOnFatal) early-returns,
       // then release the provider and snap state to Local. A live attempt is superseded:
-      // its late result is discarded and its candidate disconnected when it settles.
+      // its candidate is closed now and its late result is discarded.
       if (disposed) return;
       disposed = true;
       authRejected = false;
-      liveAttempt = null;
+      supersedeAttempt();
       pendingFatals = [];
       stopReconnect();
       discardPending();
