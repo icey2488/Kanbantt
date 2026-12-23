@@ -1,6 +1,8 @@
 import { rmSync } from 'node:fs';
 import process from 'node:process';
+import { stopMockTarget } from './parity-lifecycle.js';
 import { identityAt } from './parity-scratch-folder.js';
+import { closeSession } from './parity-wire-step.js';
 
 /** Test support for the parity harness's lifecycle tests. */
 
@@ -20,6 +22,18 @@ export async function withFixtures(body) {
     }
   }
   if (failures.length) throw failures[0];
+}
+
+/** The final cleanup of a test's targets (KBT-TC-1): closes every session, then stops every
+ *  target, each in the order given and whatever failed before; throws the first failure. A
+ *  target that was never started (undefined) is left out. `close` is for the tests only. */
+export async function endTargets(targets, close = closeSession) {
+  const started = targets.filter(Boolean);
+  const steps = [
+    ...started.map((target) => () => close(target)),
+    ...started.map((target) => () => (target.kind === 'mock' ? stopMockTarget(target) : target.stop())),
+  ];
+  await withFixtures((defer) => steps.reverse().forEach(defer)); // the last deferred runs first
 }
 
 /** Whether a PID is alive (signal 0 only checks; it never signals). */

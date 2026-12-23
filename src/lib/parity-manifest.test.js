@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { diffToolManifest, REAL_TOOL_COUNT_FLOOR } from './parity-manifest.js';
 import { listTools, closeSession } from './parity-wire-step.js';
 import { spawnRealSpine, createMockTarget, stopMockTarget } from './parity-lifecycle.js';
+import { endTargets, withFixtures } from './parity-test-fixtures.js';
 import { defaultSpineRepoPath } from './parity-identity.js';
 
 /* ── PURE-LOGIC PROOFS: no wire call, so these can never flake and always
@@ -80,34 +81,30 @@ test('M4: a live target advertising zero tools REDS on the floor', async () => {
  * for the operator; seam-audit card 9aeca184's build 2 report surfaces it as
  * a finding rather than resolving it here. ── */
 
-test('M5: live manifest union — pins the CURRENT real(11)-vs-mock(20) gap (Finding 1, unresolved)', async () => {
+test('M5: live manifest union — pins the CURRENT real(11)-vs-mock(20) gap (Finding 1, unresolved)', () => withFixtures(async (defer) => {
   const hermesRepoPath = defaultSpineRepoPath();
-  const real = await spawnRealSpine({ hermesRepoPath });
-  const mock = createMockTarget();
-  try {
-    const realTools = await listTools(real);
-    const mockTools = await listTools(mock);
-    const d = diffToolManifest(mockTools, realTools, { floor: REAL_TOOL_COUNT_FLOOR, floorTarget: 'b' });
+  let real;
+  let mock;
+  defer(() => endTargets([real, mock]));
+  real = await spawnRealSpine({ hermesRepoPath });
+  mock = createMockTarget();
+  const realTools = await listTools(real);
+  const mockTools = await listTools(mock);
+  const d = diffToolManifest(mockTools, realTools, { floor: REAL_TOOL_COUNT_FLOOR, floorTarget: 'b' });
 
-    assert.equal(d.floorOk, true, 'real spine tool count must clear the hardcoded floor');
-    assert.deepEqual(realTools, [
-      'board_get', 'card_archive', 'card_create', 'card_delete', 'card_list',
-      'card_move', 'card_retier', 'card_unarchive', 'card_update',
-      'escalation_resolve', 'project_list',
-    ].sort());
-    assert.deepEqual(d.onlyB, [], 'no tool is currently real-only');
-    assert.deepEqual(d.onlyA, [
-      'artifact_list', 'card_get', 'column_create', 'column_delete',
-      'column_update', 'escalation_list', 'tag_create', 'tag_delete', 'tag_update',
-    ].sort(), 'mock-only tools — the CURRENT, reported gap (Finding 1), not a ratified exemption');
-    assert.equal(d.ok, false, 'the manifests do NOT match today; this pin proves the probe would catch it, not that it is fine');
-  } finally {
-    await closeSession(real);
-    await closeSession(mock);
-    await real.stop();
-    await stopMockTarget(mock);
-  }
-});
+  assert.equal(d.floorOk, true, 'real spine tool count must clear the hardcoded floor');
+  assert.deepEqual(realTools, [
+    'board_get', 'card_archive', 'card_create', 'card_delete', 'card_list',
+    'card_move', 'card_retier', 'card_unarchive', 'card_update',
+    'escalation_resolve', 'project_list',
+  ].sort());
+  assert.deepEqual(d.onlyB, [], 'no tool is currently real-only');
+  assert.deepEqual(d.onlyA, [
+    'artifact_list', 'card_get', 'column_create', 'column_delete',
+    'column_update', 'escalation_list', 'tag_create', 'tag_delete', 'tag_update',
+  ].sort(), 'mock-only tools — the CURRENT, reported gap (Finding 1), not a ratified exemption');
+  assert.equal(d.ok, false, 'the manifests do NOT match today; this pin proves the probe would catch it, not that it is fine');
+}));
 
 /* ── LIVE, REAL-DEPLOYMENT-EQUIVALENT PIN (Finding 1 — resolved as a
  * probe-config fix, not a board defect). The harness's ALL_TOOLS is a
@@ -136,24 +133,20 @@ const OPTIONAL_CAPABILITY_TOOLS = [
   'column_update', 'escalation_list', 'tag_create', 'tag_delete', 'tag_update',
 ].sort();
 
-test('M6: live manifest union — harness real-deployment-equivalent surface (11) matches real spine (11); Finding 1 resolved as probe-config', async () => {
+test('M6: live manifest union — harness real-deployment-equivalent surface (11) matches real spine (11); Finding 1 resolved as probe-config', () => withFixtures(async (defer) => {
   const hermesRepoPath = defaultSpineRepoPath();
-  const real = await spawnRealSpine({ hermesRepoPath });
-  const equivalentMock = createMockTarget({ omitTools: OPTIONAL_CAPABILITY_TOOLS });
-  try {
-    const realTools = await listTools(real);
-    const equivalentMockTools = await listTools(equivalentMock);
-    const d = diffToolManifest(equivalentMockTools, realTools, { floor: REAL_TOOL_COUNT_FLOOR, floorTarget: 'b' });
+  let real;
+  let equivalentMock;
+  defer(() => endTargets([real, equivalentMock]));
+  real = await spawnRealSpine({ hermesRepoPath });
+  equivalentMock = createMockTarget({ omitTools: OPTIONAL_CAPABILITY_TOOLS });
+  const realTools = await listTools(real);
+  const equivalentMockTools = await listTools(equivalentMock);
+  const d = diffToolManifest(equivalentMockTools, realTools, { floor: REAL_TOOL_COUNT_FLOOR, floorTarget: 'b' });
 
-    assert.equal(equivalentMockTools.length, 11, 'omitting the 9 optional-capability tools leaves exactly the real-deployment-equivalent 11');
-    assert.equal(d.floorOk, true, 'real spine tool count must clear the hardcoded floor');
-    assert.deepEqual(d.onlyB, [], 'no tool is real-only — a genuinely real-only tool would still red here');
-    assert.deepEqual(d.onlyA, [], 'no optional-capability tool reads as a parity violation once the comparison set excludes them');
-    assert.equal(d.ok, true, 'Finding 1 resolved: the real-deployment-equivalent surfaces match');
-  } finally {
-    await closeSession(real);
-    await closeSession(equivalentMock);
-    await real.stop();
-    await stopMockTarget(equivalentMock);
-  }
-});
+  assert.equal(equivalentMockTools.length, 11, 'omitting the 9 optional-capability tools leaves exactly the real-deployment-equivalent 11');
+  assert.equal(d.floorOk, true, 'real spine tool count must clear the hardcoded floor');
+  assert.deepEqual(d.onlyB, [], 'no tool is real-only — a genuinely real-only tool would still red here');
+  assert.deepEqual(d.onlyA, [], 'no optional-capability tool reads as a parity violation once the comparison set excludes them');
+  assert.equal(d.ok, true, 'Finding 1 resolved: the real-deployment-equivalent surfaces match');
+}));

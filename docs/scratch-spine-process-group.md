@@ -38,6 +38,8 @@ A failure up to step 4 ends the suspended process, and none of its code has run.
 
 The helper writes one JSON line per event. Node sends commands on stdin: `stop`, `members`, `port-owner`. End of input means `stop`, so the group ends if the test process dies. The token travels only in the environment and is never printed.
 
+**What counts as a message (KBT-SG1-S6).** Each command carries a number and its answer carries it back. A reply (`empty`, `not-empty`, `members`, `port-owner`) counts only while a request with that number waits for it. Matching by type alone would not be sound: a stray `empty` can already be on its way when `stop` is sent. The unprompted messages count once each, in order: `hello`, then `started` or `failed`, then after `started` one `exited`. The one-shot listener helper gets no command, so its single `port-owner` is due right after `hello`. Anything else makes the helper lost (1.5), with the reason: a message that is not an object, an unknown event, one without the fields it needs, or one out of turn.
+
 ### 1.4 Seeding
 
 The project-seeding Python runs through the helper in its own group with a time limit. That group must be confirmed empty, and its helper gone, before the server is started.
@@ -48,7 +50,7 @@ The harness records the group as soon as the helper is spawned, before any wait.
 
 **Normal shutdown.** Once the group is confirmed empty and the port check is done, Node closes the helper's stdin and waits up to 5 s for it to exit. If it does not, Node ends it through the process handle it already holds and waits up to 5 s more. That is safe because the group is already empty. The record is cleared only when the helper has exited. A helper that still will not exit is an error, and the record stays.
 
-**Lost helper.** If the helper dies or stops answering before the group is confirmed empty, Node ends it through its handle. Windows then closes the last job handle and kills the group, but nobody can count the members any more. That state is `unknown`, and it is final: the operation throws, the folder is kept and named in the error, and no later `stop()`, `restart()` or `cleanup()` may report success or delete anything.
+**Lost helper.** If the helper dies, stops answering or sends something that does not count as a message (1.3) before the group is confirmed empty, Node ends it through its handle. Windows then closes the last job handle and kills the group, but nobody can count the members any more. That state is `unknown`, and it is final: the operation throws, the folder is kept and named in the error, and no later `stop()`, `restart()` or `cleanup()` may report success or delete anything.
 
 ### 1.6 Removed
 
@@ -127,7 +129,9 @@ The tests use a **stub checkout** in a temp folder: a tiny `spine_server` packag
 
 **Teardown (KBT-SG1-S1).** Each start on the stub is ended by `endScratch` in `src/lib/parity-test-fixtures.js`. It calls the harness's own `stop()`, or a failed start's `cleanup()`, which deletes the folder once the group is confirmed empty. If that call fails, the test fails and the folder stays; the remaining cleanups still run, and the body's own error is still reported first.
 
-A test that makes its group `unknown` on purpose can never have a successful stop. It opts in with `unknownGroup: true`. Teardown then waits until every PID the stub recorded, every PID the harness spawned and every helper is gone, checks that the folder is still the one the harness created (volume and file ID, exposed as `dbDirIdentity`), and deletes it. If either cannot be confirmed, the folder stays and the test fails. The folder is checked again before every delete try (KBT-SG2-S1). Only the two "helper lost" tests of 4.2 opt in.
+A test that makes its group `unknown` on purpose can never have a successful stop. It opts in with `unknownGroup: true`. Teardown then waits until every PID the stub recorded, every PID the harness spawned and every helper is gone, checks that the folder is still the one the harness created (volume and file ID, exposed as `dbDirIdentity`), and deletes it. If either cannot be confirmed, the folder stays and the test fails. The folder is checked again before every delete try (KBT-SG2-S1). Only the two "helper lost" tests of 4.2 and the folder case of `KBT-SG1-S6` opt in.
+
+**Tests with sessions (KBT-TC-1).** The boundary, coverage, manifest and probe tests end their targets with `endTargets` in the same file: every session close is attempted, then every target is stopped, whatever failed before, and the first failure is thrown. A target that was never started is left out. The body's own error is still reported first.
 
 ### 4.1 Named tests
 
@@ -144,6 +148,8 @@ A test that makes its group `unknown` on purpose can never have a successful sto
 **`KBT-SG1-S1: a stop that fails during test cleanup fails the test and keeps the scratch folder while its process is alive`.** A test inside the test has a stop that cannot confirm an empty group. With the teardown of 46268c8 the inner test passed and its folder was deleted under the live process.
 
 **`KBT-SG1-S4: a database-check error still shuts down the helper, keeps the folder, and a later stop() finishes`.** The first look at the database after the group ended throws once. On 46268c8 the helper was still alive after that `stop()`.
+
+**`KBT-SG1-S6: a malformed or unrequested helper message never counts as a reply`.** One case per kind of message in 1.3, and one for the folder: a job without kill-on-close, whose helper sends an early `empty`, keeps its process alive whatever the harness does. On ba46bc3 a JSON `null` threw inside the output callback, and that early `empty` made `stop()` succeed and delete the folder under the live process.
 
 ### 4.2 Other new tests
 
@@ -163,7 +169,7 @@ The initial-start and restart tests with a foreign listener are updated to the r
 
 ## 5. Round-3 Mediums and Low
 
-- **KBT-LH3-S4:** the real-failure test's scheduler must run the first-poll timeout at the length it states instead of 100 ms, and assert the attempt did not end by timeout. The timeout is 27 s: above the sum of the stop limits (25 s) and between two backoff steps. Because a stop now cancels a restart that is still running (2.3), the test also holds every connection attempt until `restart()` has resolved. A case that needs no Spine proves the scheduler rule on its own.
+- **KBT-LH3-S4:** the real-failure test's scheduler must run the first-poll timeout at the length it states instead of 100 ms, and assert the attempt did not end by timeout. The timeout is derived from the harness's own limits (KBT-SG1-S3): the wait for the helper's stop reply (15 s), the port wait (10 s) and one listener query that overruns it (5 s), two helper-exit waits (5 s each), and a margin of 5 s, so 45 s today. That covers a stop whose helper keeps answering; one whose helper goes silent during the port check can take longer. The scheduler knows the timeout by its exact value, not by a range. Because a stop now cancels a restart that is still running (2.3), the test also holds every connection attempt until `restart()` has resolved. A case that needs no Spine proves the scheduler rule on its own.
 - **KBT-LH3-S5:** closed by 2.1. The session delete also gets a total time limit.
 - **KBT-LH3-S6:** closed by 2.2 step 6 and 2.3.
 - **KBT-LH3-S8:** closed by the outer `finally` in 4, shared as `withFixtures` in `src/lib/parity-test-fixtures.js`. The real-Spine tests in `parity-lifecycle.test.js` use it too.

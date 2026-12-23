@@ -10,7 +10,8 @@ The first form starts EXE inside a new kill-on-close job. The second only reads 
 listener table once. The child inherits this process's environment, so a token travels only
 there: it is never an argument and never printed.
 
-stdout: one JSON object per line. stdin: one command per line.
+stdout: one JSON object per line. stdin: one command per line, `<command> <number>`; the
+answer carries the number back as `request` (null for --once, which gets no command).
     hello       {pid}                      always first: this process's own PID
     started     {pid}                      the child runs, inside the job
     failed      {step, code, pid}          setup failed; the group has been ended
@@ -18,6 +19,7 @@ stdout: one JSON object per line. stdin: one command per line.
     stop        -> empty {} | not-empty {active, code}
     members     -> members {pids}
     port-owner  -> port-owner {listeners: [{pid, address, name, member}]} | {error}
+Node treats any other message, or an answer to no waiting request, as a lost helper.
 End of input means stop, then exit. The job handle exists only in this process, so if it
 dies for any reason Windows closes the handle and ends the whole group.
 """
@@ -418,13 +420,16 @@ class JobHost:
             {"pid": pid, "address": address, "name": process_name(pid), "member": pid in members}
             for pid, address in found]}
 
-    def command(self, name):
+    def command(self, line):
+        """One command and its number, which the answer carries back (None without one)."""
+        name, _, number = line.partition(" ")
+        request = int(number) if number else None
         if name == "stop":
-            self.emit(**self.stop_group())
+            self.emit(**self.stop_group(), request=request)
         elif name == "members":
-            self.emit("members", pids=self.members())
+            self.emit("members", pids=self.members(), request=request)
         elif name == "port-owner":
-            self.emit(**self.port_owner())
+            self.emit(**self.port_owner(), request=request)
 
     def serve(self):
         for raw in iter(sys.stdin.buffer.readline, b""):
