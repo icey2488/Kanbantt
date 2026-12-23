@@ -14,6 +14,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import process from 'node:process';
 
 import * as mc from './mcp-connection.js';
 
@@ -1309,4 +1310,219 @@ test('KBT-LH2-S4: a subscriber that disconnects on the pristine "connecting" not
     assert.equal(applies(log), 0);
     assert.equal(conn.isAttempting(), false);
   }
+});
+
+/* ======================= KBT-LH1-S3: teardown while an attempt is live ======================= */
+
+const timersLeft = (sched) => sched.count('ping') + sched.count('poll') + sched.count('backoff');
+
+/** Disconnect while the live attempt's call is parked on `gate`: the candidate is closed at
+ *  once and the attempt ends; the call answering late (with `late`) then changes nothing. */
+async function assertTeardownClosesCandidate({ conn, sched, ref, log }, run, gate, late, label) {
+  const candidate = last(ref.providers);
+  const requests = () => `${ref.providers.length} providers, ${candidate.boardCalls} board_get, ${candidate.listCalls || 0} card_list`;
+  const sent = requests();
+  const rejections = [];
+  const onRejection = (e) => rejections.push(e);
+  process.on('unhandledRejection', onRejection);
+  try {
+    assert.equal(candidate.disconnects, 0, `${label}: the candidate is open`);
+    assert.equal(sched.count('ping'), 1, `${label}: the pending call carries a timeout`);
+    let ended = false;
+    run.then(() => { ended = true; });
+
+    conn.disconnect();
+    assert.equal(candidate.disconnects, 1, `${label}: closed at once, its call still pending`);
+    assert.equal(timersLeft(sched), 0, `${label}: no timer left`);
+    await settle(() => ended);
+    assert.equal(ended, true, `${label}: the attempt ended without waiting for its call`);
+
+    const before = { notified: log.length, made: sched.made(), state: conn.getState() };
+    gate.resolve(late);
+    await settle();
+    assert.deepEqual({ notified: log.length, made: sched.made(), state: conn.getState() }, before, `${label}: the late answer changed nothing`);
+    assert.equal(candidate.disconnects, 1, `${label}: and closed nothing again`);
+    assert.equal(requests(), sent, `${label}: no request after the disconnect`);
+    assert.equal(conn.getProvider(), null, `${label}: no provider`);
+    assert.deepEqual(rejections, [], `${label}: no unhandled rejection`);
+  } finally {
+    process.off('unhandledRejection', onRejection);
+  }
+}
+
+/** Park a call of a live attempt (gates: 'connectGates' | 'boardGates' | 'listGates'), from
+ *  the initial connect and from a mid-session reconnect, then tear it down. */
+async function teardownDuring(gates, lateAnswers, label) {
+  for (const late of lateAnswers) {
+    for (const from of ['initial connect', 'mid-session reconnect']) {
+      const ctx = from === 'initial connect' ? setup() : await reconnectingCtx();
+      ctx.ref[gates] = [];
+      const run = from === 'initial connect' ? ctx.conn.connect() : ctx.sched.fire('backoff');
+      await settle(() => ctx.ref[gates].length === 1);
+      const how = late === undefined ? 'late success' : 'late failure';
+      await assertTeardownClosesCandidate(ctx, run, ctx.ref[gates][0], late, `${from}, ${label}, ${how}`);
+    }
+  }
+}
+
+test('KBT-LH1-S3: disconnect during the handshake closes the candidate at once', async () => {
+  await teardownDuring('connectGates', [undefined, downErr()], 'handshake');
+});
+
+test('KBT-LH1-S3: disconnect during the first poll closes the candidate at once', async () => {
+  await teardownDuring('boardGates', [undefined, FAIL, FAIL_AUTH], 'board_get');
+  await teardownDuring('listGates', [undefined, FAIL, FAIL_AUTH], 'card_list');
+});
+
+/* ======================= KBT-LH1-S4: a local edit during the switch ======================= */
+
+/** In the Local retry loop with the server back: the next backoff finds it reachable.
+ *  `automatic` adds a subscriber that switches by itself on every server-reachable state, as
+ *  App.jsx does when its own local-edit flag is not set. */
+async function recoveredServerCtx({ automatic }) {
+  const ctx = setup();
+  const { conn, ref } = ctx;
+  ref.failConnect = 'unreachable';
+  await quietly(() => conn.connect());
+  ref.failConnect = null;
+  if (automatic) conn.subscribe((st) => { if (st.serverReachable) conn.switchToMcp({ automatic: true }); });
+  return ctx;
+}
+
+/** An automatic switch, parked on its board_get or card_list. */
+async function automaticSwitch(gates) {
+  const ctx = await recoveredServerCtx({ automatic: true });
+  ctx.ref[gates] = [];
+  await ctx.sched.fire('backoff');
+  await settle(() => ctx.ref[gates].length === 1);
+  assert.equal(ctx.conn.isAttempting(), true, 'the automatic switch is running');
+  return { ...ctx, gate: ctx.ref[gates][0], candidate: last(ctx.ref.providers) };
+}
+
+/** The switch was stopped: still Local, the switch offered, nothing open, nothing running. */
+function assertStoppedSwitch({ conn, sched, ref, log, candidate }, st, label) {
+  for (const s of states(log)) assert.equal(s.provider, 'local', `${label}: no MCP state is shown (saw "${s.indicator}")`);
+  assert.equal(applies(log), 0, `${label}: no MCP snapshot replaced the board`);
+  assert.equal(st.serverReachable, true, `${label}: the switch is offered (saw "${st.indicator}")`);
+  assert.equal(st.indicator, mc.LOCAL_SERVER_REACHABLE_INDICATOR, `${label}: indicator`);
+  assert.equal(st.attempting, false, `${label}: no attempt shown`);
+  assert.equal(mc.retryControl(st).visible, false, `${label}: the switch is the action, not Retry now`);
+  assert.equal(candidate.disconnects, 1, `${label}: the candidate was closed`);
+  assert.equal(last(ref.providers), candidate, `${label}: no new provider: the switch did not start again`);
+  assert.equal(conn.isAttempting(), false, `${label}: no attempt runs`);
+  assert.equal(conn.getProvider(), null, `${label}: no provider`);
+  assert.equal(timersLeft(sched), 0, `${label}: no timer left`);
+}
+
+test('KBT-LH1-S4: a local edit during an automatic switch stops it and offers the switch', async () => {
+  for (const [label, gates] of [['during board_get', 'boardGates'], ['during card_list', 'listGates']]) {
+    const ctx = await automaticSwitch(gates);
+    ctx.conn.notifyLocalEdited();
+    const atOnce = ctx.conn.getState();
+    const closedAtOnce = ctx.candidate.disconnects;
+    ctx.gate.resolve();                                  // the call answers after the edit
+    await settle();
+    assertStoppedSwitch(ctx, ctx.conn.getState(), label);
+    assertStoppedSwitch(ctx, atOnce, `${label}, at once`);
+    assert.equal(closedAtOnce, 1, `${label}: closed at once`);
+    if (gates === 'boardGates') assert.equal(ctx.candidate.listCalls || 0, 0, `${label}: no card_list sent`);
+    ctx.conn.disconnect();
+  }
+  // Just before the snapshot is applied: card_list has answered, and the edit arrives any
+  // number of microtasks later, up to the last one before the snapshot lands.
+  let steps = 0;
+  for (;; steps += 1) {
+    const ctx = await automaticSwitch('listGates');
+    ctx.gate.resolve();
+    for (let i = 0; i < steps; i += 1) await Promise.resolve();
+    if (applies(ctx.log)) { ctx.conn.disconnect(); break; }
+    ctx.conn.notifyLocalEdited();
+    await settle();
+    assertStoppedSwitch(ctx, ctx.conn.getState(), `${steps} microtasks after card_list answered`);
+    ctx.conn.disconnect();
+  }
+  assert.ok(steps > 1, `the edit was tried at several moments before the snapshot (${steps})`);
+});
+
+test('KBT-LH1-S4: a switch the user chose carries on after an edit', async () => {
+  for (const gates of ['boardGates', 'listGates']) {
+    const { conn, sched, ref, log } = await recoveredServerCtx({ automatic: false });
+    await sched.fire('backoff');
+    const parked = last(ref.providers);
+    ref[gates] = [];
+    const sw = conn.switchToMcp();
+    await settle(() => ref[gates].length === 1);
+    conn.notifyLocalEdited();
+    assert.equal(conn.isAttempting(), true, `${gates}: the switch is still running`);
+    ref[gates][0].resolve();
+    await sw;
+    assert.ok(isConnected(conn.getState()), `${gates}: connected`);
+    assert.equal(conn.getProvider(), parked, `${gates}: on the server found reachable`);
+    assert.equal(applies(log), 1, `${gates}: its snapshot was applied`);
+    assert.equal(sched.count('poll'), 1, `${gates}: one poll timer`);
+    conn.disconnect();
+  }
+});
+
+test('KBT-LH1-S4: a Switch click after a stopped automatic switch connects', async () => {
+  const ctx = await automaticSwitch('boardGates');
+  const { conn, sched, ref, log, candidate } = ctx;
+  conn.notifyLocalEdited();
+  ctx.gate.resolve();
+  await settle();
+  assertStoppedSwitch(ctx, conn.getState(), 'stopped');
+
+  const sw = conn.switchToMcp();                         // the banner's Switch button
+  await settle(() => ref.boardGates.length === 2);
+  assert.equal(conn.getState().indicator, mc.LOCAL_CONNECTING_INDICATOR, 'the click connects');
+  conn.notifyLocalEdited();                              // the user chose it: an edit does not stop it
+  ref.boardGates[1].resolve();
+  await sw;
+  assert.ok(isConnected(conn.getState()), 'connected');
+  assert.notEqual(conn.getProvider(), candidate, 'on a new provider, not the closed one');
+  assert.equal(conn.getProvider().disconnects, 0, 'which is open');
+  assert.equal(applies(log), 1, 'its snapshot was applied');
+  assert.equal(sched.count('poll'), 1, 'one poll timer');
+  conn.disconnect();
+});
+
+test('KBT-LH1-S4: a Switch click after a stopped automatic switch that fails returns to the Local retry loop', async () => {
+  const { conn, sched, ref, gate } = await automaticSwitch('boardGates');
+  conn.notifyLocalEdited();
+  gate.resolve();
+  await settle();
+  ref.boardGates = null;
+  ref.failConnect = 'unreachable';
+  await quietly(() => conn.switchToMcp());
+  assert.equal(conn.getState().indicator, mc.LOCAL_RETRYING_INDICATOR);
+  assert.equal(sched.count('backoff'), 1, 'one backoff timer');
+  assert.equal(conn.isAttempting(), false);
+  conn.disconnect();
+});
+
+test('KBT-LH1-S4: outside an automatic switch a reported edit changes nothing (first connect, Local retry loop, server reachable, connected)', async () => {
+  const { conn, ref, sched, log } = setup();
+  const reportEdit = (label) => {
+    const before = { log: log.length, state: conn.getState(), attempting: conn.isAttempting(), made: sched.made() };
+    conn.notifyLocalEdited();
+    assert.deepEqual({ log: log.length, state: conn.getState(), attempting: conn.isAttempting(), made: sched.made() }, before, label);
+    assert.ok(ref.providers.every((p) => p.disconnects === 0 || p !== last(ref.providers)), `${label}: nothing was closed`);
+  };
+  ref.connectGates = [];
+  const first = conn.connect();
+  await settle(() => ref.connectGates.length === 1);
+  reportEdit('first connect');
+  ref.connectGates[0].resolve(downErr());
+  await quietly(() => first);
+  const retry = sched.fire('backoff');
+  await settle(() => ref.connectGates.length === 2);
+  reportEdit('Local retry-loop attempt');
+  ref.connectGates[1].resolve();
+  await retry;
+  assert.equal(conn.getState().serverReachable, true);
+  reportEdit('server reachable');
+  await conn.switchToMcp();
+  assert.ok(isConnected(conn.getState()));
+  reportEdit('connected');
+  conn.disconnect();
 });
