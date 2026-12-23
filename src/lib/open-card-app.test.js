@@ -119,7 +119,8 @@ function testServer({ canWrite = true, up = true, caps = {} } = {}) {
   const s = {
     cards: new Map([['L1', liveCard('L1', 'Live one')], ['L2', liveCard('L2', 'Live two')]]),
     writes: [], down: up ? null : 'unreachable', gate: null, hold: null, failWrite: null, edits: 0,
-    polls: 0, refuseArchive: true,
+    polls: 0, refuseArchive: true, 
+    holdAnswer: null, holdPoll: null, // `hold` is before the write, `holdAnswer` after it
   };
   const guarded = (hooks, fn) => async (...args) => {
     if (s.down) { const e = failure(s.down, `server ${s.down}`); hooks.onFatal?.(e); throw e; }
@@ -132,7 +133,9 @@ function testServer({ canWrite = true, up = true, caps = {} } = {}) {
     const cur = s.cards.get(id);
     if (!cur) throw failure('not_found', 'no such card');
     if (cur.version !== expected_version) throw failure('conflict', 'version conflict', { current: { ...cur } });
-    return apply(cur, patch);
+    const out = apply(cur, patch);
+    await s.holdAnswer?.promise;
+    return out;
   });
   const change = (cur, patch) => {
     const next = { ...cur, ...patch, version: cur.version + 1 };
@@ -146,7 +149,7 @@ function testServer({ canWrite = true, up = true, caps = {} } = {}) {
       return { server: { name: 'Test server' }, capabilities: { canWrite, ...caps } };
     },
     disconnect() {},
-    getBoard: guarded(hooks, () => { s.polls += 1; return { board: { columns: LIVE_COLUMNS, tags: ['live-tag'] } }; }),
+    getBoard: guarded(hooks, async () => { s.polls += 1; await s.holdPoll?.promise; return { board: { columns: LIVE_COLUMNS, tags: ['live-tag'] } }; }),
     list: guarded(hooks, ({ includeArchived } = {}) => ({
       cards: [...s.cards.values()].filter((c) => includeArchived || !c.archived_at).map((c) => ({ ...c })),
     })),
@@ -1388,3 +1391,222 @@ for (const action of ['save', 'delete']) {
     assert.equal(app.title(), null, 'the card can be saved afterwards');
   });
 }
+
+/* ================ KBT-OC2: late answers ================ */
+
+/* ---------------- a card opened again before the answer (KBT-OC2-S1) ---------------- */
+
+const TIMEOUT = failure('timeout', 'network error');
+/** The open card is closed by its backdrop: a re-tier form has a Cancel of its own. */
+const closeCard = (app) => app.click(app.modal());
+
+/** A save of the title "Sent" waits; a poll brings the server's title `shown` back onto the
+ *  board; the card is closed and opened again, so its form shows that title. */
+async function reopenedShowing(shown, more) {
+  const pending = await pendingSave();
+  const { app, server } = pending;
+  if (more) server.cards.set('L1', liveCard('L1', shown, more));
+  await app.tick();
+  await closeCard(app);
+  await app.open(shown);
+  stillOpen(app, shown);
+  return pending;
+}
+
+for (const [outcome, stored] of [['succeeds', 'Sent'], ['fails', 'Live one'], ['is stored but gets no answer', 'Sent']]) {
+  test(`KBT-OC2-S1: the old title in a card opened again is not sent when the first save ${outcome}`, async () => {
+    const { app, server, answer } = await reopenedShowing('Live one');
+    if (outcome !== 'succeeds') server.failWrite = TIMEOUT;
+    if (outcome.startsWith('is stored')) server.cards.set('L1', liveCard('L1', 'Sent', { version: 2 }));
+    await answer();
+    server.failWrite = null;
+    stillOpen(app, 'Live one');
+    await app.press('Save');
+    assert.deepEqual(server.writes.map((w) => w.patch), [{ title: 'Sent' }], 'the old title is never sent');
+    assert.equal(server.cards.get('L1').title, stored);
+    assert.equal(app.title(), null);
+  });
+}
+
+test('KBT-OC2-S1: a title edited in a card opened again stops at the title that the first save stored', async () => {
+  const { app, server, answer } = await reopenedShowing('Live one');
+  await app.type('Title', 'Edited');
+  await answer();
+  await app.press('Save');
+  assert.equal(server.writes.length, 1, 'nothing was sent');
+  stillOpen(app, 'Edited');
+  assert.equal(app.message(), stale('live'));
+  await app.press('Save');
+  assert.deepEqual([server.writes.at(-1).patch, server.writes.at(-1).expected_version], [{ title: 'Edited' }, 2]);
+  assert.equal(app.title(), null);
+});
+
+test('KBT-OC2-S1: another user\'s title in a card opened again is no change of this user', async () => {
+  const { app, server, answer } = await reopenedShowing('Theirs', { version: 5 });
+  await answer(); // a conflict
+  server.cards.set('L1', liveCard('L1', 'Theirs again', { version: 6 }));
+  await app.tick();
+  await app.type('Description', 'Typed');
+  await app.press('Save');
+  assert.deepEqual(server.writes.at(-1).patch, { description: 'Typed' });
+  assert.equal(server.cards.get('L1').title, 'Theirs again');
+  assert.equal(app.title(), null);
+});
+
+for (const outcome of ['success', 'failure']) {
+  test(`KBT-OC2-S1: the old tier in a card opened again is not sent after a late re-tier (${outcome})`, async () => {
+    const { app, server } = await mountTwo();
+    await app.open('Live one');
+    await fillRetier(app);
+    server.hold = deferred();
+    await app.press('Confirm re-tier');
+    await app.tick();
+    await closeCard(app);
+    await app.open('Live one');
+    if (outcome === 'failure') server.failWrite = TIMEOUT;
+    server.hold.release();
+    await settle();
+    server.failWrite = null;
+    await app.type('Title', 'Typed');
+    await app.press('Save');
+    assert.deepEqual(server.writes.at(-1).patch, { title: 'Typed' });
+    assert.equal(server.cards.get('L1').tier, outcome === 'success' ? 'tier-3' : 'tier-2');
+    assert.equal(app.title(), null);
+  });
+}
+
+/* ---------------- text typed while a re-tier or a decision waits (KBT-OC2-S2) ---------------- */
+
+/** A re-tier that waits for its answer. */
+async function pendingRetier() {
+  const { app, server } = await mountTwo();
+  await app.open('Live one');
+  await fillRetier(app);
+  server.hold = deferred();
+  await app.press('Confirm re-tier');
+  return { app, server, answer: async () => { server.hold.release(); server.hold = null; await settle(); } };
+}
+/** A decision that waits for its answer. */
+async function pendingDecision(decision = 'approve') {
+  const { app, server } = await mountTwo();
+  await app.open('Live one');
+  await app.press(decision);
+  await app.type('Rationale', 'Because of that');
+  server.hold = deferred();
+  await app.press('Submit decision');
+  return { app, server, answer: async () => { server.hold.release(); server.hold = null; await settle(); } };
+}
+
+test('KBT-OC2-S2: a reason typed while a re-tier waits stays on screen, and the card says it is not sent', async () => {
+  const { app, server, answer } = await pendingRetier();
+  await app.type('Reason (required)', 'Another reason');
+  await answer();
+  assert.equal(server.cards.get('L1').tier, 'tier-3');
+  assert.equal(server.writes[0].patch.reason, 'Because of this');
+  assert.ok(app.button('Confirm re-tier'), 'the form is still open');
+  assert.equal(propsOf(app.field('Reason (required)')).value, 'Another reason');
+  assert.equal(app.message(), 'status: The tier was changed on the live board. What you typed since then is not sent.');
+});
+
+for (const decision of ['approve', 'deny']) {
+  test(`KBT-OC2-S2: a rationale typed while a decision (${decision}) waits stays on screen, and the card says it is not sent`, async () => {
+    const { app, server, answer } = await pendingDecision(decision);
+    const box = app.field('Rationale');
+    await app.type('Rationale', 'Second thoughts');
+    await answer();
+    assert.equal(server.writes[0].patch.resolution_rationale, 'Because of that');
+    assert.equal(propsOf(app.field('Rationale')).value, 'Second thoughts');
+    assert.equal(app.field('Rationale'), box, 'the same box, so it keeps the focus');
+    assert.equal(app.message(), 'status: The decision was recorded on the live board. What you typed since then is not sent.');
+    assert.ok(!app.button('Submit decision') && !app.button('approve'), 'decided: it cannot be sent again');
+    assert.ok(!app.modal().textContent.includes('needs human review'));
+  });
+}
+
+test('KBT-OC2-S2: with nothing typed meanwhile, or its box emptied, a done re-tier closes its form without a message', async () => {
+  for (const meanwhile of [() => {}, (app) => app.type('Reason (required)', ''), (app) => app.press('Cancel')]) {
+    const { app, answer } = await pendingRetier();
+    await meanwhile(app);
+    await answer();
+    assert.ok(!app.button('Confirm re-tier') && app.button('Unlock to re-tier'), 'the form is closed');
+    assert.equal(app.message(), null);
+    await mounted();
+  }
+  mounted = null;
+});
+
+/* ---------------- an answer that belongs to a replaced connection (KBT-OC2-S3) ---------------- */
+
+for (const action of ['Save', 'Delete', 'Archive', 'Re-tier', 'Save (conflict)']) {
+  test(`KBT-OC2-S3: a late answer to ${action} leaves the board of a new connection to the same server alone`, async () => {
+    const { app, server } = await mountTwo();
+    const conflict = action.endsWith('(conflict)');
+    await app.open('Live one');
+    if (action.startsWith('Save')) await app.type('Title', 'Sent');
+    if (action === 'Re-tier') await fillRetier(app);
+    const held = deferred();
+    server[conflict ? 'hold' : 'holdAnswer'] = held;
+    await ACTIONS[action.split(' ')[0]](app);
+    server.cards.set('L1', governed('L1', 'Newest', { version: 9 }));
+    await app.connectTo(SERVER_URL, 'stand-in');
+    assert.equal(app.connections(), 2, 'a new connection');
+    assert.ok(app.shows('Newest'));
+    const { polls } = server;
+    server.holdPoll = deferred(); // so that a poll cannot hide what the answer did to the board
+    if (conflict) server.failWrite = failure('conflict', 'version conflict', { current: governed('L1', 'Older', { version: 3 }) });
+    held.release();
+    await settle();
+    assert.ok(app.shows('Newest') && !app.shows('Older'), 'the board is as it was');
+    assert.equal(server.polls, polls + 1, 'the new connection is asked for one poll');
+    server.holdPoll.release();
+    await settle();
+    if (conflict) assert.equal(app.message(), stale('live'), 'the card is told');
+    else if (action === 'Re-tier') assert.ok(!app.button('Confirm re-tier'), 'the card is told');
+    else assert.equal(app.title(), null, 'the card is told');
+  });
+}
+
+test('KBT-OC2-S3: the board of a new connection catches up with a write that lands after it was loaded', async () => {
+  const { app, server, answer } = await pendingSave();
+  await app.connectTo(SERVER_URL, 'stand-in');
+  assert.ok(app.shows('Live one'), 'loaded before the write landed');
+  server.cards.set('L2', liveCard('L2', 'Live two, changed'));
+  await answer();
+  assert.equal(app.title(), null);
+  assert.ok(app.shows('Sent') && app.shows('Live two, changed'), 'both come from a poll');
+});
+
+test('KBT-OC2-S3: after a reconnect of the same connection a late answer still reaches the board', async () => {
+  const { app, server, answer } = await pendingSave();
+  await dropConnection(app);
+  server.down = null;
+  await React.act(async () => { await app.conn().retryNow(); });
+  await settle();
+  assert.ok(app.shows('Live one') && !app.conn().isReconnecting());
+  const { polls } = server;
+  await answer();
+  assert.equal(app.connections(), 1);
+  assert.equal(server.polls, polls + 1);
+  assert.ok(app.shows('Sent'));
+  assert.equal(app.title(), null);
+});
+
+/* ---------------- a decision that fails after the card was closed (KBT-OC2-S4) ---------------- */
+
+const NOT_DECIDED = 'The live board did not confirm this decision (network error).';
+test('KBT-OC2-S4: a decision that fails after the card was closed is told in the app\'s notice', async () => {
+  const { app, server, answer } = await pendingDecision();
+  await closeCard(app);
+  server.failWrite = TIMEOUT;
+  await answer();
+  assert.equal(app.notice(), NOT_DECIDED);
+});
+
+test('KBT-OC2-S4: a decision that fails while the card is open is told in the card only', async () => {
+  const { app, server, answer } = await pendingDecision();
+  server.failWrite = TIMEOUT;
+  await answer();
+  assert.equal(app.message(), `alert: ${NOT_DECIDED} Your text is still here.`);
+  assert.equal(propsOf(app.field('Rationale')).value, 'Because of that');
+  assert.ok(!app.notice().includes('did not confirm'));
+});

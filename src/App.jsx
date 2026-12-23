@@ -47,7 +47,7 @@ import { parseDashHash, clearDashHash } from './lib/dash-links.js';
 import { trackLocalEdits } from './lib/local-edit.js';
 import {
   LOCAL, LIVE, STILL_SENDING, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, toldBy,
-  cardAnswer, onAnswer, answerText,
+  cardAnswer, withTypedSince, onAnswer, answerText,
 } from './lib/open-card.js';
 import { tagCatalogNotice, visibleBoardCardIds, isCardArchiveVisible, moreLabel } from './lib/spine-tag-read-status.js';
 
@@ -2837,13 +2837,14 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
     && tierNum(retierTier) < tierNum(draft.tier);
 
   // Confirm → the governed write (see act below). On success we re-lock the field at the
-  // fresh tier and clear the sub-flow; otherwise the card says why, and the typed reason
-  // stays.
+  // fresh tier and clear the sub-flow, unless another reason was typed since; otherwise the
+  // card says why, and the typed reason stays.
   const confirmRetier = async () => {
     if (!canConfirmRetier) return;
     const got = await act('retier', { tier: retierTier, reason: retierReason.trim() });
     if (!got?.done) return;
     if (got.tier != null) setDraft((d) => ({ ...d, tier: got.tier }));
+    if (got.kept) return;
     setRetierOpen(false);
     setRetierReason('');
   };
@@ -2892,9 +2893,11 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
   const provenance = readProvenance(task.created_by);
 
   const rawBadge = task.badge && task.badge.kind === 'escalation' ? task.badge : null;
+  // A rationale typed while the decision was on its way: its box stays (KBT-OC2-S2).
+  const typedSince = !!resolvedLocally && rationale !== '';
   const badge = resolvedLocally
     ? (resolvedLocally.resolution === 'approve'
-        ? null
+        ? (typedSince ? { ...rawBadge, status: 'approved' } : null)
         : { ...rawBadge, status: 'denied', resolution_rationale: resolvedLocally.resolution_rationale })
     : rawBadge;
   const escalationDenied = !!badge && badge.status === 'denied';
@@ -2911,7 +2914,7 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
     const got = await act('resolve', { escalation: badge.id, decision: sent });
     if (!got?.done) return;
     setResolvedLocally(sent);
-    setRationale(''); // sent: it no longer holds the card open
+    if (!got.kept) setRationale(''); // sent: it no longer holds the card open
   };
 
   // ── The card's actions (KBT-TS2-S3, KBT-OC1) ────────────────────────────────
@@ -2922,8 +2925,9 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
   const typedWith = (card, tagName, item) => JSON.stringify([card, tagName, item, retierReason, rationale]);
   const typed = typedWith(draft, newTagName, newChecklistText);
   const newTagId = useRef(null); // kept until the tag is made, so a retry does not make a second one
-  const now = useRef({ open: true, busy: false, typed });
-  useEffect(() => { now.current.typed = typed; }, [typed]);
+  const boxes = { retier: retierReason, resolve: rationale };
+  const now = useRef({ open: true, busy: false, typed, boxes });
+  useEffect(() => { Object.assign(now.current, { typed, boxes }); });
   useEffect(() => {
     const n = now.current;
     n.open = true;
@@ -2953,6 +2957,7 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
     n.busy = false;
     setBusy(null);
     setConfirmDelete(false);
+    got = withTypedSince(action, got, boxes[action], n.boxes[action]);
     const { close, show, notice } = onAnswer(got, { open: n.open, changed: n.typed !== sent });
     if (show) setAnswer({ ...got, typed: sent });
     if (close) onClose();
@@ -3064,7 +3069,7 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
               letterSpacing: '0.12em', textTransform: 'uppercase',
             }}>
               <AlertTriangle size={13} strokeWidth={2} />
-              {escalationDenied ? 'Escalation — denied' : 'Escalation — needs human review'}
+              {escalationDenied ? 'Escalation — denied' : typedSince ? 'Escalation — approved' : 'Escalation — needs human review'}
             </div>
             <div style={fieldLabel}>Reason</div>
             <div style={{
@@ -3214,10 +3219,10 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
                 choice, a rationale, and a submit gated at the server's >=10-char floor.
                 The ONE permitted mutation in MCP mode — gated on canResolve, NOT on
                 read-only (the board's card-writes stay hidden; this does not). */}
-            {showResolveControl && (
+            {(showResolveControl || typedSince) && (
               <div style={{ marginTop: 16, borderTop: `1px solid ${C.amber}33`, paddingTop: 16 }}>
-                <div style={fieldLabel}>Decision</div>
-                <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+                {!typedSince && <div style={fieldLabel}>Decision</div>}
+                {!typedSince && <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
                   {['approve', 'deny'].map((d) => {
                     const active = decision === d;
                     const accent = d === 'deny' ? C.coral : C.mint;
@@ -3234,8 +3239,8 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
                       </button>
                     );
                   })}
-                </div>
-                <label style={fieldLabel}>Rationale (required, min 10 chars)</label>
+                </div>}
+                <label style={fieldLabel}>{typedSince ? 'Rationale (not sent)' : 'Rationale (required, min 10 chars)'}</label>
                 <textarea
                   value={rationale}
                   onChange={(e) => setRationale(e.target.value)}
@@ -3243,7 +3248,7 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
                   placeholder="Why approve or deny? Recorded as the override receipt."
                   style={{ ...input, resize: 'vertical', minHeight: 64, fontFamily: F.body }}
                 />
-                <button
+                {!typedSince && <button
                   type="button"
                   onClick={submitResolve}
                   disabled={!canSubmitResolve}
@@ -3259,7 +3264,7 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
                   }}
                 >
                   {busy === 'resolve' ? 'Resolving…' : 'Submit decision'}
-                </button>
+                </button>}
               </div>
             )}
           </div>
@@ -5554,7 +5559,7 @@ export default function App() {
   // and tasks it was opened with. `board` and `server` are where it belongs until it is closed
   // (KBT-TS2-S3, KBT-OC1-S1); `opened` is what Save compares the form with (open-card.js).
   const [editing, setEditing] = useState(null);
-  // Actions of open cards on their way to a live board: { server, id, before }.
+  // Actions of open cards on their way to a live board: { server, id, before, sent }.
   const [sending, setSending] = useState([]);
   const isNew = !!(editing && editing.isNew);
   const [showSettings, setShowSettings] = useState(false);
@@ -5820,6 +5825,7 @@ export default function App() {
     let conn = null;
     let unsub = () => {};
     let disposed = false;
+    const server = config.mcp.url.trim(); // which server this is: its URL and nothing else (KBT-OC1-S1)
     import('./lib/mcp-connection.js')
       .then(({ createMcpConnectionFromConfig, reconcileSpineModel }) => {
         if (disposed) return;
@@ -5844,10 +5850,10 @@ export default function App() {
           // Auth v1: in-memory token (remember_token: false) passed explicitly; null on
           // initial load so only a remembered (persisted) token auto-connects on reload.
           authToken: inMemoryTokenRef.current || undefined,
-          // `server`: which server this board is from, by its URL and nothing else (KBT-OC1-S1).
-          applyModel: (next) => setSpineModel((prev) => ({ ...reconcileSpineModel(prev, next), server: config.mcp.url.trim() })),
+          applyModel: (next) => setSpineModel((prev) => ({ ...reconcileSpineModel(prev, next), server })),
           includeArchived: () => showArchivedRef.current,
         });
+        conn.server = server;
         spineConnRef.current = conn; // expose to the escalation-resolve handler
         unsub = conn.subscribe((st) => {
           setSpineState(st);
@@ -5953,10 +5959,11 @@ export default function App() {
   // An open card is never replaced by another one: its text would be lost.
   const openCard = (task, isNew) => {
     const server = mcpActive ? spineModel.server : null;
+    const waiting = sendingOf(server, task.id);
     const card = {
       key: uid('open'), task, isNew, board: mcpActive ? LIVE : LOCAL, server,
       columns: activeColumns, tags: activeTags, tasks: baseTasks,
-      opened: openedAs(isNew ? null : task, sendingOf(server, task.id)?.before),
+      opened: openedAs(isNew ? null : task, waiting?.before, waiting?.sent),
     };
     setEditing((cur) => cur || card);
   };
@@ -6011,17 +6018,16 @@ export default function App() {
     if (conn && conn.pollNow) Promise.resolve(conn.pollNow()).catch(() => {});
   };
   // The live board one write goes to. `provider` is null if the connection dropped between
-  // render and the write — handlers bail loudly. Its setSpineModel and reconcileSpine do
-  // nothing once the app shows another server's board: an answer can come after a switch
-  // (KBT-OC1-S1). A closed connection does not poll.
+  // render and the write — handlers bail loudly. An answer can come after the connection was
+  // replaced: setSpineModel then does nothing, and reconcileSpine asks the connection in use,
+  // if it is to the same server (KBT-OC1-S1, KBT-OC2-S3).
   const liveBoard = () => {
     const conn = spineConnRef.current;
-    const server = spineModel?.server;
     return {
       provider: (conn && conn.getProvider && conn.getProvider()) || null,
       model: spineModel,
-      setSpineModel: (next) => setSpineModel((m) => (m && m.server === server ? next(m) : m)),
-      reconcileSpine: () => reconcileSpine(conn),
+      setSpineModel: (next) => { if (spineConnRef.current === conn) setSpineModel(next); },
+      reconcileSpine: () => { if (spineConnRef.current?.server === conn?.server) reconcileSpine(); },
     };
   };
   // The project-targeting read (spec v0.6.0 §Projects): enumerate the spine's live
@@ -6588,7 +6594,7 @@ export default function App() {
         // While it runs, a card opened again must not take these values for confirmed ones.
         const before = action === 'retier' ? { tier: cur?.tier } : {};
         if (save && cur) for (const f of Object.keys(plan.patch)) before[f] = cur[f];
-        const entry = { server, id, before };
+        const entry = { server, id, before, sent: action === 'retier' ? { tier: args.tier } : plan.patch };
         setSending((list) => [...list, entry]);
         try {
           out = await {
@@ -6612,7 +6618,7 @@ export default function App() {
     setEditing((cur) => {
       if (!cur || cur.board !== board || cur.server !== server || cur.task.id !== id) return cur;
       const next = { ...cur };
-      if (save || (action === 'retier' && done)) next.opened = openedAfter(cur.opened, { ...out, changes, told: cur.key === key ? out.told : {} });
+      if (save || (action === 'retier' && done)) next.opened = openedAfter(cur.opened, { ...out, changes }, cur.key === key ? null : cur.task);
       if (save && done) next.isNew = false; // a new card is that saved card from now on
       if (done && action === 'archive') next.task = { ...cur.task, archived_at: out.card.archived_at ?? new Date().toISOString() };
       if (done && action === 'unarchive') next.task = { ...cur.task, archived_at: null };
@@ -6634,7 +6640,8 @@ export default function App() {
     try {
       await provider.escalationResolve(escalationId, { resolution, resolution_rationale });
     } catch (e) {
-      return { result: 'unknown', reason: e?.message || e?.code };
+      const reason = e?.message || e?.code || 'error';
+      return { result: 'unknown', reason, notice: `The live board did not confirm this decision (${reason}).` };
     }
     setSpineModel((m) => {
       if (!m) return m;

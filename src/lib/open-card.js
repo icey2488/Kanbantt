@@ -49,9 +49,13 @@ const omit = (card, fields) => Object.fromEntries(Object.entries(card).filter(([
  *   tried   what a Save tried to store without a confirmation
  *   triedAt the card's version at that time (live only)
  *   told    newer values on the board that the user was told about
- * `sending`: values shown on the board that no answer has confirmed yet, as they were before.
+ * `before`, `sent`: the fields that an action still on its way writes, as they were and as sent.
+ * Where the card shows what was sent, no answer has confirmed that value yet.
  */
-export const openedAs = (task, sending = {}) => ({ base: task && { ...task, ...sending }, tried: {}, told: {} });
+export const openedAs = (task, before = {}, sent = task) => ({ base: task && { ...task, ...whereShown(before, sent, task) }, tried: {}, told: {} });
+
+/** The part of `values` for the fields where the card `task` shows the value in `sent`. */
+const whereShown = (values, sent, task) => Object.fromEntries(Object.entries(values).filter(([f]) => same(f, sent, task)));
 
 /** A tier that is set cannot be edited in the form (only re-tiered). */
 export const tierLocked = (opened) => opened.base?.tier != null;
@@ -91,8 +95,11 @@ export function planSave(board, opened, draft, { current = null, columns = [], t
   return { changes, patch: pick(fields.filter((f) => unsure(f) || !same(f, changes, current)), changes) };
 }
 
-/** `opened` after an action. `changes`: the fields it wrote or tried to write. */
-export function openedAfter(opened, { result, changes = {}, told = {}, version }) {
+/** `opened` after an action. `changes`: the fields it wrote or tried to write. `reopened`: the
+ *  card as its form showed it at opening, if the action was started before that. A field where
+ *  it showed another value stays as it was, so it never counts as changed (KBT-OC2-S1). */
+export function openedAfter(opened, { result, changes = {}, told = {}, version }, reopened = null) {
+  if (reopened) [changes, told] = [whereShown(changes, changes, reopened), {}];
   if (result === 'done') {
     return { ...opened, base: { ...opened.base, ...changes }, tried: omit(opened.tried, changes), told: omit(opened.told, changes) };
   }
@@ -168,6 +175,14 @@ export function cardAnswer(action, board, result, { liveShown = false, reason = 
     : `The live board did not confirm this ${name} (${reason}). ${kept}`);
   return { done: false, close: false, text, notice };
 }
+
+const SENT = { retier: 'The tier was changed on the live board.', resolve: 'The decision was recorded on the live board.' };
+
+/** The answer to a re-tier or a decision, whose box held `sent` then and holds `now` now. A text
+ *  typed since stays in the card (`kept`), and the card says so (KBT-OC2-S2). */
+export const withTypedSince = (action, answer, sent, now) => (
+  answer.done && SENT[action] && now !== sent && now.trim()
+    ? { ...answer, kept: true, lost: true, text: `${SENT[action]} What you typed since then is not sent.` } : answer);
 
 /** What to do with an answer when it arrives. `open`: that card is still on screen;
  *  `changed`: something was typed after the button was pressed. */
