@@ -17,7 +17,9 @@
  *                                              shows "Local (MCP unavailable ·
  *                                              retrying…)" meanwhile; auto-switches
  *                                              to MCP on success if no local edits
- *                                              (otherwise surfaces a switch affordance)
+ *                                              (otherwise surfaces a switch affordance;
+ *                                              a local edit during the automatic switch
+ *                                              stops it and does the same, KBT-LH1-S4)
  *   - mid-session poll strikes ≥ limit       → RECONNECTING state: keeps rendering
  *                                              last-known MCP cards with stale banner;
  *                                              retries with backoff; resumes polling on
@@ -34,8 +36,8 @@
  * and the reconnecting state carries no operation capabilities. Only an applied first
  * snapshot ends recovery; a failed handshake or first poll disconnects the candidate
  * and schedules the next backoff attempt (a 401 from the live attempt instead goes
- * straight to auth-rejected). A superseded attempt's late result (after teardown) is
- * discarded and its candidate disconnected.
+ * straight to auth-rejected). A superseded attempt (teardown) has its candidate closed and
+ * its timeout cancelled at once, and its late result is discarded (KBT-LH1-S3).
  *
  * KBT-LH1: each first-poll call (board_get, card_list) carries the same timeout as the
  * handshake (pingTimeoutMs), so a hanging first poll fails the attempt instead of
@@ -121,9 +123,12 @@ export function toBoardColumns(columns) {
     }));
 }
 
-function withTimeout(promise, ms, schedule, cancel, message = 'mcp ping timeout') {
+/** One provider call of attempt `a`, bounded by `ms`. While it is pending, a.abort() ends
+ *  the wait at once: timer cancelled, the call's own late answer ignored (KBT-LH1-S3). */
+function withTimeout(a, promise, ms, schedule, cancel, message = 'mcp ping timeout') {
   return new Promise((resolve, reject) => {
     const h = schedule(() => reject(Object.assign(new Error(message), { code: 'timeout' })), ms);
+    a.abort = () => { cancel(h); reject(new Error('mcp attempt superseded')); };
     promise.then(
       (v) => { cancel(h); resolve(v); },
       (e) => { cancel(h); reject(e); },
@@ -238,13 +243,18 @@ export function createMcpConnection({
   let authRejected = false;       // true while in AUTH_REJECTED state (no auto-retry; explicit only)
   // Initial-load recovery: when the background retry's handshake succeeds, the
   // handshaken provider is parked here (never exposed) and serverReachable is emitted.
-  // App.jsx auto-switches (no local edits) or surfaces a "switch?" affordance, and
-  // switchToMcp() runs a 'switch' attempt that adopts it as its candidate.
+  // App.jsx asks for the automatic switch, which a local edit prevents (localEdited); its
+  // "switch?" affordance stays up then. switchToMcp() runs a 'switch' attempt that adopts
+  // it as its candidate.
   let pendingMcpProvider = null;
   let pendingMcpResult = null;    // { server, caps } for pendingMcpProvider
   // The ONE live connection attempt, or null (KBT-SC3-S3/SC4-S4).
   let liveAttempt = null;
   let attemptSeq = 0;
+  // A local edit was made in the Local retry loop or stopped an automatic switch: no
+  // automatic switch starts until a switch or connect has succeeded (promote), so a failed
+  // Switch click keeps the protection (KBT-LH1-S4, KBT-TS1-S1). The one place that holds it.
+  let localEdited = false;
 
   function localState(fallback, error) {
     return {
@@ -404,9 +414,7 @@ export function createMcpConnection({
 
   /* ---- a 401: deterministic, a rejected token never heals ---- */
   function authReject(err) {
-    // Supersede a live attempt, if any: its late continuation sees it is no longer
-    // live and only disconnects its candidate.
-    liveAttempt = null;
+    supersedeAttempt();
     stopReconnect();
     unreachableStrikes = 0;
     strikeLimitReached = false;
@@ -426,6 +434,17 @@ export function createMcpConnection({
   /* ---- connection attempts ---- */
   const isLive = (a) => !disposed && liveAttempt === a;
   function endAttempt(a) { if (liveAttempt === a) liveAttempt = null; }
+
+  // Supersede the live attempt, if any: close its candidate and cancel its pending timeout
+  // now, not when its call settles (KBT-LH1-S3). Its continuation sees it is no longer live.
+  function supersedeAttempt() {
+    const a = liveAttempt;
+    if (!a) return;
+    liveAttempt = null;
+    closeProvider(a.candidate);
+    a.candidate = null; // closed: the continuation has nothing left to close
+    if (a.abort) a.abort();
+  }
 
   function readIncludeArchived() {
     return typeof includeArchived === 'function' ? !!includeArchived() : !!includeArchived;
@@ -455,10 +474,11 @@ export function createMcpConnection({
   /**
    * One connection attempt: kind 'connect' (activate), 'reconnect' (backoff timer or
    * Retry now while `reconnecting`) or 'switch' (switchToMcp, adopting the parked
-   * provider whose handshake already succeeded). Never throws.
+   * provider whose handshake already succeeded, if there is one). `automatic`: a switch
+   * the user did not choose, which a local edit stops. Never throws.
    */
-  async function runAttempt(kind, adopted = null) {
-    const a = { id: ++attemptSeq, kind, candidate: adopted ? adopted.provider : null };
+  async function runAttempt(kind, adopted = null, automatic = false) {
+    const a = { id: ++attemptSeq, kind, automatic, candidate: adopted ? adopted.provider : null };
     liveAttempt = a;
     showAttemptStart(a);
     // A subscriber of that notification may have torn the connection down (or superseded
@@ -476,9 +496,9 @@ export function createMcpConnection({
         a.candidate = p;
         // connect() runs the MCP initialize handshake + tools/list and rejects a
         // server missing any REQUIRED_TOOLS (incompatible_server).
-        res = await withTimeout(p.connect(), pingTimeoutMs, schedule, cancel);
+        res = await withTimeout(a, p.connect(), pingTimeoutMs, schedule, cancel);
         // Superseded while the handshake was in flight (teardown): discard, close.
-        if (!isLive(a)) { closeProvider(p); return; }
+        if (!isLive(a)) { closeProvider(a.candidate); return; }
         if (kind === 'reconnect' && !wasConnected) { parkPending(a, res); return; }
       }
       // The first poll, on the PRIVATE candidate. Nothing can reach it meanwhile:
@@ -488,12 +508,12 @@ export function createMcpConnection({
       // instead of holding it live — and Retry now disabled — forever.
       const flags = flagsOf(res.capabilities);
       const incArch = readIncludeArchived();
-      const boardOut = await withTimeout(a.candidate.getBoard(), pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (board_get)');
+      const boardOut = await withTimeout(a, a.candidate.getBoard(), pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (board_get)');
       // Superseded or torn down while board_get was in flight: send no card_list and arm
       // no timeout for it (KBT-LH2-N1).
       if (!isLive(a)) { closeProvider(a.candidate); return; }
       const { cards } = await withTimeout(
-        a.candidate.list({ includeDeleted: false, includeArchived: incArch }),
+        a, a.candidate.list({ includeDeleted: false, includeArchived: incArch }),
         pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (card_list)',
       );
       if (!isLive(a)) { closeProvider(a.candidate); return; }
@@ -519,6 +539,7 @@ export function createMcpConnection({
     const caps = res.capabilities;
     wasConnected = true;
     authRejected = false;
+    localEdited = false;
     savedServer = res.server;
     savedCaps = caps;
     savedFlags = flags;
@@ -541,6 +562,10 @@ export function createMcpConnection({
     discardPending();
     pendingMcpProvider = a.candidate;
     pendingMcpResult = { server: res.server, caps: res.capabilities };
+    showServerReachable();
+  }
+
+  function showServerReachable() {
     state = {
       provider: 'local',
       reconnecting: false,
@@ -829,11 +854,11 @@ export function createMcpConnection({
       // Idempotent teardown (FIX A): flip disposed FIRST so every in-flight continuation
       // (attempt, poll, subscriber notify, applyModel, degradeOnFatal) early-returns,
       // then release the provider and snap state to Local. A live attempt is superseded:
-      // its late result is discarded and its candidate disconnected when it settles.
+      // its candidate is closed now and its late result is discarded.
       if (disposed) return;
       disposed = true;
       authRejected = false;
-      liveAttempt = null;
+      supersedeAttempt();
       pendingFatals = [];
       stopReconnect();
       discardPending();
@@ -857,24 +882,33 @@ export function createMcpConnection({
     /** Manual "retry now" affordance (see retryNow above). */
     retryNow,
 
-    /** Called by App.jsx when the user makes a local card mutation while the initial-load
-     *  retry is active. The connection itself is stateless on this — App.jsx tracks
-     *  localEditedRef and decides whether to auto-switch or show a "switch?" affordance
-     *  when serverReachable becomes true. This method is a no-op hook for parity. */
-    notifyLocalEdited() { /* App.jsx owns local-edit tracking */ },
+    /** Called by App.jsx for every edit that changed the local store. In the Local retry loop
+     *  it prevents the automatic switch. While an AUTOMATIC switch runs, it stops it, up to
+     *  the moment its first snapshot is applied: the candidate is closed and the board stays
+     *  Local with the switch offered (KBT-LH1-S4). At any other time it does nothing. */
+    notifyLocalEdited() {
+      if (disposed) return;
+      if (state.provider === 'local' && state.reconnecting) localEdited = true;
+      if (!liveAttempt || !liveAttempt.automatic) return;
+      localEdited = true;
+      supersedeAttempt();
+      showServerReachable();
+    },
 
-    /** Accept the pending initial-load provider and switch to MCP mode.
-     *  Called by App.jsx either automatically (no local edits) or after user consent
-     *  (local edits made → "switch?" affordance). Runs a 'switch' attempt — the same
-     *  lifecycle as a reconnect: the parked provider stays private until its first
-     *  snapshot is applied; a failed first poll returns to the retry loop. Resolves
-     *  once the attempt has finished. */
-    async switchToMcp() {
-      if (disposed || !pendingMcpProvider || liveAttempt) return;
-      const adopted = { provider: pendingMcpProvider, result: { server: pendingMcpResult.server, capabilities: pendingMcpResult.caps } };
+    /** Switch to the server found reachable and to MCP mode. Called by App.jsx either
+     *  automatically ({ automatic: true }; does nothing after a local edit) or because the
+     *  user chose it (the "switch?" affordance). Runs a 'switch' attempt — the same
+     *  lifecycle as a reconnect: the provider stays private until its first snapshot is applied; a failure returns to
+     *  the retry loop. It adopts the parked provider; after a stopped automatic switch there
+     *  is none left, so the user's switch connects a new one. Resolves once the attempt has
+     *  finished. */
+    async switchToMcp({ automatic = false } = {}) {
+      if (disposed || !state.serverReachable || liveAttempt) return;
+      if (automatic && localEdited) return;
+      const adopted = pendingMcpProvider && { provider: pendingMcpProvider, result: { server: pendingMcpResult.server, capabilities: pendingMcpResult.caps } };
       pendingMcpProvider = null;
       pendingMcpResult = null;
-      await runAttempt('switch', adopted);
+      await runAttempt('switch', adopted, automatic);
     },
   };
 }

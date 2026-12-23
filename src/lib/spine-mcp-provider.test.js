@@ -133,6 +133,92 @@ test('incompatible server (missing a REQUIRED read tool) → connect throws inco
 });
 
 /* ================================================================== */
+/* KBT-LH1-S3: disconnect() while connect() is still running           */
+/* ================================================================== */
+
+/** The harness's fetch, with the real fetch's abort rules (a call on an aborted signal sends
+ *  nothing; an abort rejects a call still waiting for its answer). `sent` lists what went out.
+ *  The answer to the JSON-RPC method `hold` waits for release(). */
+function heldFetch(harness, hold) {
+  const sent = [];
+  let reached;
+  let release;
+  const held = new Promise((r) => { reached = r; });
+  const gate = new Promise((r) => { release = r; });
+  const fetchFn = async (url, init = {}) => {
+    init.signal?.throwIfAborted();
+    const name = init.body ? JSON.parse(init.body).method : init.method;
+    sent.push(name);
+    const answer = await harness.fetchFn(url, init);
+    if (name !== hold) return answer;
+    reached();
+    await Promise.race([gate, new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    })]);
+    return answer;
+  };
+  return { fetchFn, sent, held, release };
+}
+
+/** After the disconnect: no session, and nothing more goes out. */
+async function assertNoSession(provider, sent, before, label) {
+  await new Promise((r) => setTimeout(r, 5));
+  assert.throws(() => provider.getCapabilities(), (e) => e.code === 'not_connected', `${label}: no session`);
+  await assert.rejects(() => provider.getBoard(), (e) => e.code === 'not_connected', `${label}: board_get refused`);
+  assert.deepEqual(sent, before, `${label}: no request after the disconnect`);
+}
+
+test('KBT-LH1-S3: disconnect() during initialize, the initialized notification or tools/list ends connect() with no session and no further request', async () => {
+  for (const hold of ['initialize', 'notifications/initialized', 'tools/list']) {
+    const harness = createMcpTestServer();
+    const { fetchFn, sent, held, release } = heldFetch(harness, hold);
+    const provider = createMCPProvider({ baseUrl: harness.url, fetchFn });
+    const connecting = provider.connect();
+    const failed = assert.rejects(connecting, MCPProviderError, `${hold}: connect() rejects`);
+    await held;
+    const before = [...sent];
+    await provider.disconnect();
+    await provider.disconnect(); // twice is harmless
+    release();
+    await failed;
+    await assertNoSession(provider, sent, before, hold);
+    await harness.close();
+  }
+});
+
+// connect() may still RETURN in the last few microtasks after a disconnect() (its answer was
+// already in), but never into a usable session: disconnect() closes the transport in the same
+// turn, so a call made the moment connect() returns is refused without a request.
+test('KBT-LH1-S3: disconnect() at any moment after tools/list answered, before connect() has returned, leaves no usable session', async () => {
+  let steps = 0;
+  for (;; steps += 1) {
+    const harness = createMcpTestServer();
+    const { fetchFn, sent, held, release } = heldFetch(harness, 'tools/list');
+    const provider = createMCPProvider({ baseUrl: harness.url, fetchFn });
+    const label = `${steps} microtasks after the answer`;
+    let returned = false;
+    let disconnected = false;
+    const connecting = provider.connect().then(async () => {
+      returned = true;
+      if (disconnected) await assert.rejects(() => provider.getBoard(), MCPProviderError, `${label}: a call the moment connect() returns is refused`);
+    }, () => { returned = true; });
+    await held;
+    release();
+    for (let i = 0; i < steps; i += 1) await Promise.resolve();
+    const returnedFirst = returned;
+    const before = [...sent];
+    disconnected = true;
+    await provider.disconnect();
+    await connecting;
+    await assertNoSession(provider, sent, before, label);
+    await harness.close();
+    if (returnedFirst) break;
+    assert.ok(steps < 500, 'connect() returns within the sweep');
+  }
+  assert.ok(steps > 1, `tried several moments (${steps})`);
+});
+
+/* ================================================================== */
 /* board + card round trips                                            */
 /* ================================================================== */
 
