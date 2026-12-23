@@ -17,7 +17,9 @@
  *                                              shows "Local (MCP unavailable ·
  *                                              retrying…)" meanwhile; auto-switches
  *                                              to MCP on success if no local edits
- *                                              (otherwise surfaces a switch affordance)
+ *                                              (otherwise surfaces a switch affordance;
+ *                                              a local edit during the automatic switch
+ *                                              stops it and does the same, KBT-LH1-S4)
  *   - mid-session poll strikes ≥ limit       → RECONNECTING state: keeps rendering
  *                                              last-known MCP cards with stale banner;
  *                                              retries with backoff; resumes polling on
@@ -248,6 +250,9 @@ export function createMcpConnection({
   // The ONE live connection attempt, or null (KBT-SC3-S3/SC4-S4).
   let liveAttempt = null;
   let attemptSeq = 0;
+  // A local edit stopped an automatic switch (KBT-LH1-S4): no automatic switch starts again
+  // until the user has chosen one.
+  let switchStoppedByEdit = false;
 
   function localState(fallback, error) {
     return {
@@ -467,10 +472,11 @@ export function createMcpConnection({
   /**
    * One connection attempt: kind 'connect' (activate), 'reconnect' (backoff timer or
    * Retry now while `reconnecting`) or 'switch' (switchToMcp, adopting the parked
-   * provider whose handshake already succeeded). Never throws.
+   * provider whose handshake already succeeded, if there is one). `automatic`: a switch
+   * the user did not choose, which a local edit stops. Never throws.
    */
-  async function runAttempt(kind, adopted = null) {
-    const a = { id: ++attemptSeq, kind, candidate: adopted ? adopted.provider : null };
+  async function runAttempt(kind, adopted = null, automatic = false) {
+    const a = { id: ++attemptSeq, kind, automatic, candidate: adopted ? adopted.provider : null };
     liveAttempt = a;
     showAttemptStart(a);
     // A subscriber of that notification may have torn the connection down (or superseded
@@ -500,7 +506,7 @@ export function createMcpConnection({
       // instead of holding it live — and Retry now disabled — forever.
       const flags = flagsOf(res.capabilities);
       const incArch = readIncludeArchived();
-      const boardOut = await withTimeout(a, a.candidate.getBoard(),pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (board_get)');
+      const boardOut = await withTimeout(a, a.candidate.getBoard(), pingTimeoutMs, schedule, cancel, 'mcp first poll timeout (board_get)');
       // Superseded or torn down while board_get was in flight: send no card_list and arm
       // no timeout for it (KBT-LH2-N1).
       if (!isLive(a)) { closeProvider(a.candidate); return; }
@@ -553,6 +559,10 @@ export function createMcpConnection({
     discardPending();
     pendingMcpProvider = a.candidate;
     pendingMcpResult = { server: res.server, caps: res.capabilities };
+    showServerReachable();
+  }
+
+  function showServerReachable() {
     state = {
       provider: 'local',
       reconnecting: false,
@@ -869,24 +879,32 @@ export function createMcpConnection({
     /** Manual "retry now" affordance (see retryNow above). */
     retryNow,
 
-    /** Called by App.jsx when the user makes a local card mutation while the initial-load
-     *  retry is active. The connection itself is stateless on this — App.jsx tracks
-     *  localEditedRef and decides whether to auto-switch or show a "switch?" affordance
-     *  when serverReachable becomes true. This method is a no-op hook for parity. */
-    notifyLocalEdited() { /* App.jsx owns local-edit tracking */ },
+    /** Called by App.jsx for every local card mutation. While an AUTOMATIC switch runs, the
+     *  edit stops it, up to the moment its first snapshot is applied: the candidate is
+     *  closed and the board stays Local with the switch offered (KBT-LH1-S4). At any other
+     *  time it does nothing (edits in the Local retry loop are App.jsx's localEditedRef). */
+    notifyLocalEdited() {
+      if (disposed || !liveAttempt || !liveAttempt.automatic) return;
+      switchStoppedByEdit = true;
+      supersedeAttempt();
+      showServerReachable();
+    },
 
-    /** Accept the pending initial-load provider and switch to MCP mode.
-     *  Called by App.jsx either automatically (no local edits) or after user consent
-     *  (local edits made → "switch?" affordance). Runs a 'switch' attempt — the same
-     *  lifecycle as a reconnect: the parked provider stays private until its first
-     *  snapshot is applied; a failed first poll returns to the retry loop. Resolves
-     *  once the attempt has finished. */
-    async switchToMcp() {
-      if (disposed || !pendingMcpProvider || liveAttempt) return;
-      const adopted = { provider: pendingMcpProvider, result: { server: pendingMcpResult.server, capabilities: pendingMcpResult.caps } };
+    /** Switch to the server found reachable and to MCP mode. Called by App.jsx either
+     *  automatically ({ automatic: true }, no local edits) or because the user chose it (the
+     *  "switch?" affordance). Runs a 'switch' attempt — the same lifecycle as a reconnect:
+     *  the provider stays private until its first snapshot is applied; a failure returns to
+     *  the retry loop. It adopts the parked provider; after a stopped automatic switch there
+     *  is none left, so the user's switch connects a new one. Resolves once the attempt has
+     *  finished. */
+    async switchToMcp({ automatic = false } = {}) {
+      if (disposed || !state.serverReachable || liveAttempt) return;
+      if (automatic && switchStoppedByEdit) return;
+      switchStoppedByEdit = false;
+      const adopted = pendingMcpProvider && { provider: pendingMcpProvider, result: { server: pendingMcpResult.server, capabilities: pendingMcpResult.caps } };
       pendingMcpProvider = null;
       pendingMcpResult = null;
-      await runAttempt('switch', adopted);
+      await runAttempt('switch', adopted, automatic);
     },
   };
 }

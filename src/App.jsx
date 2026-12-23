@@ -5802,7 +5802,7 @@ export default function App() {
           // (prevents clobbering in-progress local work). If local edits exist, we let the
           // "server reachable — switch?" affordance (rendered below) handle it explicitly.
           if (st.serverReachable && !localEditedRef.current) {
-            conn.switchToMcp().catch(() => {});
+            conn.switchToMcp({ automatic: true }).catch(() => {});
           }
         });
         conn.connect();
@@ -5920,6 +5920,8 @@ export default function App() {
     if (spineState && spineState.provider === 'local' && spineState.reconnecting) {
       localEditedRef.current = true;
     }
+    // Always report it: the controller stops an automatic switch that is running (KBT-LH1-S4).
+    spineConnRef.current?.notifyLocalEdited?.();
   };
   // TRANSIENT variant — the SAME banner slot/component as surface() (one notice
   // surface, two dismissal policies; no new component), auto-dismissing after ~4s.
