@@ -41,8 +41,34 @@ export function baseInterpreter(pythonPath) {
   return join(home[1], 'python.exe');
 }
 
-/** The helper died, stopped answering or is not the process Node spawned. */
+/** The helper died, stopped answering, sent something that is no answer (KBT-SG1-S6) or is not
+ *  the process Node spawned. */
 export class HelperLostError extends Error {}
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isPid = (v) => Number.isInteger(v) && v >= 0;
+const isText = (v) => typeof v === 'string';
+const isListener = (l) => isObject(l) && isPid(l.pid) && isText(l.address) && (l.name === null || isText(l.name)) && typeof l.member === 'boolean';
+
+/** Every event the helper may send, and whether a message has the fields that event needs. */
+const EVENTS = new Map([
+  ['hello', (e) => isPid(e.pid)],
+  ['started', (e) => isPid(e.pid)],
+  ['failed', (e) => isText(e.step) && Number.isInteger(e.code) && (e.pid === null || isPid(e.pid))],
+  ['exited', (e, capture) => Number.isInteger(e.code) && (!capture || (isText(e.stdout) && isText(e.stderr)))],
+  ['empty', () => true],
+  ['not-empty', (e) => Number.isInteger(e.active)],
+  ['members', (e) => Array.isArray(e.pids) && e.pids.every(isPid)],
+  ['port-owner', (e) => (Array.isArray(e.listeners) ? e.listeners.every(isListener) : Number.isInteger(e.error))],
+]);
+
+/** What is wrong with a parsed message whenever it comes, or null. */
+function malformed(e, capture) {
+  if (!isObject(e)) return 'a message that is not an object';
+  const hasFields = EVENTS.get(e.event);
+  if (!hasFields) return `an unknown event ${JSON.stringify(e.event ?? null).slice(0, 60)}`;
+  return hasFields(e, capture) ? null : `"${e.event}" without the fields it needs`;
+}
 
 export class JobGroup {
   /** Spawns the helper at once. `command` ([exe, ...args]) runs in `cwd` with `env`; without
@@ -55,8 +81,12 @@ export class JobGroup {
     this.empty = command === null; // confirmed: no process is left in the group
     this.helperExited = false;
     this.lost = null;
-    this._inbox = [];
+    this._capture = capture;
+    this._due = ['hello'];    // the events that may come next without being asked for
+    this._afterHello = command === null ? ['port-owner'] : ['started', 'failed'];
+    this._inbox = [];         // those that came before anyone waited for them
     this._waiter = null;
+    this._requests = 0;
     this._turn = Promise.resolve();
     this._stderr = '';
     this.exited = new Promise((r) => { this._onExited = r; });
@@ -89,12 +119,30 @@ export class JobGroup {
     });
   }
 
-  _onLine(line) {
-    let event;
-    try { event = JSON.parse(line); } catch { this._lose('the job helper wrote something that is not JSON'); return; }
-    if (event.event === 'exited') { this.exit = event; this._onExited(event); return; }
+  /** Whether a well-formed message comes at its proper point: it is due by itself, or it
+   *  answers the request that is waiting, by number. Type alone would not do: a stray reply
+   *  can already be on its way when the command is sent (KBT-SG1-S6). A due message is used
+   *  up here: it is replaced by what may follow it. */
+  _inTurn(e) {
+    if (this._due.includes(e.event)) {
+      if (e.event === 'hello') this._due = this._afterHello;
+      else this._due = e.event === 'started' ? ['exited'] : [];
+      return true;
+    }
     const w = this._waiter;
-    if (w && w.types.includes(event.event)) { this._waiter = null; clearTimeout(w.timer); w.resolve(event); } else this._inbox.push(event);
+    return w !== null && w.request !== null && w.request === e.request && w.types.includes(e.event);
+  }
+
+  /** Takes one line of the helper's output. Never throws: anything but a well-formed message
+   *  at its proper point makes the helper lost. */
+  _onLine(line) {
+    let e;
+    try { e = JSON.parse(line); } catch { this._lose('the job helper wrote something that is not JSON'); return; }
+    const wrong = malformed(e, this._capture) ?? (this._inTurn(e) ? null : `"${e.event}" out of turn`);
+    if (wrong) { this._lose(`the job helper (pid ${this.helperPid}) sent ${wrong}`); return; }
+    if (e.event === 'exited') { this.exit = e; this._onExited(e); return; }
+    const w = this._waiter;
+    if (w && w.types.includes(e.event)) { this._waiter = null; clearTimeout(w.timer); w.resolve(e); } else if (!this.lost) this._inbox.push(e);
   }
 
   _lose(why) {
@@ -103,22 +151,24 @@ export class JobGroup {
     if (w) { this._waiter = null; clearTimeout(w.timer); w.reject(new HelperLostError(this.lost)); }
   }
 
-  _expect(types, ms) {
+  /** The next event of one of `types`; with a `request` number, only that request's answer. */
+  _expect(types, ms, request = null) {
     const i = this._inbox.findIndex((e) => types.includes(e.event));
     if (i >= 0) return Promise.resolve(this._inbox.splice(i, 1)[0]);
     if (this.lost) return Promise.reject(new HelperLostError(this.lost));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this._lose(`the job helper (pid ${this.helperPid}) did not answer within ${ms} ms (waiting for ${types.join(' or ')})`), ms);
-      this._waiter = { types, resolve, reject, timer };
+      this._waiter = { types, request, resolve, reject, timer };
     });
   }
 
-  /** One command at a time; its answer is the next event of one of `types`. */
+  /** One command at a time, each with a number of its own that its answer carries back. */
   _request(command, types, ms) {
     const run = this._turn.then(() => {
       if (this.lost) throw new HelperLostError(this.lost);
-      this.child.stdin.write(`${command}\n`);
-      return this._expect(types, ms);
+      const request = this._requests += 1;
+      this.child.stdin.write(`${command} ${request}\n`);
+      return this._expect(types, ms, request);
     });
     this._turn = run.catch(() => {});
     return run;

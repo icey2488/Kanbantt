@@ -600,6 +600,101 @@ test('KBT-LH3-S1: a helper that dies early, is not the process Node spawned, or 
   }
 }));
 
+/** After \`started\`, the helper writes \`line\` as it is. It ends nothing while \`refuse-stop\` is
+ *  set, so only a message nobody should believe can say that the group is empty. */
+const strayLine = (line) => `${REFUSE_STOP}
+start = host.JobHost.start
+
+
+def stray(self, *args):
+    start(self, *args)
+    sys.stdout.write(${JSON.stringify(line)} + "\\n")
+    sys.stdout.flush()
+
+
+host.JobHost.start = stray
+`;
+
+test('KBT-SG1-S6: a malformed or unrequested helper message never counts as a reply', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, async (t) => {
+  // [case, the helper's patch, what makes Node read it, the reason the helper is lost]
+  const cases = [
+    ['null', strayLine('null'), null, /a message that is not an object/],
+    ['an array', strayLine('["empty"]'), null, /a message that is not an object/],
+    ['an unknown event', strayLine('{"event":"vacant"}'), null, /an unknown event "vacant"/],
+    ['`empty` with no stop requested', strayLine('{"event":"empty"}'), null, /"empty" out of turn/],
+    ['a second `started`', strayLine('{"event":"started","pid":4}'), null, /"started" out of turn/],
+    ['`exited` without its code', strayLine('{"event":"exited"}'), null, /"exited" without the fields it needs/],
+    ['`members` without a pids list', `${REFUSE_STOP}
+emit = host.JobHost.emit
+host.JobHost.emit = lambda self, event, **fields: emit(
+    self, event, **{k: v for k, v in fields.items() if k != "pids"})
+`, (group) => group.members(), /"members" without the fields it needs/],
+    // Already on its way when the stop is sent: Node reads it while it waits for the answer.
+    ['`empty` just before the answer to a stop', `${REFUSE_STOP}
+command = host.JobHost.command
+
+
+def early(self, line):
+    if line.startswith("stop"):
+        self.emit("empty")
+    command(self, line)
+
+
+host.JobHost.command = early
+`, (group) => group.stop(), /"empty" out of turn/],
+  ];
+  for (const [name, patch, ask, reason] of cases) {
+    await t.test(name, (tt) => withFixtures(async (defer) => {
+      const stub = makeStub(defer, 'idle');
+      stub.flag('refuse-stop');
+      const group = await stubGroup(defer, stub, { script: patchedHelper(stub, patch) });
+      const settle = (promise) => promise.then((v) => `resolved ${JSON.stringify(v)}`, (e) => `rejected: ${e.message}`);
+      const start = await settle(group.start());
+      const asked = ask ? await settle(ask(group)) : 'nothing asked';
+      if (!ask) await waitUntil(() => group.lost !== null, 'the helper to be lost', 2000).catch(() => { /* asserted below */ });
+      const seen = { lost: group.lost, stop: await settle(group.stop()), empty: group.empty, processAlive: alive(group.pid ?? stub.pids('server')[0]) };
+      tt.diagnostic(`${name}: start: ${start}; asked: ${asked}; lost: ${seen.lost}; stop(): ${seen.stop}; empty: ${seen.empty}; process alive: ${seen.processAlive}`);
+      assert.match(seen.lost ?? 'not lost', reason);
+      if (ask) assert.match(asked, reason, 'it is not taken as the answer');
+      assert.match(seen.stop, reason, 'a later stop() does not succeed');
+      assert.equal(seen.empty, false, 'the group is not confirmed empty');
+    }));
+  }
+
+  await t.test('an early `empty` and the scratch folder: stop() does not succeed and the folder is kept while the process is alive', (tt) => withFixtures(async (defer) => {
+    const stub = makeStub(defer);
+    // While \`early-empty\` is set the job has no kill-on-close either, so the process outlives
+    // its helper: whether the folder is kept then depends on the message alone.
+    const helperScript = patchedHelper(stub, `${REFUSE_STOP}
+start, set_limits = host.JobHost.start, host.set_limits
+host.set_limits = lambda job: None if flag("early-empty") else set_limits(job)
+
+
+def early(self, *args):
+    start(self, *args)
+    if flag("early-empty"):
+        self.emit("empty")
+
+
+host.JobHost.start = early
+`);
+    const real = await startStub(defer, stub, { helperScript, readyTimeoutMs: 1000 }, { unknownGroup: true });
+    defer(() => stub.flag('die')); // runs before the teardown, which waits for the process
+    await real.stopKeepDb();
+    const known = stub.pids('server');
+    stub.mode('idle'); // it never owns the port, so no port check is owed that would keep the folder
+    for (const name of ['refuse-stop', 'early-empty']) stub.flag(name);
+    const restart = await real.restart({ attempts: 1 }).then(() => null, (e) => e);
+    let child = null;
+    await waitUntil(() => { child = stub.pids('server').find((p) => !known.includes(p)) ?? null; return child !== null; }, 'the restarted child to record its PID');
+    const stop = await real.stop().then(() => null, (e) => e);
+    const seen = { processAlive: alive(child), folderKept: existsSync(real.dbDir) };
+    tt.diagnostic(`restart: ${plain(restart)}; stop(): ${plain(stop)}; process alive ${seen.processAlive}, folder kept ${seen.folderKept}`);
+    assert.deepEqual(seen, { processAlive: true, folderKept: true });
+    assert.match(stop?.message ?? 'stop() succeeded', /"stop the group": .*unknown for good: .*"empty" out of turn/);
+  }));
+});
+
 /* ---------------- the helper's setup steps (section 1.2) ---------------- */
 
 test('KBT-LH3-S2: a failure at any helper step refuses the start: before the resume none of the code ran, after it the whole group is gone', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, () => withFixtures(async (defer) => {
@@ -1108,7 +1203,6 @@ test('KBT-LH3-S2: a stop leaves an unrelated process alone', { skip: WINDOWS_ONL
   assert.equal(alive(bystander.pid), true, 'the bystander runs');
 }));
 
-/* ---------------- membership under the real job runner ---------------- */
 /* ---------------- membership under the real job runner ---------------- */
 
 test('KBT-LH3-S2: the interpreter behind the venv launcher and a detached grandchild are members of the group, and ending the group ends both', { skip: WINDOWS_ONLY, timeout: TIMEOUT_MS }, (t) => withFixtures(async (defer) => {
