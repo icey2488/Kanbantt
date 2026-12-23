@@ -6648,6 +6648,9 @@ export default function App() {
       const patch = {};
       if ('effort' in update) patch.effort = update.effort ?? null;
       if ('impact' in update) patch.impact = update.impact ?? null;
+      // Leave out what the card already has; if nothing is left, write nothing (KBT-TS2-S2).
+      for (const k of Object.keys(patch)) if (patch[k] === (cur[k] ?? null)) delete patch[k];
+      if (Object.keys(patch).length === 0) return;
       store.update(taskId, patch, { expected_version: cur.version });
     });
   });

@@ -162,6 +162,38 @@ for (const [label, act] of Object.entries(NO_CHANGE)) {
   });
 }
 
+/** Classify a card: the edits reported, the patches written and the card before and after. */
+function classify({ app, store, seen }, card, update) {
+  const patches = [];
+  const write = store.update;
+  store.update = (id, patch, opts) => { patches.push(patch); return write(id, patch, opts); };
+  const before = store.get(card.id);
+  app.classifyTask(card.id, update);
+  return { reports: seen.reports, patches, before, after: store.get(card.id) };
+}
+const UNCHANGED = {
+  'classifyTask with the same effort and impact': [{ effort: 'low', impact: 'low' }, { effort: 'low', impact: 'low' }],
+  'classifyTask to null and null on a card with neither value set': [{}, { effort: null, impact: null }],
+};
+for (const [label, [values, update]] of Object.entries(UNCHANGED)) {
+  test(`KBT-TS2-S2: ${label} reports no edit and keeps the version`, () => {
+    const ctx = render();
+    const card = ctx.store.create({ title: 'U', column_id: 'todo', ...values });
+    const { reports, patches, before, after } = classify(ctx, card, update);
+    assert.deepEqual({ reports, writes: patches.length, version: after.version }, { reports: 0, writes: 0, version: before.version });
+  });
+}
+test('KBT-TS2-S2: classifyTask that changes only one of effort and impact writes that one and reports the edit', () => {
+  for (const [update, changed] of [[{ effort: 'high', impact: 'low' }, { effort: 'high' }], [{ effort: 'low', impact: 'high' }, { impact: 'high' }]]) {
+    const ctx = render();
+    const { reports, patches, before, after } = classify(ctx, ctx.card, update);
+    assert.deepEqual({ effort: after.effort, impact: after.impact }, update, 'the card has the new values');
+    assert.equal(after.version, before.version + 1, 'one write');
+    assert.equal(reports, 1, 'edits reported');
+    assert.deepEqual(patches, [changed], 'only the changed value is written');
+  }
+});
+
 test('KBT-TS1-S3: saveTask whose content is saved and whose move then throws reports the edit', () => {
   const { app, task, store, card, seen } = render();
   store.move = () => { throw new Error('move failed'); };
