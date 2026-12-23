@@ -1533,11 +1533,17 @@ function assertSwitchOffered({ conn, log }, label) {
 test('KBT-TS1-S1: after a failed Switch click the next successful retry offers the switch and does not switch by itself', async () => {
   for (const [label, edited] of EDITS) {
     for (const fail of ['failConnect', 'failBoard']) {
+      // After a stopped automatic switch the click connects a new provider, so failConnect
+      // fails it at the handshake. After an edit in the retry loop it adopts the parked
+      // provider, whose handshake is done: it fails at the first poll in both cases, and
+      // failConnect only makes the retry after it fail at the handshake.
+      const phase = fail === 'failConnect' && edited === editStoppedSwitch ? 'handshake' : 'first poll';
+      const failed = `click failed at the ${phase}${fail === 'failConnect' ? ', then a retry at the handshake' : ''}`;
       const ctx = await edited();
       const { conn, sched, ref } = ctx;
       assertSwitchOffered(ctx, `${label}, before the click`);
       ref.failConnect = fail === 'failConnect' ? 'unreachable' : null;
-      ref.failBoard = 'unreachable'; // a parked provider has its handshake behind it
+      ref.failBoard = 'unreachable';
       await quietly(() => conn.switchToMcp());                // the click fails
       assert.equal(conn.getState().indicator, mc.LOCAL_RETRYING_INDICATOR, `${label}: the retry loop goes on`);
       await quietly(async () => { if (ref.failConnect) await sched.fire('backoff'); }); // and a retry fails too
@@ -1546,7 +1552,7 @@ test('KBT-TS1-S1: after a failed Switch click the next successful retry offers t
       ref.failBoard = null;
       await sched.fire('backoff');                            // the server is back
       await settle();
-      assertSwitchOffered(ctx, `${label}, ${fail}, after the failed click`);
+      assertSwitchOffered(ctx, `${label}, ${failed}`);
 
       await conn.switchToMcp();                               // the next click works
       assert.ok(isConnected(conn.getState()), `${label}: connected`);
