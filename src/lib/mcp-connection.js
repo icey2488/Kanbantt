@@ -243,16 +243,18 @@ export function createMcpConnection({
   let authRejected = false;       // true while in AUTH_REJECTED state (no auto-retry; explicit only)
   // Initial-load recovery: when the background retry's handshake succeeds, the
   // handshaken provider is parked here (never exposed) and serverReachable is emitted.
-  // App.jsx auto-switches (no local edits) or surfaces a "switch?" affordance, and
-  // switchToMcp() runs a 'switch' attempt that adopts it as its candidate.
+  // App.jsx asks for the automatic switch, which a local edit prevents (localEdited); its
+  // "switch?" affordance stays up then. switchToMcp() runs a 'switch' attempt that adopts
+  // it as its candidate.
   let pendingMcpProvider = null;
   let pendingMcpResult = null;    // { server, caps } for pendingMcpProvider
   // The ONE live connection attempt, or null (KBT-SC3-S3/SC4-S4).
   let liveAttempt = null;
   let attemptSeq = 0;
-  // A local edit stopped an automatic switch (KBT-LH1-S4): no automatic switch starts again
-  // until the user has chosen one.
-  let switchStoppedByEdit = false;
+  // A local edit was made in the Local retry loop or stopped an automatic switch: no
+  // automatic switch starts until a switch or connect has succeeded (promote), so a failed
+  // Switch click keeps the protection (KBT-LH1-S4, KBT-TS1-S1). The one place that holds it.
+  let localEdited = false;
 
   function localState(fallback, error) {
     return {
@@ -537,6 +539,7 @@ export function createMcpConnection({
     const caps = res.capabilities;
     wasConnected = true;
     authRejected = false;
+    localEdited = false;
     savedServer = res.server;
     savedCaps = caps;
     savedFlags = flags;
@@ -879,28 +882,29 @@ export function createMcpConnection({
     /** Manual "retry now" affordance (see retryNow above). */
     retryNow,
 
-    /** Called by App.jsx for every local card mutation. While an AUTOMATIC switch runs, the
-     *  edit stops it, up to the moment its first snapshot is applied: the candidate is
-     *  closed and the board stays Local with the switch offered (KBT-LH1-S4). At any other
-     *  time it does nothing (edits in the Local retry loop are App.jsx's localEditedRef). */
+    /** Called by App.jsx for every edit that changed the local store. In the Local retry loop
+     *  it prevents the automatic switch. While an AUTOMATIC switch runs, it stops it, up to
+     *  the moment its first snapshot is applied: the candidate is closed and the board stays
+     *  Local with the switch offered (KBT-LH1-S4). At any other time it does nothing. */
     notifyLocalEdited() {
-      if (disposed || !liveAttempt || !liveAttempt.automatic) return;
-      switchStoppedByEdit = true;
+      if (disposed) return;
+      if (state.provider === 'local' && state.reconnecting) localEdited = true;
+      if (!liveAttempt || !liveAttempt.automatic) return;
+      localEdited = true;
       supersedeAttempt();
       showServerReachable();
     },
 
     /** Switch to the server found reachable and to MCP mode. Called by App.jsx either
-     *  automatically ({ automatic: true }, no local edits) or because the user chose it (the
-     *  "switch?" affordance). Runs a 'switch' attempt — the same lifecycle as a reconnect:
-     *  the provider stays private until its first snapshot is applied; a failure returns to
+     *  automatically ({ automatic: true }; does nothing after a local edit) or because the
+     *  user chose it (the "switch?" affordance). Runs a 'switch' attempt — the same
+     *  lifecycle as a reconnect: the provider stays private until its first snapshot is applied; a failure returns to
      *  the retry loop. It adopts the parked provider; after a stopped automatic switch there
      *  is none left, so the user's switch connects a new one. Resolves once the attempt has
      *  finished. */
     async switchToMcp({ automatic = false } = {}) {
       if (disposed || !state.serverReachable || liveAttempt) return;
-      if (automatic && switchStoppedByEdit) return;
-      switchStoppedByEdit = false;
+      if (automatic && localEdited) return;
       const adopted = pendingMcpProvider && { provider: pendingMcpProvider, result: { server: pendingMcpResult.server, capabilities: pendingMcpResult.caps } };
       pendingMcpProvider = null;
       pendingMcpResult = null;

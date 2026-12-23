@@ -1377,8 +1377,8 @@ test('KBT-LH1-S3: disconnect during the first poll closes the candidate at once'
 /* ======================= KBT-LH1-S4: a local edit during the switch ======================= */
 
 /** In the Local retry loop with the server back: the next backoff finds it reachable.
- *  `automatic` adds a subscriber that switches by itself on every server-reachable state, as
- *  App.jsx does when its own local-edit flag is not set. */
+ *  `automatic` adds a subscriber that asks for the automatic switch on every server-reachable
+ *  state, as App.jsx does. */
 async function recoveredServerCtx({ automatic }) {
   const ctx = setup();
   const { conn, ref } = ctx;
@@ -1498,6 +1498,78 @@ test('KBT-LH1-S4: a Switch click after a stopped automatic switch that fails ret
   assert.equal(sched.count('backoff'), 1, 'one backoff timer');
   assert.equal(conn.isAttempting(), false);
   conn.disconnect();
+});
+
+/* ======================= KBT-TS1-S1: the protection outlives a failed Switch click ======================= */
+
+/** An edit stopped the running automatic switch; the switch is offered. */
+async function editStoppedSwitch() {
+  const ctx = await automaticSwitch('boardGates');
+  ctx.conn.notifyLocalEdited();
+  ctx.gate.resolve();
+  await settle();
+  ctx.ref.boardGates = null;
+  return ctx;
+}
+/** An edit was made in the Local retry loop before the server came back; the switch is offered. */
+async function editInRetryLoop() {
+  const ctx = await recoveredServerCtx({ automatic: true });
+  assert.equal(ctx.conn.getState().indicator, mc.LOCAL_RETRYING_INDICATOR, 'in the Local retry loop');
+  ctx.conn.notifyLocalEdited();
+  await ctx.sched.fire('backoff');
+  await settle();
+  return ctx;
+}
+const EDITS = [['an edit that stopped an automatic switch', editStoppedSwitch], ['an edit in the Local retry loop', editInRetryLoop]];
+
+/** Still Local with the switch offered: nothing switched, nothing runs. */
+function assertSwitchOffered({ conn, log }, label) {
+  const st = conn.getState();
+  assert.equal(st.indicator, mc.LOCAL_SERVER_REACHABLE_INDICATOR, `${label}: the switch is offered`);
+  assert.equal(conn.isAttempting(), false, `${label}: no switch runs`);
+  assert.equal(applies(log), 0, `${label}: no MCP snapshot replaced the board`);
+}
+
+test('KBT-TS1-S1: after a failed Switch click the next successful retry offers the switch and does not switch by itself', async () => {
+  for (const [label, edited] of EDITS) {
+    for (const fail of ['failConnect', 'failBoard']) {
+      const ctx = await edited();
+      const { conn, sched, ref } = ctx;
+      assertSwitchOffered(ctx, `${label}, before the click`);
+      ref.failConnect = fail === 'failConnect' ? 'unreachable' : null;
+      ref.failBoard = 'unreachable'; // a parked provider has its handshake behind it
+      await quietly(() => conn.switchToMcp());                // the click fails
+      assert.equal(conn.getState().indicator, mc.LOCAL_RETRYING_INDICATOR, `${label}: the retry loop goes on`);
+      await quietly(async () => { if (ref.failConnect) await sched.fire('backoff'); }); // and a retry fails too
+      assert.equal(sched.count('backoff'), 1, `${label}: with one backoff timer`);
+      ref.failConnect = null;
+      ref.failBoard = null;
+      await sched.fire('backoff');                            // the server is back
+      await settle();
+      assertSwitchOffered(ctx, `${label}, ${fail}, after the failed click`);
+
+      await conn.switchToMcp();                               // the next click works
+      assert.ok(isConnected(conn.getState()), `${label}: connected`);
+      conn.disconnect();
+    }
+  }
+});
+
+test('KBT-TS1-S1: a successful switch ends the protection: a later recovery on Local switches by itself again', async () => {
+  for (const [label, edited] of EDITS) {
+    const { conn, sched, ref } = await edited();
+    await conn.switchToMcp();
+    assert.ok(isConnected(conn.getState()), `${label}: connected`);
+    await assert.rejects(conn.getProvider().opFatal('unreachable'));   // back to Local
+    ref.failConnect = 'unreachable';
+    await quietly(() => conn.retryNow());
+    assert.equal(conn.getState().indicator, mc.LOCAL_RETRYING_INDICATOR, `${label}: in the Local retry loop`);
+    ref.failConnect = null;
+    await sched.fire('backoff');
+    await settle(() => isConnected(conn.getState()));
+    assert.ok(isConnected(conn.getState()), `${label}: switched by itself, no edit since the switch`);
+    conn.disconnect();
+  }
 });
 
 test('KBT-LH1-S4: outside an automatic switch a reported edit changes nothing (first connect, Local retry loop, server reachable, connected)', async () => {
