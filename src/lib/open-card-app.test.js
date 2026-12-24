@@ -1512,18 +1512,21 @@ test('KBT-OC3: another card can be opened and saved meanwhile, and each card wai
   await settle();
 });
 
-test('KBT-OC3: the same card id on another server can be opened, and a late answer does not touch it', async () => {
-  const { app, server, other, moveAway, answer } = await closedWaiting('Save');
-  await moveAway();
-  await app.open('Other one');
-  await app.type('Title', 'Typed');
-  await answer();
-  stillOpen(app, 'Typed');
-  assert.equal(app.message(), null);
-  await app.press('Save');
-  assert.equal(app.title(), null);
-  assert.deepEqual([server.writes.length, other.writes.map((w) => w.patch)], [1, [{ title: 'Typed' }]]);
-});
+for (const outcome of ['success', 'failure']) {
+  test(`KBT-OC3: the same card id on another server can be opened, and a late ${outcome} does not touch it`, async () => {
+    const { app, server, other, moveAway, answer } = await closedWaiting('Save');
+    await moveAway();
+    await app.open('Other one');
+    await app.type('Title', 'Typed');
+    if (outcome === 'failure') server.failWrite = TIMEOUT;
+    await answer();
+    stillOpen(app, 'Typed');
+    assert.equal(app.message(), null);
+    await app.press('Save');
+    assert.equal(app.title(), null);
+    assert.deepEqual([server.writes.length, other.writes.map((w) => w.patch)], [1, [{ title: 'Typed' }]]);
+  });
+}
 
 test('KBT-OC3: on its own server a card still waits after the app went to another server and back', async () => {
   const { app, moveAway, answer } = await closedWaiting('Save');
