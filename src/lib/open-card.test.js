@@ -171,22 +171,6 @@ test('KBT-OC1-S6: an unconfirmed live value is sent again until the version of t
   assert.deepEqual(plan({ version: 'v2', title: 'Two' }), { title: 'One' });
 });
 
-test('KBT-OC1-S6: a card opened while a save is on its way starts from the confirmed values', () => {
-  const opened = openedAs({ id: 'c1', title: 'Two' }, { title: 'One' });
-  assert.deepEqual(changesSince(LIVE, opened, { id: 'c1', title: 'Two' }), { title: 'Two' });
-});
-
-test('KBT-OC2-S1: a card opened again takes from an earlier action only the fields where it shows what was sent', () => {
-  const task = { id: 'c1', title: 'Theirs', description: 'sent' };
-  const [before, sent] = [{ title: 'One', description: 'old' }, { title: 'Two', description: 'sent' }];
-  const opened = openedAs(task, before, sent);
-  assert.deepEqual(opened.base, { ...task, description: 'old' });
-  const after = (out) => openedAfter(opened, { changes: sent, ...out }, task);
-  assert.deepEqual(after({ result: 'done' }).base, task);
-  assert.deepEqual(after({ result: 'unknown', version: 1 }).tried, { description: 'sent' });
-  assert.deepEqual(after({ result: 'stale', told: { title: 'x' } }).told, {}, 'this form was not told');
-});
-
 test('KBT-OC1-S3: a column that is gone is never written, and an untouched one is not looked at', () => {
   const at = (board, status, current) => planSave(LOCAL, board, localCard({ status }), { ...BOARD, current });
   assert.equal(at(openedAs(localCard()), 'gone', localCard()).result, 'column');

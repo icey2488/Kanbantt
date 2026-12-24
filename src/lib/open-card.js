@@ -49,13 +49,8 @@ const omit = (card, fields) => Object.fromEntries(Object.entries(card).filter(([
  *   tried   what a Save tried to store without a confirmation
  *   triedAt the card's version at that time (live only)
  *   told    newer values on the board that the user was told about
- * `before`, `sent`: the fields that an action still on its way writes, as they were and as sent.
- * Where the card shows what was sent, no answer has confirmed that value yet.
  */
-export const openedAs = (task, before = {}, sent = task) => ({ base: task && { ...task, ...whereShown(before, sent, task) }, tried: {}, told: {} });
-
-/** The part of `values` for the fields where the card `task` shows the value in `sent`. */
-const whereShown = (values, sent, task) => Object.fromEntries(Object.entries(values).filter(([f]) => same(f, sent, task)));
+export const openedAs = (task) => ({ base: task, tried: {}, told: {} });
 
 /** A tier that is set cannot be edited in the form (only re-tiered). */
 export const tierLocked = (opened) => opened.base?.tier != null;
@@ -95,11 +90,8 @@ export function planSave(board, opened, draft, { current = null, columns = [], t
   return { changes, patch: pick(fields.filter((f) => unsure(f) || !same(f, changes, current)), changes) };
 }
 
-/** `opened` after an action. `changes`: the fields it wrote or tried to write. `reopened`: the
- *  card as its form showed it at opening, if the action was started before that. A field where
- *  it showed another value stays as it was, so it never counts as changed (KBT-OC2-S1). */
-export function openedAfter(opened, { result, changes = {}, told = {}, version }, reopened = null) {
-  if (reopened) [changes, told] = [whereShown(changes, changes, reopened), {}];
+/** `opened` after an action. `changes`: the fields it wrote or tried to write. */
+export function openedAfter(opened, { result, changes = {}, told = {}, version }) {
   if (result === 'done') {
     return { ...opened, base: { ...opened.base, ...changes }, tried: omit(opened.tried, changes), told: omit(opened.told, changes) };
   }
@@ -111,8 +103,6 @@ export function openedAfter(opened, { result, changes = {}, told = {}, version }
 export const toldBy = (changes, current) => pick(Object.keys(changes), current);
 
 /* ---- what the card says ---- */
-
-export const STILL_SENDING = 'An earlier change to this card is still on its way to the live board. You can save when it is done.';
 
 const DONE = { save: 'Saved to', delete: 'Deleted from', archive: 'Archived on', unarchive: 'Unarchived on' };
 const AGAIN = {

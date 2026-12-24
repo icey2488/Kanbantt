@@ -119,7 +119,8 @@ function testServer({ canWrite = true, up = true, caps = {} } = {}) {
   const s = {
     cards: new Map([['L1', liveCard('L1', 'Live one')], ['L2', liveCard('L2', 'Live two')]]),
     writes: [], down: up ? null : 'unreachable', gate: null, hold: null, failWrite: null, edits: 0,
-    polls: 0, refuseArchive: true, 
+    polls: 0, refuseArchive: true,
+    boardKeys: {}, // more keys of the board_get answer
     holdAnswer: null, holdPoll: null, // `hold` is before the write, `holdAnswer` after it
   };
   const guarded = (hooks, fn) => async (...args) => {
@@ -149,7 +150,7 @@ function testServer({ canWrite = true, up = true, caps = {} } = {}) {
       return { server: { name: 'Test server' }, capabilities: { canWrite, ...caps } };
     },
     disconnect() {},
-    getBoard: guarded(hooks, async () => { s.polls += 1; await s.holdPoll?.promise; return { board: { columns: LIVE_COLUMNS, tags: ['live-tag'] } }; }),
+    getBoard: guarded(hooks, async () => { s.polls += 1; await s.holdPoll?.promise; return { board: { columns: LIVE_COLUMNS, tags: ['live-tag'] }, ...s.boardKeys }; }),
     list: guarded(hooks, ({ includeArchived } = {}) => ({
       cards: [...s.cards.values()].filter((c) => includeArchived || !c.archived_at).map((c) => ({ ...c })),
     })),
@@ -1042,29 +1043,7 @@ test('KBT-OC1-S2: text put back after a failed Local save is what the next Save 
   assert.equal(store.get(localCards()[0].id).title, 'Local one');
 });
 
-/* ---------------- C: one write at a time for each card (KBT-OC1-S6) ---------------- */
-
-for (const outcome of ['success', 'failure']) {
-  test(`KBT-OC1-S6: a card closed and opened again while its save runs is not "saved" before the answer (${outcome})`, async () => {
-    const { app, server, answer } = await pendingSave();
-    await app.press('Cancel');
-    await app.open('Sent');
-    await app.force('Save');
-    stillOpen(app, 'Sent');
-    assert.equal(server.writes.length, 1, 'one write at a time');
-    assert.ok(propsOf(app.button('Save')).disabled && propsOf(app.button('Delete')).disabled, 'Save and Delete wait');
-    assert.equal(app.message(), 'status: An earlier change to this card is still on its way to the live board. You can save when it is done.');
-    if (outcome === 'failure') server.failWrite = failure('timeout', 'network error');
-    await answer();
-    server.failWrite = null;
-    stillOpen(app, 'Sent');
-    assert.equal(app.message(), null);
-    await app.press('Save');
-    assert.equal(app.title(), null);
-    assert.equal(server.cards.get('L1').title, 'Sent');
-    assert.equal(server.writes.length, outcome === 'success' ? 1 : 2);
-  });
-}
+/* ---------------- C: an unconfirmed save (KBT-OC1-S6) ---------------- */
 
 test('KBT-OC1-S6: text put back after a live save without an answer is sent, not taken as already stored', async () => {
   const { app, server } = await mountLive();
@@ -1394,86 +1373,301 @@ for (const action of ['save', 'delete']) {
 
 /* ================ KBT-OC2: late answers ================ */
 
-/* ---------------- a card opened again before the answer (KBT-OC2-S1) ---------------- */
+/* ---------------- a card whose action waits cannot be opened (KBT-OC3) ---------------- */
 
 const TIMEOUT = failure('timeout', 'network error');
+const WAITING = 'An earlier change to this card is still on its way to the live board. You can open it when that is done.';
 /** The open card is closed by its backdrop: a re-tier form has a Cancel of its own. */
 const closeCard = (app) => app.click(app.modal());
-
-/** A save of the title "Sent" waits; a poll brings the server's title `shown` back onto the
- *  board; the card is closed and opened again, so its form shows that title. */
-async function reopenedShowing(shown, more) {
-  const pending = await pendingSave();
-  const { app, server } = pending;
-  if (more) server.cards.set('L1', liveCard('L1', shown, more));
-  await app.tick();
-  await closeCard(app);
-  await app.open(shown);
-  stillOpen(app, shown);
-  return pending;
+/** Try to open a card whose action waits, on the board or by `route`. */
+async function staysClosed(app, title, route = (a) => a.open(title)) {
+  await route(app);
+  assert.equal(app.title(), null, 'the card does not open');
+  assert.equal(app.notice(), WAITING);
 }
 
-for (const [outcome, stored] of [['succeeds', 'Sent'], ['fails', 'Live one'], ['is stored but gets no answer', 'Sent']]) {
-  test(`KBT-OC2-S1: the old title in a card opened again is not sent when the first save ${outcome}`, async () => {
-    const { app, server, answer } = await reopenedShowing('Live one');
-    if (outcome !== 'succeeds') server.failWrite = TIMEOUT;
-    if (outcome.startsWith('is stored')) server.cards.set('L1', liveCard('L1', 'Sent', { version: 2 }));
+/** The card "Live one" was closed while its action `name` waits; a poll then shows the card
+ *  as the server still has it. */
+async function closedWaiting(name) {
+  const { app, server, other, moveAway } = await mountTwo({
+    first: name === 'Unarchive' ? { archived_at: '2026-01-02' } : {}, config: { archive: { showArchived: true } },
+  });
+  await app.open('Live one');
+  if (name === 'Save') await app.type('Description', 'Sent');
+  if (name === 'Re-tier') await fillRetier(app);
+  if (name === 'Resolve') { await app.press('approve'); await app.type('Rationale', 'Because of that'); }
+  const held = deferred();
+  server.hold = held;
+  await ACTIONS[name](app);
+  server.hold = null; // only this action waits
+  assert.equal(server.writes.length, 1);
+  await closeCard(app);
+  await app.tick();
+  return { app, server, other, moveAway, answer: async () => { held.release(); await settle(); } };
+}
+
+const NOT_DECIDED = 'The live board did not confirm this decision (network error).';
+for (const name of Object.keys(ACTIONS)) {
+  for (const outcome of ['success', 'failure']) {
+    test(`KBT-OC3: a card closed while its ${name} waits cannot be opened until the answer (${outcome})`, async () => {
+      const { app, server, answer } = await closedWaiting(name);
+      await staysClosed(app, 'Live one');
+      if (outcome === 'failure') server.failWrite = TIMEOUT;
+      await answer();
+      server.failWrite = null;
+      if (outcome === 'failure') assert.equal(app.notice(), name === 'Resolve' ? NOT_DECIDED : `Couldn't ${name.toLowerCase()} — reverted. (network error)`);
+      if (name === 'Delete' && outcome === 'success') {
+        assert.ok(!app.shows('Live one'), 'there is no card to open');
+        return;
+      }
+      await app.open('Live one');
+      stillOpen(app, 'Live one');
+      assert.equal(app.message(), null);
+      await app.type('Title', 'Typed');
+      await app.press('Save');
+      assert.deepEqual(server.writes.slice(1).map((w) => w.patch), [{ title: 'Typed' }], 'only the edited field is sent');
+      assert.equal(app.title(), null);
+      assert.equal(server.cards.get('L1').tier, name === 'Re-tier' && outcome === 'success' ? 'tier-3' : 'tier-2');
+    });
+  }
+}
+
+const SAVES = {
+  succeeds: ['Sent', () => {}],
+  'conflicts with another user\'s title': ['Theirs', (server) => server.cards.set('L1', liveCard('L1', 'Theirs', { version: 5 }))],
+  fails: ['Live one', (server) => { server.failWrite = TIMEOUT; }],
+  'is stored but gets no answer': ['Sent', (server) => { server.failWrite = TIMEOUT; server.cards.set('L1', liveCard('L1', 'Sent', { version: 2 })); }],
+};
+for (const [outcome, [stored, happen]] of Object.entries(SAVES)) {
+  test(`KBT-OC3-S1: a description edited after a title save that ${outcome} is sent alone`, async () => {
+    const { app, server, answer } = await pendingSave();
+    await closeCard(app);
+    await staysClosed(app, 'Sent'); // the board shows the title being saved
+    happen(server);
     await answer();
     server.failWrite = null;
-    stillOpen(app, 'Live one');
+    await app.tick();
+    await app.open(stored);
+    stillOpen(app, stored);
+    await app.type('Description', 'Typed');
     await app.press('Save');
-    assert.deepEqual(server.writes.map((w) => w.patch), [{ title: 'Sent' }], 'the old title is never sent');
+    assert.deepEqual(server.writes.map((w) => w.patch), [{ title: 'Sent' }, { description: 'Typed' }]);
     assert.equal(server.cards.get('L1').title, stored);
     assert.equal(app.title(), null);
   });
 }
 
-test('KBT-OC2-S1: a title edited in a card opened again stops at the title that the first save stored', async () => {
-  const { app, server, answer } = await reopenedShowing('Live one');
-  await app.type('Title', 'Edited');
-  await answer();
+test('KBT-OC3-S2: after a save that sets the first tier, the card opens with that tier and no picker', async () => {
+  const { app, server } = await mountLive();
+  await app.open('Live one');
+  await app.type('Tier', 'tier-1');
+  const held = deferred();
+  server.hold = held;
   await app.press('Save');
-  assert.equal(server.writes.length, 1, 'nothing was sent');
-  stillOpen(app, 'Edited');
-  assert.equal(app.message(), stale('live'));
+  await closeCard(app);
+  await staysClosed(app, 'Live one');
+  held.release();
+  await settle();
+  await app.open('Live one');
+  assert.ok(app.modal().textContent.includes('write-once (set)tier-1'), 'locked at the stored tier');
+  await app.type('Title', 'Typed');
   await app.press('Save');
-  assert.deepEqual([server.writes.at(-1).patch, server.writes.at(-1).expected_version], [{ title: 'Edited' }, 2]);
+  assert.deepEqual(server.writes.map((w) => w.patch), [{ tier: 'tier-1' }, { title: 'Typed' }]);
   assert.equal(app.title(), null);
 });
 
-test('KBT-OC2-S1: another user\'s title in a card opened again is no change of this user', async () => {
-  const { app, server, answer } = await reopenedShowing('Theirs', { version: 5 });
-  await answer(); // a conflict
-  server.cards.set('L1', liveCard('L1', 'Theirs again', { version: 6 }));
-  await app.tick();
-  await app.type('Description', 'Typed');
-  await app.press('Save');
-  assert.deepEqual(server.writes.at(-1).patch, { description: 'Typed' });
-  assert.equal(server.cards.get('L1').title, 'Theirs again');
-  assert.equal(app.title(), null);
-});
-
-for (const outcome of ['success', 'failure']) {
-  test(`KBT-OC2-S1: the old tier in a card opened again is not sent after a late re-tier (${outcome})`, async () => {
-    const { app, server } = await mountTwo();
-    await app.open('Live one');
-    await fillRetier(app);
-    server.hold = deferred();
-    await app.press('Confirm re-tier');
-    await app.tick();
+for (const decision of ['approve', 'deny']) {
+  test(`KBT-OC3-S4: after a decision (${decision}) the card opens without offering it again`, async () => {
+    const { app, server, answer } = await pendingDecision(decision);
     await closeCard(app);
+    await staysClosed(app, 'Live one');
+    // The stand-in server clears the badge for any decision; a denied one keeps it on the board.
+    server.holdPoll = deferred();
+    await answer();
     await app.open('Live one');
-    if (outcome === 'failure') server.failWrite = TIMEOUT;
-    server.hold.release();
-    await settle();
-    server.failWrite = null;
-    await app.type('Title', 'Typed');
-    await app.press('Save');
-    assert.deepEqual(server.writes.at(-1).patch, { title: 'Typed' });
-    assert.equal(server.cards.get('L1').tier, outcome === 'success' ? 'tier-3' : 'tier-2');
-    assert.equal(app.title(), null);
+    stillOpen(app, 'Live one');
+    assert.ok(!app.button('Submit decision') && !app.button('approve'), 'decided');
+    server.holdPoll.release();
   });
 }
+
+test('KBT-OC3: another card can be opened and saved meanwhile, and each card waits for its own answer', async () => {
+  const { app, server, answer } = await closedWaiting('Save');
+  await app.open('Live two');
+  await app.type('Title', 'Saved');
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.equal(server.cards.get('L2').title, 'Saved');
+  await app.open('Saved');
+  await app.type('Title', 'Second');
+  server.hold = deferred();
+  await app.press('Save');
+  await closeCard(app);
+  await staysClosed(app, 'Second');
+  await answer(); // its poll shows the second card as the server still has it
+  await staysClosed(app, 'Saved');
+  await app.open('Live one');
+  stillOpen(app, 'Live one');
+  server.hold.release();
+  await settle();
+});
+
+test('KBT-OC3: the same card id on another server can be opened, and a late answer does not touch it', async () => {
+  const { app, server, other, moveAway, answer } = await closedWaiting('Save');
+  await moveAway();
+  await app.open('Other one');
+  await app.type('Title', 'Typed');
+  await answer();
+  stillOpen(app, 'Typed');
+  assert.equal(app.message(), null);
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.deepEqual([server.writes.length, other.writes.map((w) => w.patch)], [1, [{ title: 'Typed' }]]);
+});
+
+test('KBT-OC3: on its own server a card still waits after the app went to another server and back', async () => {
+  const { app, moveAway, answer } = await closedWaiting('Save');
+  await moveAway();
+  await app.connectTo(SERVER_URL);
+  await staysClosed(app, 'Live one');
+  await answer();
+  await app.open('Live one');
+  stillOpen(app, 'Live one');
+});
+
+test('KBT-OC3: a Local card with the same id can be opened and saved while the live one waits', async () => {
+  const { app, server, answer } = await closedWaiting('Save');
+  await React.act(async () => { store.create({ id: 'L1', title: 'Local twin', column_id: 'todo', priority: 'med', tags: [] }); });
+  await fallBackToLocal(app);
+  await app.open('Local twin');
+  await app.type('Title', 'Typed');
+  await answer();
+  stillOpen(app, 'Typed');
+  assert.equal(app.message(), null);
+  await app.press('Save');
+  assert.equal(app.title(), null);
+  assert.equal(store.get('L1').title, 'Typed');
+  assert.equal(server.writes.length, 1);
+});
+
+/* ---------------- every way to open a card (KBT-OC3) ---------------- */
+
+const anywhere = (match) => all(document.body, match)[0];
+const showView = (app, label) => app.click(anywhere((n) => propsOf(n)['aria-label'] === label));
+const openOnBoard = (app) => app.open('Live one');
+const SWEPT = 'the notice about a sweep that skipped it';
+const ROUTES = {
+  'the board': [() => {}, openOnBoard],
+  'the calendar by month': [(app) => showView(app, 'Calendar'), openOnBoard],
+  'the calendar by day': [async (app) => { await showView(app, 'Calendar'); await app.press('Day', document.body); }, openOnBoard],
+  'the timeline': [(app) => showView(app, 'Timeline'), (app) => {
+    const name = anywhere((n) => n.nodeName === 'SPAN' && plain(n) === 'Live one');
+    return app.click(all(name.parentNode.parentNode, (n) => propsOf(n).onClick)[0]);
+  }],
+  'the matrix': [(app) => showView(app, 'Matrix'), openOnBoard],
+  'the list of cards whose tags were not read': [() => {}, (app) => app.click(anywhere((n) => propsOf(n).title === 'Open this card'))],
+  [SWEPT]: [(app) => app.press('Archive all', document.body), (app) => app.click(anywhere((n) => propsOf(n).title === 'Open "Live one"'))],
+};
+for (const [name, [prepare, route]] of Object.entries(ROUTES)) {
+  test(`KBT-OC3: a card whose save waits is not opened from ${name}`, async () => {
+    const server = testServer({ caps: { canArchive: true } });
+    // The day that the calendar shows as today.
+    const due = new Date(new Date().setHours(0, 0, 0, 0)).toISOString().slice(0, 10);
+    server.cards.set('L1', liveCard('L1', 'Live one', { column_id: 'delivered', due }));
+    server.boardKeys = { tag_catalog_incomplete: true, tag_read_skipped: ['L1'] };
+    const app = await mount({ server });
+    await prepare(app);
+    await route(app);
+    stillOpen(app, 'Live one');
+    await app.type('Description', 'Sent');
+    server.hold = deferred();
+    await app.press('Save');
+    await closeCard(app);
+    await staysClosed(app, 'Live one', route);
+    server.hold.release();
+    await settle();
+    // The message took the place of the sweep's notice, so there the board is used.
+    await (name === SWEPT ? openOnBoard : route)(app);
+    stillOpen(app, 'Live one');
+  });
+}
+
+/* ---------------- the wait always ends (KBT-OC3) ---------------- */
+
+/** The app on the real provider and the real MCP SDK; only the network is a stand-in, and it
+ *  never answers a card_update. A save of the title "Sent" waits. */
+async function pendingOnSdk(t) {
+  const { createMCPProvider } = await import('./spine-mcp-provider.js');
+  const { createMcpTestServer } = await import('./spine-mcp-test-server.js');
+  const server = testServer();
+  let sent = 0;
+  server.makeProvider = (hooks) => {
+    const mcp = createMcpTestServer({ seed: (s) => s.create({ id: 'L1', title: 'Live one', column_id: 'todo' }) });
+    t.after(() => mcp.close());
+    const fetchFn = async (url, init) => {
+      if (server.down === 'auth') return new Response('', { status: 401 });
+      if (server.down) throw new TypeError('Failed to fetch');
+      if (String(init.body).includes('"card_update"')) { sent += 1; return new Promise(() => {}); }
+      return mcp.fetchFn(url, init);
+    };
+    return createMCPProvider({ baseUrl: mcp.url, fetchFn, onFatal: hooks.onFatal });
+  };
+  const app = await mount({ server });
+  const liveShown = async () => {
+    for (let i = 0; i < 100 && !app.shows('Live one'); i += 1) await settle();
+    assert.ok(app.shows('Live one'), 'the live board is shown');
+  };
+  await liveShown();
+  // The SDK's limits for one request, to be run out by the test.
+  const limits = [];
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms !== 60000) return real(fn, ms, ...rest);
+    limits.push(fn);
+    return real(() => {}, 0);
+  };
+  try {
+    await app.open('Live one');
+    await app.type('Title', 'Sent');
+    await app.press('Save');
+  } finally { globalThis.setTimeout = real; }
+  assert.deepEqual([sent, limits.length], [1, 1], 'one request, with one limit of 60 s');
+  const runOut = async () => { await React.act(async () => limits[0]()); await settle(); };
+  return { app, server, liveShown, runOut };
+}
+
+const CLOSED = 'MCP error -32000: Connection closed';
+const ENDINGS = {
+  'no answer comes for 60 seconds': ['MCP error -32001: Request timed out', ({ runOut }) => runOut()],
+  'the connection drops': [CLOSED, ({ app }) => dropConnection(app)],
+  'the connection is replaced': [CLOSED, async ({ app, liveShown }) => { await app.connectTo(SERVER_URL, 'stand-in'); await liveShown(); }],
+  'the app falls back to Local': [CLOSED, async ({ app, server, liveShown }) => {
+    await fallBackToLocal(app);
+    server.down = null;
+    await React.act(async () => { await app.conn().retryNow(); });
+    await liveShown();
+  }],
+};
+for (const [ending, [reason, end]] of Object.entries(ENDINGS)) {
+  test(`KBT-OC3: when ${ending}, the wait ends, the user is told, and the card can be opened`, async (t) => {
+    const pending = await pendingOnSdk(t);
+    const { app } = pending;
+    await closeCard(app);
+    await staysClosed(app, 'Sent');
+    await quietly(() => end(pending));
+    assert.equal(app.notice(), `Couldn't save — reverted. (${reason})`);
+    await app.open('Live one');
+    stillOpen(app, 'Live one');
+  });
+}
+
+test('KBT-OC3: a save without an answer for 60 seconds keeps an open card\'s text and does not call it saved', async (t) => {
+  const { app, runOut } = await pendingOnSdk(t);
+  await quietly(runOut);
+  stillOpen(app, 'Sent');
+  assert.equal(app.message(), 'alert: The live board did not confirm this save (MCP error -32001: Request timed out). Your text is still here.');
+  assert.ok(!propsOf(app.button('Save')).disabled, 'it can be saved again');
+});
 
 /* ---------------- text typed while a re-tier or a decision waits (KBT-OC2-S2) ---------------- */
 
@@ -1593,7 +1787,6 @@ test('KBT-OC2-S3: after a reconnect of the same connection a late answer still r
 
 /* ---------------- a decision that fails after the card was closed (KBT-OC2-S4) ---------------- */
 
-const NOT_DECIDED = 'The live board did not confirm this decision (network error).';
 test('KBT-OC2-S4: a decision that fails after the card was closed is told in the app\'s notice', async () => {
   const { app, server, answer } = await pendingDecision();
   await closeCard(app);

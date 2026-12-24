@@ -46,7 +46,7 @@ import { restoreView } from './lib/views.js';
 import { parseDashHash, clearDashHash } from './lib/dash-links.js';
 import { trackLocalEdits } from './lib/local-edit.js';
 import {
-  LOCAL, LIVE, STILL_SENDING, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, toldBy,
+  LOCAL, LIVE, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, toldBy,
   cardAnswer, withTypedSince, onAnswer, answerText,
 } from './lib/open-card.js';
 import { tagCatalogNotice, visibleBoardCardIds, isCardArchiveVisible, moreLabel } from './lib/spine-tag-read-status.js';
@@ -2790,7 +2790,7 @@ function GanttView({ tasks, events, columns, onTaskClick }) {
 /* ============================================================
    TASK MODAL
    ============================================================ */
-function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, onCreateTag, readOnlyNow, writableNow, tierLocked, sending, canRetier, canResolve, canArchive, canUnarchive, allTasks }) {
+function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, onCreateTag, readOnlyNow, writableNow, tierLocked, canRetier, canResolve, canArchive, canUnarchive, allTasks }) {
   const C = useTheme();
   const [draft, setDraft] = useState(task);
   // A live card that could be edited once keeps its editable form while the connection is
@@ -2820,10 +2820,9 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
   const [retierTier, setRetierTier] = useState(task.tier); // selected new tier (defaults to current)
   const [retierReason, setRetierReason] = useState('');
   // The action that waits for its answer ('save', 'delete', 'archive', 'unarchive', 'retier',
-  // 'resolve'), or null. No other action of this card can start meanwhile, nor while one
-  // started before the card was closed and opened again still runs (KBT-OC1-S6/S7).
+  // 'resolve'), or null. No other action of this card can start meanwhile (KBT-OC1-S6/S7).
   const [busy, setBusy] = useState(null);
-  const blocked = !!busy || sending;
+  const blocked = !!busy;
   const tierNum = (t) => { const m = /^tier-([1-9][0-9]*)$/.exec(t || ''); return m ? Number(m[1]) : null; };
   // Mirror the spine's invariants client-side (the spine still enforces them as the
   // backstop): a re-tier needs a DIFFERENT in-range tier and a non-empty reason.
@@ -2935,7 +2934,7 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
   }, []);
   const act = async (action, args) => {
     const n = now.current;
-    if (n.busy || sending) return null;
+    if (n.busy) return null;
     n.busy = true;
     setBusy(action);
     setAnswer(null);
@@ -3886,13 +3885,13 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
         </fieldset>
         )}
 
-        {(answer || (sending && !busy)) && (
-          <div role={!answer || answer.done ? 'status' : 'alert'} style={{
+        {answer && (
+          <div role={answer.done ? 'status' : 'alert'} style={{
             marginTop: 24, padding: '10px 12px', borderRadius: 7,
-            background: `${!answer || answer.done ? C.mint : C.coral}12`,
-            border: `1px solid ${!answer || answer.done ? C.mint : C.coral}55`,
+            background: `${answer.done ? C.mint : C.coral}12`,
+            border: `1px solid ${answer.done ? C.mint : C.coral}55`,
             fontFamily: F.body, fontSize: 13, lineHeight: 1.5, color: C.text,
-          }}>{answer ? answerText(answer, typed !== answer.typed) : STILL_SENDING}</div>
+          }}>{answerText(answer, typed !== answer.typed)}</div>
         )}
 
         <div style={{
@@ -5559,8 +5558,9 @@ export default function App() {
   // and tasks it was opened with. `board` and `server` are where it belongs until it is closed
   // (KBT-TS2-S3, KBT-OC1-S1); `opened` is what Save compares the form with (open-card.js).
   const [editing, setEditing] = useState(null);
-  // Actions of open cards on their way to a live board: { server, id, before, sent }.
-  const [sending, setSending] = useState([]);
+  // The live cards (cardKey) whose action still waits for its answer. A ref, because the
+  // buttons in a notice keep the openEdit of an earlier render.
+  const waitingRef = useRef(new Set());
   const isNew = !!(editing && editing.isNew);
   const [showSettings, setShowSettings] = useState(false);
   const [lastSync, setLastSync] = useState(null);
@@ -5956,19 +5956,22 @@ export default function App() {
     }
   };
 
-  // An open card is never replaced by another one: its text would be lost.
+  const cardKey = (server, id) => JSON.stringify([server, id]);
+  // An open card is never replaced by another one: its text would be lost. A card whose action
+  // still waits is not opened: what it would show is not confirmed (KBT-OC3).
   const openCard = (task, isNew) => {
     const server = mcpActive ? spineModel.server : null;
-    const waiting = sendingOf(server, task.id);
+    if (waitingRef.current.has(cardKey(server, task.id))) {
+      surface('An earlier change to this card is still on its way to the live board. You can open it when that is done.');
+      return;
+    }
     const card = {
       key: uid('open'), task, isNew, board: mcpActive ? LIVE : LOCAL, server,
       columns: activeColumns, tags: activeTags, tasks: baseTasks,
-      opened: openedAs(isNew ? null : task, waiting?.before, waiting?.sent),
+      opened: openedAs(isNew ? null : task),
     };
     setEditing((cur) => cur || card);
   };
-  /** The action of an open card that still waits for its answer, if any (KBT-OC1-S6). */
-  const sendingOf = (server, id) => sending.find((e) => e.server === server && e.id === id);
   const closeCard = (key) => setEditing((cur) => (cur && cur.key === key ? null : cur));
   const openNew = () => {
     const t = new Date();
@@ -6591,11 +6594,9 @@ export default function App() {
       if (save && cur) changes = plan.changes;
       if (plan.result) out = plan;
       else {
-        // While it runs, a card opened again must not take these values for confirmed ones.
-        const before = action === 'retier' ? { tier: cur?.tier } : {};
-        if (save && cur) for (const f of Object.keys(plan.patch)) before[f] = cur[f];
-        const entry = { server, id, before, sent: action === 'retier' ? { tier: args.tier } : plan.patch };
-        setSending((list) => [...list, entry]);
+        // This always ends: the MCP SDK gives up on a request after 60 s, or when the
+        // connection closes.
+        waitingRef.current.add(cardKey(server, id));
         try {
           out = await {
             save: () => saveTaskMcp(id, plan.patch),
@@ -6606,19 +6607,19 @@ export default function App() {
             resolve: () => handleResolveEscalation(args.escalation, args.decision),
           }[action]();
         } finally {
-          setSending((list) => list.filter((e) => e !== entry));
+          waitingRef.current.delete(cardKey(server, id));
         }
       }
     }
-    // What this card, or the same one opened again meanwhile, knows from now on.
+    // What this card knows from now on, if it is still open.
     const done = out.result === 'done';
     if (action === 'retier' && done) changes = { tier: out.card.tier };
     else if (!save) changes = {};
     if (out.current) out.told = toldBy(changes, out.current);
     setEditing((cur) => {
-      if (!cur || cur.board !== board || cur.server !== server || cur.task.id !== id) return cur;
+      if (!cur || cur.key !== key) return cur;
       const next = { ...cur };
-      if (save || (action === 'retier' && done)) next.opened = openedAfter(cur.opened, { ...out, changes }, cur.key === key ? null : cur.task);
+      if (save || (action === 'retier' && done)) next.opened = openedAfter(cur.opened, { ...out, changes });
       if (save && done) next.isNew = false; // a new card is that saved card from now on
       if (done && action === 'archive') next.task = { ...cur.task, archived_at: out.card.archived_at ?? new Date().toISOString() };
       if (done && action === 'unarchive') next.task = { ...cur.task, archived_at: null };
@@ -7063,7 +7064,7 @@ export default function App() {
               onClose={() => closeCard(editing.key)}
               onCreateTag={live ? () => surface(READONLY_MSG) : createTag}
               readOnlyNow={live && !writable} writableNow={writable}
-              tierLocked={tierLocked(editing.opened)} sending={live && !!sendingOf(editing.server, editing.task.id)}
+              tierLocked={tierLocked(editing.opened)}
               canRetier={live && mcpCanRetier} canResolve={live && mcpCanResolve}
               canArchive={live && mcpCanArchive} canUnarchive={live && mcpCanUnarchive}
               allTasks={own.tasks} />
