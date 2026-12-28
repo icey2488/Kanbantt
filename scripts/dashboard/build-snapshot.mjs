@@ -219,7 +219,9 @@ function repoFromClone(r, at, forBranch) {
   };
 }
 
-export function buildSnapshot(config, { base = '.', now = new Date().toISOString(), useGit = true } = {}) {
+// `findingStats`, when given, receives the findings adapter's counts
+// (repeated_ids) for the console; they are not written to the snapshot.
+export function buildSnapshot(config, { base = '.', now = new Date().toISOString(), useGit = true, findingStats } = {}) {
   // Required, no default (spec "Top level"; review round 2): an unlabeled
   // config could be synthetic data published without its banner.
   if (!DATA_CLASSES.includes(config?.data_class)) throw new BuildError('config-data-class');
@@ -309,7 +311,7 @@ export function buildSnapshot(config, { base = '.', now = new Date().toISOString
   });
   const fi = inputs.findings;
   attempt(fi, { id: 'findings', label: 'Review findings', covers: ['findings'], stale_after_hours: 48 }, fi && exportTime(base, fi), () => {
-    snap.findings = findingRowsFromLog(csvObjects(readText(base, fi.path)), { componentFor: forPacket, source: fi.id || 'findings', includeText: fi.include_text === true });
+    snap.findings = findingRowsFromLog(csvObjects(readText(base, fi.path)), { componentFor: forPacket, source: fi.id || 'findings', includeText: fi.include_text === true, stats: findingStats });
   });
   const sl = inputs.status_lines;
   attempt(sl, { id: 'status-lines', label: 'Work line status', covers: ['requests'], stale_after_hours: 12 }, sl && exportTime(base, sl), () => {
@@ -356,13 +358,15 @@ export function runCli(argv, io = { out: (s) => process.stdout.write(s), err: (s
     try { text = readFileSync(cfgPath, 'utf8'); } catch { return fail('config-unreadable'); }
     let config;
     try { config = JSON.parse(text); } catch { return fail('config-not-json'); }
-    const snap = buildSnapshot(config, { base: dirname(cfgPath), now: a.now || new Date().toISOString(), useGit: a.git });
+    const findingStats = { repeated_ids: 0 };
+    const snap = buildSnapshot(config, { base: dirname(cfgPath), now: a.now || new Date().toISOString(), useGit: a.git, findingStats });
     const result = validateSnapshot(snap);
     if (!result.ok) return fail('snapshot-refused', 1, ` (${describeRefusal(result)})`);
     try { writeFileSync(outPath, JSON.stringify(snap, null, 2)); } catch { return fail('out-write-failed', 1); }
     const bad = snap.sources.filter((s) => s.status !== 'ok');
     // Counts only: no titles, questions or paths in the console output.
     io.out(`wrote snapshot: ${snap.components.length} components, ${snap.requests.length} requests, ${snap.reviews.length} review rows, ${snap.repos.length} repos, ${snap.sources.length} sources (${bad.length} not ok), ${result.warnings.length} warnings\n`);
+    if (findingStats.repeated_ids) io.out(`finding rows with a repeated id, given a distinct one: ${findingStats.repeated_ids}\n`);
     return 0;
   } catch (e) {
     return fail(e instanceof BuildError ? e.code : 'internal', e instanceof BuildError ? 2 : 1);

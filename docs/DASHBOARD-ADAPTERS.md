@@ -331,6 +331,15 @@ are ignored): `Date`, `Task ID`, `Packet`, `Artifact` (optional), `Commit`,
 
 `findingRowsFromLog(rows, opts)` reads `Finding ID`, `Date`, `Packet`, `Seat`,
 `Area`, `Severity`, `Disposition`, and `Summary` only with `includeText`.
+Rows without a `Finding ID` or a readable `Date` are skipped. A log may reuse
+an ID, for example across two review rounds: the first row keeps it, and each
+later row gets the ID plus `#2`, `#3` and so on in log order, skipping any
+value that is itself a `Finding ID` in the same log. No row is dropped for a
+repeated ID, so each one counts as its own finding. With `opts.stats` the
+adapter sets `stats.repeated_ids` to the number of rows renamed, and the
+builder prints that number when it is not zero (a count only, never an ID).
+The validator is unchanged: a snapshot that itself holds duplicate finding IDs
+is still refused.
 
 ### Status lines CSV → requests
 

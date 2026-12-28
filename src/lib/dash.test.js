@@ -18,7 +18,7 @@ import { parseDashHash, buildDashHash, clearDashHash, safeHref } from './dash-li
 import { redactText, sanitizeError } from './dash-redact.js';
 import { demoSnapshot } from './dash-demo.js';
 import {
-  parseCsv, csvObjects, parseDriftReport, applyDriftReport, reviewRowsFromLog, requestsFromStatusLines,
+  parseCsv, csvObjects, parseDriftReport, applyDriftReport, reviewRowsFromLog, findingRowsFromLog, requestsFromStatusLines,
   requestsFromBoard, branchesFromGit, toIso, classifyVerdict, normalizeRevision, artifactOf, isDriftTime,
 } from './dash-adapters.js';
 import { VIEW_IDS, BOARD_VIEWS, restoreView } from './views.js';
@@ -1388,6 +1388,76 @@ test('B review log: phase words are whole words, and an implementation word wins
   ].join('\n');
   assert.deepEqual(reviewRowsFromLog(csvObjects(csv), { reviewSeats: ['seat-A'] }).map((x) => x.phase), ['implementation', 'implementation', 'design', 'implementation']);
 });
+
+// ---- findings log: repeated Finding IDs ------------------------------------
+
+const findingsCsv = (...rows) => ['Finding ID,Date,Packet,Seat,Severity,Disposition,Summary', ...rows].join('\n');
+
+test('findings log: a repeated ID keeps every row; the first keeps its ID and later ones get distinct, repeatable IDs', () => {
+  const csv = findingsCsv(
+    'EX-1,12/1/2026,widget-r1,seat-A,High,Pending,first',
+    'EX-2,12/1/2026,widget-r1,seat-A,Low,Pending,other',
+    'EX-1,12/2/2026,widget-r2,seat-B,Medium,Pending,second',
+    'EX-1,12/3/2026,widget-r3,seat-A,Low,Pending,third',
+  );
+  const stats = {};
+  const rows = findingRowsFromLog(csvObjects(csv), { includeText: true, stats });
+  assert.deepEqual(rows.map((f) => [f.id, f.summary]), [['EX-1', 'first'], ['EX-2', 'other'], ['EX-1#2', 'second'], ['EX-1#3', 'third']]);
+  assert.equal(stats.repeated_ids, 2);
+  assert.deepEqual(findingRowsFromLog(csvObjects(csv), { includeText: true }), rows, 'same input, same ids');
+  const r = validateSnapshot(minimal({ findings: rows }));
+  assert.equal(r.ok, true, r.errors.join('; '));
+  assert.equal(r.snapshot.findings.length, 4);
+});
+
+test('findings log: a new ID never collides with a real ID in the same input, before or after it, even on a skipped row', () => {
+  const rows = findingRowsFromLog(csvObjects(findingsCsv(
+    'EX-1#2,12/1/2026,w,seat-A,High,Pending,real suffix before',
+    'EX-1,12/1/2026,w,seat-A,High,Pending,first',
+    'EX-1,12/2/2026,w,seat-A,High,Pending,second',
+    'EX-1#2,12/2/2026,w,seat-A,High,Pending,real suffix again',
+    'EX-1#3,12/3/2026,w,seat-A,High,Pending,real suffix after',
+    'EX-1#4,not a date,w,seat-A,High,Pending,skipped row',
+  )), { includeText: true });
+  assert.deepEqual(rows.map((f) => f.id), ['EX-1#2', 'EX-1', 'EX-1#5', 'EX-1#2#2', 'EX-1#3']);
+});
+
+test('findings log: a skipped row does not take the ID from the first kept row; unique IDs are unchanged and count zero', () => {
+  const stats = {};
+  const rows = findingRowsFromLog(csvObjects(findingsCsv(
+    'EX-1,not a date,w,seat-A,High,Pending,skipped',
+    'EX-1,12/2/2026,w,seat-A,High,Pending,kept',
+    'EX-2,12/2/2026,w,seat-A,High,Pending,kept',
+  )), { stats });
+  assert.deepEqual(rows.map((f) => f.id), ['EX-1', 'EX-2']);
+  assert.equal(stats.repeated_ids, 0);
+});
+
+test('findings log builder CLI: repeated IDs build a snapshot and print a count only; unique IDs print no such line', () => withTmp((dir) => {
+  const out = join(dir, 'snap.json');
+  const build = (csv) => {
+    writeTmp(join(dir, 'findings.csv'), csv);
+    writeTmp(join(dir, 'cfg.json'), JSON.stringify({ data_class: 'synthetic', inputs: { findings: { path: 'findings.csv', include_text: true } } }));
+    const o = { out: '', err: '' };
+    const code = runCli(['node', 'build-snapshot.mjs', '--config', join(dir, 'cfg.json'), '--out', out, '--no-git'], { out: (s) => { o.out += s; }, err: (s) => { o.err += s; } });
+    return { code, ...o };
+  };
+  const row = (id, day) => `${id},12/${day}/2026,packet-text,seat-text,High,Pending,summary-text`;
+  const repeated = build(findingsCsv(row('EX-1', 1), row('EX-1', 2), row('EX-1', 3)));
+  assert.equal(repeated.code, 0, repeated.err);
+  assert.match(repeated.out, /^finding rows with a repeated id, given a distinct one: 2$/m);
+  for (const text of ['EX-1', 'packet-text', 'seat-text', 'summary-text']) assert.ok(!(repeated.out + repeated.err).includes(text), text);
+  const snap = JSON.parse(readFileSync(out, 'utf8'));
+  assert.equal(snap.findings.length, 3);
+  assert.equal(validateSnapshot(snap).ok, true);
+  const unique = build(findingsCsv(row('EX-1', 1), row('EX-2', 2)));
+  assert.equal(unique.code, 0, unique.err);
+  assert.ok(!unique.out.includes('repeated'));
+  // The validator is not loosened: the same IDs written by hand are refused.
+  const hand = validateSnapshot({ ...snap, findings: snap.findings.map((f) => ({ ...f, id: 'EX-1' })) });
+  assert.equal(hand.ok, false);
+  assert.ok(hand.error_codes.includes('duplicate-id:finding'));
+}));
 
 // ---- A9: redaction and bounded CLI errors --------------------------------
 
