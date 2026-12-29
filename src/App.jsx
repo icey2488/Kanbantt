@@ -45,6 +45,10 @@ import { THEMES, F, ThemeContext, useTheme, useNarrow } from './theme.js';
 import { restoreView } from './lib/views.js';
 import { parseDashHash, clearDashHash } from './lib/dash-links.js';
 import { trackLocalEdits } from './lib/local-edit.js';
+import {
+  LOCAL, LIVE, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, toldBy,
+  cardAnswer, withTypedSince, onAnswer, answerText,
+} from './lib/open-card.js';
 import { tagCatalogNotice, visibleBoardCardIds, isCardArchiveVisible, moreLabel } from './lib/spine-tag-read-status.js';
 
 /* global __APP_VERSION__, __GIT_COMMIT__ */
@@ -216,14 +220,14 @@ const READONLY_MSG = 'Live spine view is read-only';
 
 // Content fields the edit modal can change. `status` is excluded — a column
 // change is a move(), not an update() (update never repositions).
-const EDITABLE_FIELDS = ['title', 'description', 'priority', 'tags', 'checklist', 'startDate', 'dueDate'];
+const EDITABLE_FIELDS = ['title', 'description', 'priority', 'tags', 'checklist', 'startDate', 'dueDate', 'effort', 'impact', 'depends_on'];
 
-// Minimal, field-scoped patch: only the editable fields whose value actually
-// changed between the current card and the edited draft. Never a whole card.
+// Minimal, field-scoped patch: only the editable fields that the draft has and whose
+// value differs from the current card. Never a whole card.
 function diffPatch(current, draft) {
   const patch = {};
   for (const f of EDITABLE_FIELDS) {
-    if (JSON.stringify(current?.[f]) !== JSON.stringify(draft?.[f])) patch[f] = draft[f];
+    if (f in draft && JSON.stringify(current?.[f]) !== JSON.stringify(draft?.[f])) patch[f] = draft[f];
   }
   return patch;
 }
@@ -2786,9 +2790,14 @@ function GanttView({ tasks, events, columns, onTaskClick }) {
 /* ============================================================
    TASK MODAL
    ============================================================ */
-function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCreateTag, readOnly, mcpWritable, canRetier, onRetier, canResolve, onResolveEscalation, canArchive, canUnarchive, onArchive, onUnarchive, allTasks }) {
+function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, onCreateTag, readOnlyNow, writableNow, tierLocked, canRetier, canResolve, canArchive, canUnarchive, allTasks }) {
   const C = useTheme();
   const [draft, setDraft] = useState(task);
+  // A live card that could be edited once keeps its editable form while the connection is
+  // away: the typed text stays on screen, and Save says why it cannot save (KBT-TS2-S3).
+  const [mcpWritable, setMcpWritable] = useState(writableNow);
+  if (writableNow && !mcpWritable) setMcpWritable(true);
+  const readOnly = readOnlyNow && !mcpWritable;
   const [newTagInput, setNewTagInput] = useState(false);
   const [newTagName, setNewTagName] = useState('');
   const [newChecklistText, setNewChecklistText] = useState('');
@@ -2798,10 +2807,9 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
   // not delete a card). Only the MCP path arms it; local delete stays immediate.
   const [confirmDelete, setConfirmDelete] = useState(false);
   // tier is WRITE-ONCE on the spine via card_update (settable while null; a non-null
-  // tier can't be changed there). Lock the plain control once set so the user can't
-  // queue a doomed update. The GOVERNED re-tier (card_retier) is the ONE sanctioned
+  // tier can't be changed there). `tierLocked`: lock the plain control once set so the user
+  // can't queue a doomed update. The GOVERNED re-tier (card_retier) is the ONE sanctioned
   // way to change a set tier — gated on canRetier, surfaced as a deliberate sub-flow.
-  const tierLocked = task.tier != null;
 
   // ── Governed re-tier sub-flow (card_retier) ─────────────────────────────────
   // A FOCUSED, isolated action — NOT bundled with the title/AC save. Two-step +
@@ -2811,40 +2819,33 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
   const [retierOpen, setRetierOpen] = useState(false);
   const [retierTier, setRetierTier] = useState(task.tier); // selected new tier (defaults to current)
   const [retierReason, setRetierReason] = useState('');
-  const [retiering, setRetiering] = useState(false);
+  // The action that waits for its answer ('save', 'delete', 'archive', 'unarchive', 'retier',
+  // 'resolve'), or null. No other action of this card can start meanwhile (KBT-OC1-S6/S7).
+  const [busy, setBusy] = useState(null);
+  const blocked = !!busy;
   const tierNum = (t) => { const m = /^tier-([1-9][0-9]*)$/.exec(t || ''); return m ? Number(m[1]) : null; };
   // Mirror the spine's invariants client-side (the spine still enforces them as the
   // backstop): a re-tier needs a DIFFERENT in-range tier and a non-empty reason.
   const retierChanged = retierTier != null && retierTier !== draft.tier;
   const retierReasonOk = retierReason.trim().length > 0;
-  const canConfirmRetier = retierChanged && retierReasonOk && !retiering;
+  const canConfirmRetier = retierChanged && retierReasonOk && !blocked;
   // reduces_control cue: a DOWNGRADE (new tier number < current) weakens oversight.
   // No coral when new_tier >= current. draft.tier is the current (re-)locked value.
   const retierDowngrade = retierChanged
     && tierNum(retierTier) != null && tierNum(draft.tier) != null
     && tierNum(retierTier) < tierNum(draft.tier);
 
-  // Confirm → the governed write. The parent (onRetier) owns the optimistic apply +
-  // the SHARED loud-revert path (snap-back + persistent banner) and hands back the
-  // fresh Card on success; we re-lock the field at that fresh tier and clear the
-  // sub-flow. On failure the parent already surfaced the loud banner + snapped the
-  // board back, so we just close the sub-flow (re-locking at the unchanged value) —
-  // we do NOT invent a second, modal-local error surface.
+  // Confirm → the governed write (see act below). On success we re-lock the field at the
+  // fresh tier and clear the sub-flow, unless another reason was typed since; otherwise the
+  // card says why, and the typed reason stays.
   const confirmRetier = async () => {
     if (!canConfirmRetier) return;
-    setRetiering(true);
-    try {
-      const card = await onRetier(task.id, retierTier, retierReason.trim());
-      if (card && card.tier != null) setDraft((d) => ({ ...d, tier: card.tier }));
-      setRetierOpen(false);
-      setRetierReason('');
-    } catch {
-      // Loud-revert already fired in the parent (banner + board snap-back). Close.
-      setRetierOpen(false);
-      setRetierReason('');
-    } finally {
-      setRetiering(false);
-    }
+    const got = await act('retier', { tier: retierTier, reason: retierReason.trim() });
+    if (!got?.done) return;
+    if (got.tier != null) setDraft((d) => ({ ...d, tier: got.tier }));
+    if (got.kept) return;
+    setRetierOpen(false);
+    setRetierReason('');
   };
   // Cancel → re-lock the field, discard the reason, reset the picker to current.
   const cancelRetier = () => {
@@ -2857,28 +2858,13 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
   // Gated on canArchive / canUnarchive — each derived from its OWN advertised tool,
   // INDEPENDENT of canWrite (spec §Discovery: a read-only mirror can still archive;
   // a card_archive-only server is a valid one-way archiver, so the two affordances
-  // gate separately). The parent handler (onArchive/onUnarchive) sources
-  // expected_version from the LIVE spineModel card exactly as onRetier does — never
-  // from this modal's snapshot. Reason is omitted → the server's audited
-  // "manual_archive"/"manual_unarchive" default. On success the modal closes (the
-  // card just changed visibility class); on failure the parent already surfaced the
-  // persistent banner + snapped the board back, so we only clear the busy state.
+  // gate separately). The parent sources expected_version from the LIVE spineModel card,
+  // never from this modal's snapshot. Reason is omitted → the server's audited
+  // "manual_archive"/"manual_unarchive" default. It closes the card only when it really
+  // succeeded and no typed text would be lost (KBT-OC1-S7).
   const archivedNow = task.archived_at != null;
-  const showArchiveControl = !isNew && (archivedNow ? (canUnarchive && !!onUnarchive) : (canArchive && !!onArchive));
-  const [archiving, setArchiving] = useState(false);
-  const confirmArchiveToggle = async () => {
-    if (archiving) return;
-    setArchiving(true);
-    try {
-      if (archivedNow) await onUnarchive(task.id);
-      else await onArchive(task.id);
-      onClose();
-    } catch {
-      // Loud-revert already fired in the parent (banner + snap-back). Stay open.
-    } finally {
-      setArchiving(false);
-    }
-  };
+  const showArchiveControl = !isNew && (archivedNow ? canUnarchive : canArchive);
+  const archiving = busy === 'archive' || busy === 'unarchive';
 
   const fieldLabel = {
     fontFamily: F.mono, fontSize: 10, color: C.textMuted,
@@ -2898,8 +2884,6 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
   // (section closes); deny → the badge flips to the denied receipt.
   const [decision, setDecision] = useState(null);       // 'approve' | 'deny' | null
   const [rationale, setRationale] = useState('');
-  const [resolving, setResolving] = useState(false);
-  const [resolveError, setResolveError] = useState(null);
   const [resolvedLocally, setResolvedLocally] = useState(null); // null | { resolution, resolution_rationale }
 
   // Dispatch provenance (spec v0.7.0), read-only: present only for agent-minted cards.
@@ -2908,9 +2892,11 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
   const provenance = readProvenance(task.created_by);
 
   const rawBadge = task.badge && task.badge.kind === 'escalation' ? task.badge : null;
+  // A rationale typed while the decision was on its way: its box stays (KBT-OC2-S2).
+  const typedSince = !!resolvedLocally && rationale !== '';
   const badge = resolvedLocally
     ? (resolvedLocally.resolution === 'approve'
-        ? null
+        ? (typedSince ? { ...rawBadge, status: 'approved' } : null)
         : { ...rawBadge, status: 'denied', resolution_rationale: resolvedLocally.resolution_rationale })
     : rawBadge;
   const escalationDenied = !!badge && badge.status === 'denied';
@@ -2919,20 +2905,63 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
   // is never inerted — the board's card-writes stay hidden, this one mutation does not.
   const showResolveControl = !!badge && badge.status === 'unresolved' && !!canResolve;
   const rationaleOk = rationale.trim().length >= 10;   // mirror the server's >=10 floor
-  const canSubmitResolve = showResolveControl && decision != null && rationaleOk && !resolving;
+  const canSubmitResolve = showResolveControl && decision != null && rationaleOk && !blocked;
 
   const submitResolve = async () => {
     if (!canSubmitResolve) return;
-    setResolving(true);
-    setResolveError(null);
+    const sent = { resolution: decision, resolution_rationale: rationale.trim() };
+    const got = await act('resolve', { escalation: badge.id, decision: sent });
+    if (!got?.done) return;
+    setResolvedLocally(sent);
+    if (!got.kept) setRationale(''); // sent: it no longer holds the card open
+  };
+
+  // ── The card's actions (KBT-TS2-S3, KBT-OC1) ────────────────────────────────
+  // onAction resolves with an answer (open-card.js) once the card's board has decided; until
+  // then no action can be pressed again. A late answer finds out from `now` whether this card
+  // is still open and whether anything was typed since.
+  const [answer, setAnswer] = useState(null); // shown in the card, with what was typed by then
+  const typedWith = (card, tagName, item) => JSON.stringify([card, tagName, item, retierReason, rationale]);
+  const typed = typedWith(draft, newTagName, newChecklistText);
+  const newTagId = useRef(null); // kept until the tag is made, so a retry does not make a second one
+  const boxes = { retier: retierReason, resolve: rationale };
+  const now = useRef({ open: true, busy: false, typed, boxes });
+  useEffect(() => { Object.assign(now.current, { typed, boxes }); });
+  useEffect(() => {
+    const n = now.current;
+    n.open = true;
+    return () => { n.open = false; };
+  }, []);
+  const act = async (action, args) => {
+    const n = now.current;
+    if (n.busy) return null;
+    n.busy = true;
+    setBusy(action);
+    setAnswer(null);
+    let sent = typed;
+    let got;
     try {
-      await onResolveEscalation(badge.id, { resolution: decision, resolution_rationale: rationale.trim() });
-      setResolvedLocally({ resolution: decision, resolution_rationale: rationale.trim() });
+      let card = draft;
+      if (action === 'save') {
+        card = withBoxes();
+        sent = typedWith(card, '', '');
+        n.typed = sent;
+      }
+      const unsent = [retierReason.trim() && 're-tier reason', rationale.trim() && 'rationale'].filter(Boolean);
+      got = await onAction(action, card, { ...args, unsent });
     } catch (e) {
-      setResolveError((e && e.message) || 'resolve failed');
-    } finally {
-      setResolving(false);
+      console.error(e);
+      got = cardAnswer(action, null, 'unsure'); // it may have been stored or not (KBT-OC1-S9)
     }
+    n.busy = false;
+    setBusy(null);
+    setConfirmDelete(false);
+    got = withTypedSince(action, got, boxes[action], n.boxes[action]);
+    const { close, show, notice } = onAnswer(got, { open: n.open, changed: n.typed !== sent });
+    if (show) setAnswer({ ...got, typed: sent });
+    if (close) onClose();
+    if (notice) onNotice(notice);
+    return got;
   };
 
   const toggleTag = (tagId) => {
@@ -2943,23 +2972,44 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
     });
   };
 
-  const submitNewTag = () => {
+  // The card with the tag or the checklist item typed in its box.
+  const withNewTag = (card) => {
     const n = newTagName.trim();
-    if (!n) { setNewTagInput(false); setNewTagName(''); return; }
+    if (!n) return card;
     const color = TAG_COLOR_CYCLE[tags.length % TAG_COLOR_CYCLE.length];
-    const tag = { id: uid('tag'), name: n.toLowerCase().replace(/\s+/g, '-'), color };
+    newTagId.current ||= uid('tag');
+    const tag = { id: newTagId.current, name: n.toLowerCase().replace(/\s+/g, '-'), color };
     onCreateTag(tag);
-    setDraft({ ...draft, tags: [...(draft.tags || []), tag.id] });
+    newTagId.current = null;
+    return { ...card, tags: [...(card.tags || []), tag.id] };
+  };
+  const withNewItem = (card) => {
+    const t = newChecklistText.trim();
+    if (!t) return card;
+    return { ...card, checklist: [...(card.checklist || []), { id: uid('ck'), text: t, done: false }] };
+  };
+
+  const submitNewTag = () => {
+    setDraft(withNewTag(draft));
     setNewTagName('');
     setNewTagInput(false);
   };
 
   const addChecklistItem = () => {
-    const t = newChecklistText.trim();
-    if (!t) return;
-    const item = { id: uid('ck'), text: t, done: false };
-    setDraft({ ...draft, checklist: [...(draft.checklist || []), item] });
+    if (!newChecklistText.trim()) return;
+    setDraft(withNewItem(draft));
     setNewChecklistText('');
+  };
+
+  // Save includes what is still typed in both boxes, and empties them, as Enter does
+  // (KBT-OC1-S4). In a browser the tag box has lost focus, and so was submitted, before.
+  const withBoxes = () => {
+    const card = withNewItem(withNewTag(draft));
+    setDraft(card);
+    setNewTagName('');
+    setNewTagInput(false);
+    setNewChecklistText('');
+    return card;
   };
 
   const toggleChecklistItem = (id) => {
@@ -3018,7 +3068,7 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
               letterSpacing: '0.12em', textTransform: 'uppercase',
             }}>
               <AlertTriangle size={13} strokeWidth={2} />
-              {escalationDenied ? 'Escalation — denied' : 'Escalation — needs human review'}
+              {escalationDenied ? 'Escalation — denied' : typedSince ? 'Escalation — approved' : 'Escalation — needs human review'}
             </div>
             <div style={fieldLabel}>Reason</div>
             <div style={{
@@ -3168,10 +3218,10 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
                 choice, a rationale, and a submit gated at the server's >=10-char floor.
                 The ONE permitted mutation in MCP mode — gated on canResolve, NOT on
                 read-only (the board's card-writes stay hidden; this does not). */}
-            {showResolveControl && (
+            {(showResolveControl || typedSince) && (
               <div style={{ marginTop: 16, borderTop: `1px solid ${C.amber}33`, paddingTop: 16 }}>
-                <div style={fieldLabel}>Decision</div>
-                <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+                {!typedSince && <div style={fieldLabel}>Decision</div>}
+                {!typedSince && <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
                   {['approve', 'deny'].map((d) => {
                     const active = decision === d;
                     const accent = d === 'deny' ? C.coral : C.mint;
@@ -3188,8 +3238,8 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
                       </button>
                     );
                   })}
-                </div>
-                <label style={fieldLabel}>Rationale (required, min 10 chars)</label>
+                </div>}
+                <label style={fieldLabel}>{typedSince ? 'Rationale (not sent)' : 'Rationale (required, min 10 chars)'}</label>
                 <textarea
                   value={rationale}
                   onChange={(e) => setRationale(e.target.value)}
@@ -3197,12 +3247,7 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
                   placeholder="Why approve or deny? Recorded as the override receipt."
                   style={{ ...input, resize: 'vertical', minHeight: 64, fontFamily: F.body }}
                 />
-                {resolveError && (
-                  <div style={{ marginTop: 8, color: C.coral, fontFamily: F.mono, fontSize: 11 }}>
-                    {resolveError}
-                  </div>
-                )}
-                <button
+                {!typedSince && <button
                   type="button"
                   onClick={submitResolve}
                   disabled={!canSubmitResolve}
@@ -3214,11 +3259,11 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
                     cursor: canSubmitResolve ? 'pointer' : 'not-allowed',
                     fontFamily: F.mono, fontSize: 12, fontWeight: 700,
                     letterSpacing: '0.06em', textTransform: 'uppercase',
-                    opacity: resolving ? 0.7 : 1,
+                    opacity: busy === 'resolve' ? 0.7 : 1,
                   }}
                 >
-                  {resolving ? 'Resolving…' : 'Submit decision'}
-                </button>
+                  {busy === 'resolve' ? 'Resolving…' : 'Submit decision'}
+                </button>}
               </div>
             )}
           </div>
@@ -3381,8 +3426,8 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
                           cursor: canConfirmRetier ? 'pointer' : 'not-allowed',
                           fontFamily: F.mono, fontSize: 12, fontWeight: 700,
                           letterSpacing: '0.06em', textTransform: 'uppercase',
-                          opacity: retiering ? 0.7 : 1,
-                        }}>{retiering ? 'Re-tiering…' : 'Confirm re-tier'}</button>
+                          opacity: busy === 'retier' ? 0.7 : 1,
+                        }}>{busy === 'retier' ? 'Re-tiering…' : 'Confirm re-tier'}</button>
                         <button type="button" onClick={cancelRetier} style={{
                           background: 'transparent', border: `1px solid ${C.border}`, color: C.textMuted,
                           padding: '9px 16px', borderRadius: 7, cursor: 'pointer',
@@ -3602,6 +3647,8 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
               <label style={fieldLabel}>Status</label>
               <select value={draft.status} onChange={(e) => setDraft({ ...draft, status: e.target.value })}
                 style={{ ...input, cursor: 'pointer' }}>
+                {/* Without this option the browser would show the first column as selected (KBT-OC1-S3). */}
+                {!columns.some((c) => c.id === draft.status) && <option value={draft.status} disabled>(column removed)</option>}
                 {columns.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
               </select>
             </div>
@@ -3838,6 +3885,15 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
         </fieldset>
         )}
 
+        {answer && (
+          <div role={answer.done ? 'status' : 'alert'} style={{
+            marginTop: 24, padding: '10px 12px', borderRadius: 7,
+            background: `${answer.done ? C.mint : C.coral}12`,
+            border: `1px solid ${answer.done ? C.mint : C.coral}55`,
+            fontFamily: F.body, fontSize: 13, lineHeight: 1.5, color: C.text,
+          }}>{answerText(answer, typed !== answer.typed)}</div>
+        )}
+
         <div style={{
           display: 'flex', justifyContent: 'space-between',
           alignItems: 'center', marginTop: 24,
@@ -3849,11 +3905,11 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
               // Armed confirm (MCP-writable only): a stray click can't tombstone.
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontFamily: F.body, fontSize: 13, color: C.text }}>Delete this card?</span>
-                <button onClick={() => onDelete(draft.id)} style={{
+                <button onClick={() => act('delete')} disabled={blocked} style={{
                   background: C.coral, border: 'none', color: C.isLight ? '#fff' : C.bg,
-                  padding: '9px 12px', borderRadius: 7, cursor: 'pointer',
-                  fontFamily: F.body, fontSize: 13, fontWeight: 600,
-                }}>Delete</button>
+                  padding: '9px 12px', borderRadius: 7, cursor: blocked ? 'default' : 'pointer',
+                  fontFamily: F.body, fontSize: 13, fontWeight: 600, opacity: blocked ? 0.6 : 1,
+                }}>{busy === 'delete' ? 'Deleting…' : 'Delete'}</button>
                 <button onClick={() => setConfirmDelete(false)} style={{
                   background: 'transparent', border: `1px solid ${C.border}`, color: C.textMuted,
                   padding: '9px 12px', borderRadius: 7, cursor: 'pointer',
@@ -3863,7 +3919,7 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
             ) : (
               // First click: arm the confirm on the MCP path; delete immediately in
               // local mode (existing behavior — local delete is unchanged).
-              <button onClick={() => (mcpWritable ? setConfirmDelete(true) : onDelete(draft.id))} style={{
+              <button onClick={() => (mcpWritable ? setConfirmDelete(true) : act('delete'))} disabled={blocked} style={{
                 background: 'transparent', border: `1px solid ${C.border}`,
                 color: C.coral, padding: '9px 12px', borderRadius: 7,
                 cursor: 'pointer', display: 'flex', alignItems: 'center',
@@ -3880,12 +3936,12 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
                 Single-click, no confirm arm: unlike delete, archive is reversible
                 (unarchive) and the server enforces the escalation gate loudly. */}
             {showArchiveControl && (
-              <button onClick={confirmArchiveToggle} disabled={archiving} style={{
+              <button onClick={() => act(archivedNow ? 'unarchive' : 'archive')} disabled={blocked} style={{
                 background: 'transparent', border: `1px solid ${C.border}`,
                 color: C.textMuted, padding: '9px 12px', borderRadius: 7,
-                cursor: archiving ? 'default' : 'pointer', display: 'flex', alignItems: 'center',
+                cursor: blocked ? 'default' : 'pointer', display: 'flex', alignItems: 'center',
                 gap: 6, fontFamily: F.body, fontSize: 13,
-                opacity: archiving ? 0.6 : 1,
+                opacity: blocked ? 0.6 : 1,
               }}>
                 {archivedNow
                   ? <ArchiveRestore size={14} strokeWidth={1.5} />
@@ -3901,12 +3957,12 @@ function TaskModal({ task, tags, columns, onSave, onDelete, onClose, isNew, onCr
               cursor: 'pointer', fontFamily: F.body, fontSize: 13,
             }}>{readOnly ? 'Close' : 'Cancel'}</button>
             {!readOnly && (
-            <button onClick={() => onSave(draft)} style={{
+            <button onClick={() => act('save')} disabled={blocked} style={{
               background: C.ice, border: 'none',
               color: C.isLight ? '#fff' : C.bg,
-              padding: '9px 18px', borderRadius: 7, cursor: 'pointer',
-              fontFamily: F.body, fontSize: 13, fontWeight: 600,
-            }}>Save</button>
+              padding: '9px 18px', borderRadius: 7, cursor: blocked ? 'default' : 'pointer',
+              fontFamily: F.body, fontSize: 13, fontWeight: 600, opacity: blocked ? 0.6 : 1,
+            }}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
             )}
           </div>
         </div>
@@ -5498,8 +5554,14 @@ export default function App() {
   useEffect(() => {
     if (view !== 'dashboard' && typeof window !== 'undefined') clearDashHash(window.location, window.history);
   }, [view]);
+  // The open card, or null: { key, task, isNew, board, server, opened } plus the columns, tags
+  // and tasks it was opened with. `board` and `server` are where it belongs until it is closed
+  // (KBT-TS2-S3, KBT-OC1-S1); `opened` is what Save compares the form with (open-card.js).
   const [editing, setEditing] = useState(null);
-  const [isNew, setIsNew] = useState(false);
+  // The live cards (cardKey) whose action still waits for its answer. A ref, because the
+  // buttons in a notice keep the openEdit of an earlier render.
+  const waitingRef = useRef(new Set());
+  const isNew = !!(editing && editing.isNew);
   const [showSettings, setShowSettings] = useState(false);
   const [lastSync, setLastSync] = useState(null);
   const [otherTabChanged, setOtherTabChanged] = useState(false);
@@ -5576,7 +5638,8 @@ export default function App() {
   //   mcpReadOnly — a read pair only (board_get + card_list); the board is a
   //     read-only mirror and every write affordance is gated off (drag/edit/delete).
   // During RECONNECTING both are treated as read-only (writes blocked, stale banner shown).
-  // SPLIT-BRAIN: in BOTH MCP modes the local canonical store is left untouched — a
+  // SPLIT-BRAIN: in BOTH MCP modes the local canonical store is left untouched (except by
+  // a card that was opened on the Local board and is still open, KBT-TS2-S3) — a
   // writable spine reconciles into transient React state (spineModel), so a later
   // disconnected boot can never mistake a stale mirror for local truth (see the
   // connection effect's guard). card_create stays deferred — see canCreate below.
@@ -5762,15 +5825,17 @@ export default function App() {
     let conn = null;
     let unsub = () => {};
     let disposed = false;
+    const server = config.mcp.url.trim(); // which server this is: its URL and nothing else (KBT-OC1-S1)
     import('./lib/mcp-connection.js')
       .then(({ createMcpConnectionFromConfig, reconcileSpineModel }) => {
         if (disposed) return;
         // SPLIT-BRAIN GUARD: applyModel lands polled board_get/card_list snapshots
         // ONLY in transient React state (setSpineModel), NEVER in the card store (the
         // Local canonical in localStorage). Combined with every store-mutating handler
-        // short-circuiting on mcpActive, the local board is left byte-for-byte untouched
-        // while a spine is connected, so a later disconnected boot (or a boot with a
-        // writable token) can never mistake a stale read-only mirror for local truth.
+        // short-circuiting on mcpActive (an open Local card excepted: it writes its own
+        // content, never the mirror's), the local board holds no spine data, so a later
+        // disconnected boot (or a boot with a writable token) can never mistake a stale
+        // read-only mirror for local truth.
         // Do NOT route spineModel into the store.
         //
         // PURGE-RULE GUARD (spec v0.4.0 §Archive): the poll's replace is wrapped in
@@ -5785,9 +5850,10 @@ export default function App() {
           // Auth v1: in-memory token (remember_token: false) passed explicitly; null on
           // initial load so only a remembered (persisted) token auto-connects on reload.
           authToken: inMemoryTokenRef.current || undefined,
-          applyModel: (next) => setSpineModel((prev) => reconcileSpineModel(prev, next)),
+          applyModel: (next) => setSpineModel((prev) => ({ ...reconcileSpineModel(prev, next), server })),
           includeArchived: () => showArchivedRef.current,
         });
+        conn.server = server;
         spineConnRef.current = conn; // expose to the escalation-resolve handler
         unsub = conn.subscribe((st) => {
           setSpineState(st);
@@ -5890,20 +5956,34 @@ export default function App() {
     }
   };
 
+  const cardKey = (server, id) => JSON.stringify([server, id]);
+  // An open card is never replaced by another one: its text would be lost. A card whose action
+  // still waits is not opened: what it would show is not confirmed (KBT-OC3).
+  const openCard = (task, isNew) => {
+    const server = mcpActive ? spineModel.server : null;
+    if (waitingRef.current.has(cardKey(server, task.id))) {
+      surface('An earlier change to this card is still on its way to the live board. You can open it when that is done.');
+      return;
+    }
+    const card = {
+      key: uid('open'), task, isNew, board: mcpActive ? LIVE : LOCAL, server,
+      columns: activeColumns, tags: activeTags, tasks: baseTasks,
+      opened: openedAs(isNew ? null : task),
+    };
+    setEditing((cur) => cur || card);
+  };
+  const closeCard = (key) => setEditing((cur) => (cur && cur.key === key ? null : cur));
   const openNew = () => {
     const t = new Date();
     const defaultStatus = columns.find((c) => c.id === 'todo')?.id || columns[0]?.id || 'todo';
-    setEditing({
-      id: 'new', title: '', description: '', status: defaultStatus,
+    openCard({
+      // The card's real id from the start, so saving it again can never make a second card.
+      id: globalThis.crypto.randomUUID(), title: '', description: '', status: defaultStatus,
       startDate: iso(t), dueDate: iso(addDays(t, 3)),
       priority: 'med', tags: [], checklist: [],
-    });
-    setIsNew(true);
+    }, true);
   };
-  const openEdit = (task) => {
-    setEditing(task);
-    setIsNew(false);
-  };
+  const openEdit = (task) => openCard(task, false);
   /* ---- mutation plumbing ------------------------------------------------ */
   const surface = (msg) => setNotice(msg);
   // Wraps EVERY handler that writes to the card store: an edit that changed the store is
@@ -5933,19 +6013,25 @@ export default function App() {
   };
 
   // ── Pass 2b write-through helpers (used only on the MCP-writable path) ────
-  // The active spine provider (board writes go through it). null if the
-  // connection dropped between render and the write — handlers bail loudly.
-  const spineProvider = () => {
-    const conn = spineConnRef.current;
-    return (conn && conn.getProvider && conn.getProvider()) || null;
-  };
   // Secondary reconciliation backstop: nudge ONE poll after a successful write so
   // any server-side side effect (a neighbor re-rank, a cleared badge) reconciles
   // without waiting up to 5s. The returned Card is the PRIMARY reconcile; this is
   // belt-and-suspenders. Fire-and-forget — the optimistic state stands until it lands.
-  const reconcileSpine = () => {
-    const conn = spineConnRef.current;
+  const reconcileSpine = (conn = spineConnRef.current) => {
     if (conn && conn.pollNow) Promise.resolve(conn.pollNow()).catch(() => {});
+  };
+  // The live board one write goes to. `provider` is null if the connection dropped between
+  // render and the write — handlers bail loudly. An answer can come after the connection was
+  // replaced: setSpineModel then does nothing, and reconcileSpine asks the connection in use,
+  // if it is to the same server (KBT-OC1-S1, KBT-OC2-S3).
+  const liveBoard = () => {
+    const conn = spineConnRef.current;
+    return {
+      provider: (conn && conn.getProvider && conn.getProvider()) || null,
+      model: spineModel,
+      setSpineModel: (next) => { if (spineConnRef.current === conn) setSpineModel(next); },
+      reconcileSpine: () => { if (spineConnRef.current?.server === conn?.server) reconcileSpine(); },
+    };
   };
   // The project-targeting read (spec v0.6.0 §Projects): enumerate the spine's live
   // projects once per WRITABLE session so creates can target one. null = not yet
@@ -6025,16 +6111,18 @@ export default function App() {
 
   // Spec conflict protocol: try the op; on `conflict`, inspect meta.current —
   // a tombstone drops the change with a notice, otherwise reapply ONCE onto the
-  // fresh version; a second conflict surfaces. Never recreate a card.
-  const withConflict = (attempt) => {
-    try { attempt(); return; }
+  // fresh version; a second conflict surfaces. Never recreate a card. Returns what the op
+  // returned, or false after a failure; `say(text, truth)` tells the user about that.
+  const withConflict = (attempt, say = surface) => {
+    try { return attempt(); }
     catch (e) {
-      if (e?.code !== 'conflict') { console.error(e); surface('Something went wrong'); return; }
-      if (e.meta?.current?.deleted_at) { surface('That card was deleted'); return; }
-      try { attempt(); }
+      if (e?.code !== 'conflict') { console.error(e); say('Something went wrong', 'unknown'); return false; }
+      if (e.meta?.current?.deleted_at) { say('That card was deleted', 'gone'); return false; }
+      try { return attempt(); }
       catch (e2) {
-        if (e2?.code === 'conflict') { surface('Edit conflicted — please try again'); return; }
-        console.error(e2); surface('Something went wrong');
+        if (e2?.code === 'conflict') { say('Edit conflicted — please try again', 'stale'); return false; }
+        console.error(e2); say('Something went wrong', 'unknown');
+        return false;
       }
     }
   };
@@ -6051,8 +6139,7 @@ export default function App() {
   // prior on unproven truth); the field writes keep the same three-way branch
   // inline pending the same consolidation.
   const moveTaskMcp = async (draggedId, target) => {
-    const provider = spineProvider();
-    const model = spineModel;
+    const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
     if (!provider || !model) { surface('No live spine connection — move not sent.'); return; }
     const dragged = model.cards.find((c) => c.id === draggedId && !c.deleted_at);
     if (!dragged) return;
@@ -6089,8 +6176,7 @@ export default function App() {
   // (the unsorted-drop case) is coerced to null — same as the tier `?? null`
   // treatment — since `undefined` never survives JSON serialization to the wire.
   const classifyTaskMcp = async (taskId, update) => {
-    const provider = spineProvider();
-    const model = spineModel;
+    const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
     if (!provider || !model) { surface('No live spine connection — classify not sent.'); return; }
     const cur = model.cards.find((c) => c.id === taskId && !c.deleted_at);
     if (!cur) { surface('That card was deleted'); return; }
@@ -6117,48 +6203,41 @@ export default function App() {
     }
   };
 
-  const saveTaskMcp = async (task) => {
-    if (!task.title.trim()) return;
-    const provider = spineProvider();
-    const model = spineModel;
-    if (!provider || !model) { surface('No live spine connection — changes not sent.'); return; }
-    const cur = model.cards.find((c) => c.id === task.id && !c.deleted_at);
-    if (!cur) { surface('That card was deleted'); setEditing(null); return; }
-    // Patch only the spine-Card fields the modal edits and only those that actually
-    // changed. A column change is a move, not an update — it never travels here.
-    const patch = {};
-    if (task.title !== cur.title) patch.title = task.title;
-    // description: the narrative body (spec v0.8.0). Diffed against the current card so an
-    // unchanged body is never re-sent; '' means an empty body (not "unchanged").
-    if ((task.description || '') !== (cur.description || '')) patch.description = task.description || '';
-    if ((task.acceptance_criteria || '') !== (cur.acceptance_criteria || '')) patch.acceptance_criteria = task.acceptance_criteria || '';
-    if ((task.tier ?? null) !== (cur.tier ?? null)) patch.tier = task.tier ?? null;
-    if ((task.effort ?? null) !== (cur.effort ?? null)) patch.effort = task.effort ?? null;
-    if ((task.impact ?? null) !== (cur.impact ?? null)) patch.impact = task.impact ?? null;
-    if ((task.due ?? null) !== (cur.due ?? null)) patch.due = task.due ?? null;
-    // depends_on: order-insensitive diff; [] = clear per spec (null → validation_failed).
-    const taskDepsKey = JSON.stringify([...(task.depends_on || [])].sort());
-    const curDepsKey = JSON.stringify([...(cur.depends_on || [])].sort());
-    if (taskDepsKey !== curDepsKey) patch.depends_on = task.depends_on || [];
-    setEditing(null); // close immediately; the edit shows optimistically behind it
-    if (Object.keys(patch).length === 0) return; // nothing changed → no write
+  // The actions of an open card, which stays open until they return: what happened
+  // ({ result, reason, notice, … }, see cardAnswer in open-card.js) is told inside that card.
+  const failedOnSpine = (e, notice, prior) => {
+    const result = failureTruth(e);
+    return {
+      result, reason: e?.message || e?.code, notice, version: prior.version,
+      ...(result === 'stale' ? { current: { ...prior, ...e.meta.current } } : {}),
+    };
+  };
+  // `patch`: only the fields the user changed (planSave). A column change is a move, not an
+  // update — it never travels here.
+  const saveTaskMcp = async (id, patch) => {
+    const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
+    if (!provider || !model) return { result: 'offline' };
+    const cur = model.cards.find((c) => c.id === id && !c.deleted_at);
+    if (!cur) return { result: 'gone' };
+    if (Object.keys(patch).length === 0) return { result: 'done' }; // nothing changed → no write
     const prior = cur; // CAPTURE the full pre-optimistic card (snap-back's restore/re-insert source)
     const expected_version = cur.version;
     setSpineModel((m) => (m ? { ...m, cards: m.cards.map((c) => // OPTIMISTIC
-      c.id === task.id ? { ...c, ...patch } : c) } : m));
+      c.id === id ? { ...c, ...patch } : c) } : m));
     try {
-      const card = await provider.cardUpdate(task.id, { ...patch, expected_version });
+      const card = await provider.cardUpdate(id, { ...patch, expected_version });
       setSpineModel((m) => (m ? { ...m, cards: m.cards.map((c) => // RECONCILE (merge)
-        c.id === task.id ? { ...c, ...card } : c) } : m));
+        c.id === id ? { ...c, ...card } : c) } : m));
       reconcileSpine();
+      return { result: 'done' };
     } catch (e) {
       // UNIFORM SNAP-BACK (spine-snapback.js) — the SAME core as moveTaskMcp/deleteTaskMcp:
       // conflict+live → adopt meta.current (someone else's write already landed; restoring
       // our captured prior would undo THEIR change too); conflict+tombstone or not_found →
       // the card is gone, drop it; anything else → the write never landed, restore prior.
-      setSpineModel((m) => (m ? { ...m, cards: snapBackCards(m.cards, { id: task.id, error: e, prior }) } : m)); // SNAP-BACK (synchronous)
+      setSpineModel((m) => (m ? { ...m, cards: snapBackCards(m.cards, { id, error: e, prior }) } : m)); // SNAP-BACK (synchronous)
       if (failureTruth(e) !== 'unknown') reconcileSpine(); // known-truth convergence gets the success path's backstop poll
-      surface(mutationNotice('save', e));
+      return failedOnSpine(e, mutationNotice('save', e), prior);
     }
   };
 
@@ -6166,18 +6245,16 @@ export default function App() {
   // tier and writes a tier_audit row. SAME CAPTURE → OPTIMISTIC → call → reconcile /
   // loud-revert shape as saveTaskMcp, but ISOLATED to the tier: it rides card_retier,
   // NOT card_update, so a re-tier never carries title/AC (and a Save never carries the
-  // tier). The modal owns the deliberate sub-flow; this owns the write + the SHARED
-  // loud-revert path. It hands the fresh Card back so the modal re-locks at the new
-  // tier; on failure it surfaces the persistent banner AND rethrows so the modal can
-  // close its sub-flow (the banner is the one error surface — no new error path).
+  // tier). The modal owns the deliberate sub-flow; this owns the write. It hands the
+  // fresh Card back so the modal re-locks at the new tier; a failure is told inside the
+  // card, as for a save, and the typed reason stays.
   // expected_version is the live card's opaque version token (cur.version), sourced
   // from spineModel exactly like every other write here — NOT the modal's snapshot.
   const retierTaskMcp = async (taskId, newTier, reason) => {
-    const provider = spineProvider();
-    const model = spineModel;
-    if (!provider || !model) { surface('No live spine connection — re-tier not sent.'); return; }
+    const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
+    if (!provider || !model) return { result: 'offline' };
     const cur = model.cards.find((c) => c.id === taskId && !c.deleted_at);
-    if (!cur) { surface('That card was deleted'); return; }
+    if (!cur) return { result: 'gone' };
     const prior = cur;                       // CAPTURE the full pre-optimistic card
     const expected_version = cur.version;    // the card's opaque version token
     setSpineModel((m) => (m ? { ...m, cards: m.cards.map((c) => // OPTIMISTIC
@@ -6187,17 +6264,15 @@ export default function App() {
       setSpineModel((m) => (m ? { ...m, cards: m.cards.map((c) => // RECONCILE (merge fresh tier + version)
         c.id === taskId ? { ...c, ...card } : c) } : m));
       reconcileSpine();
-      return card; // hand the fresh Card back so the modal re-locks at the new tier
+      return { result: 'done', card }; // the fresh Card, so the modal re-locks at the new tier
     } catch (e) {
       // UNIFORM SNAP-BACK (spine-snapback.js) — the SAME core as saveTaskMcp: conflict+live
       // snaps to the server's truth (fresh tier + version, so a retry uses the right
       // expected_version); conflict+tombstone or not_found drops the card; anything else
-      // restores the captured prior tier. Either way the persistent error banner fires — a
-      // re-tier conflict surfaces loudly exactly like the other governed writes.
+      // restores the captured prior tier.
       setSpineModel((m) => (m ? { ...m, cards: snapBackCards(m.cards, { id: taskId, error: e, prior }) } : m));
       if (failureTruth(e) !== 'unknown') reconcileSpine();
-      surface(mutationNotice('retier', e));
-      throw e; // let the modal close its sub-flow (the banner is the error surface)
+      return failedOnSpine(e, mutationNotice('retier', e), prior);
     }
   };
 
@@ -6207,14 +6282,13 @@ export default function App() {
   // canArchive/canUnarchive (NOT canWrite). expected_version comes from the LIVE
   // spineModel card, never a modal snapshot. Reason is OMITTED → the server's
   // audited "manual_archive"/"manual_unarchive" default (an explicit reason is for
-  // the sweeps, which pass canned strings). Rethrows on failure so the modal can
-  // close its busy state — the persistent banner here is the one error surface.
+  // the sweeps, which pass canned strings). What happened is told inside the card, as
+  // for a save.
   const archiveTaskMcp = async (id) => {
-    const provider = spineProvider();
-    const model = spineModel;
-    if (!provider || !model) { surface('No live spine connection — archive not sent.'); return undefined; }
+    const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
+    if (!provider || !model) return { result: 'offline' };
     const cur = model.cards.find((c) => c.id === id && !c.deleted_at);
-    if (!cur) { surface('That card was deleted'); return undefined; }
+    if (!cur) return { result: 'gone' };
     const prior = cur; // CAPTURE the full pre-optimistic card
     const expected_version = cur.version;
     setSpineModel((m) => (m ? { ...m, cards: m.cards.map((c) => // OPTIMISTIC (server stamp reconciles over this)
@@ -6224,25 +6298,22 @@ export default function App() {
       setSpineModel((m) => (m ? { ...m, cards: m.cards.map((c) => // RECONCILE (merge fresh flag + version)
         c.id === id ? { ...c, ...card } : c) } : m));
       reconcileSpine();
-      return card;
+      return { result: 'done', card };
     } catch (e) {
       // UNIFORM SNAP-BACK (spine-snapback.js) — the SAME core as retierTaskMcp. FLAGGED
       // PARITY DECISION (see the work order): archive-on-tombstone is NOT special-cased
-      // to a success toast here — delete's own tombstone path has no distinct success
-      // shape to extend (it still fires the same persistent banner via writeError()), so
-      // archive-on-tombstone gets the same "cancelled" notice as every other gone target.
+      // to a success here — delete's own tombstone path has no distinct success shape to
+      // extend, so archive-on-tombstone is told like every other gone target.
       setSpineModel((m) => (m ? { ...m, cards: snapBackCards(m.cards, { id, error: e, prior }) } : m));
       if (failureTruth(e) !== 'unknown') reconcileSpine();
-      surface(mutationNotice('archive', e));
-      throw e;
+      return failedOnSpine(e, mutationNotice('archive', e), prior);
     }
   };
   const unarchiveTaskMcp = async (id) => {
-    const provider = spineProvider();
-    const model = spineModel;
-    if (!provider || !model) { surface('No live spine connection — unarchive not sent.'); return undefined; }
+    const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
+    if (!provider || !model) return { result: 'offline' };
     const cur = model.cards.find((c) => c.id === id && !c.deleted_at);
-    if (!cur) { surface('That card was deleted'); return undefined; }
+    if (!cur) return { result: 'gone' };
     const prior = cur; // CAPTURE the full pre-optimistic card
     const expected_version = cur.version;
     setSpineModel((m) => (m ? { ...m, cards: m.cards.map((c) => // OPTIMISTIC
@@ -6252,15 +6323,14 @@ export default function App() {
       setSpineModel((m) => (m ? { ...m, cards: m.cards.map((c) => // RECONCILE (merge fresh flag + version)
         c.id === id ? { ...c, ...card } : c) } : m));
       reconcileSpine();
-      return card;
+      return { result: 'done', card };
     } catch (e) {
       // UNIFORM SNAP-BACK (spine-snapback.js) — the SAME core as archiveTaskMcp: conflict+
       // live snaps to the server's truth; conflict+tombstone or not_found drops the card;
       // anything else restores the captured prior.
       setSpineModel((m) => (m ? { ...m, cards: snapBackCards(m.cards, { id, error: e, prior }) } : m));
       if (failureTruth(e) !== 'unknown') reconcileSpine();
-      surface(mutationNotice('unarchive', e));
-      throw e;
+      return failedOnSpine(e, mutationNotice('unarchive', e), prior);
     }
   };
 
@@ -6273,7 +6343,7 @@ export default function App() {
   const sweepBusyRef = useRef(false);
   const [sweepingDelivered, setSweepingDelivered] = useState(false);
   const sweepArchive = async (targets, reason) => {
-    const provider = spineProvider();
+    const { provider, setSpineModel, reconcileSpine } = liveBoard();
     if (!provider) return { archived: 0, skipped: [], total: targets.length };
     let archived = 0;
     const skipped = [];
@@ -6397,18 +6467,17 @@ export default function App() {
   }, [mcpActive, mcpCanArchive, archiveCfg.autoAgeDays]);
 
   const deleteTaskMcp = async (id) => {
-    const provider = spineProvider();
-    const model = spineModel;
-    if (!provider || !model) { surface('No live spine connection — delete not sent.'); return; }
+    const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
+    if (!provider || !model) return { result: 'offline' };
     const cur = model.cards.find((c) => c.id === id && !c.deleted_at);
-    setEditing(null);
-    if (!cur) { surface('That card was deleted'); return; }
+    if (!cur) return { result: 'gone' };
     const expected_version = cur.version;
     const priorCard = cur; // CAPTURE: its `order` encodes the board position → restore = re-insert
     setSpineModel((m) => (m ? { ...m, cards: m.cards.filter((c) => c.id !== id) } : m)); // OPTIMISTIC removal
     try {
       await provider.cardDelete(id, { expected_version });
       reconcileSpine(); // confirm removal against the authoritative card_list
+      return { result: 'done' };
     } catch (e) {
       // UNIFORM SNAP-BACK (spine-snapback.js) — the SAME core as moveTaskMcp; the
       // delete nuances fall out of the truth classes: conflict+tombstone or
@@ -6420,7 +6489,7 @@ export default function App() {
       // (version-guarded: a poll that already re-added it fresher is left standing).
       setSpineModel((m) => (m ? { ...m, cards: snapBackCards(m.cards, { id, error: e, prior: priorCard }) } : m)); // SNAP-BACK (synchronous)
       if (failureTruth(e) !== 'unknown') reconcileSpine(); // known-truth convergence gets the success path's backstop poll
-      surface(writeError('delete', e));
+      return failedOnSpine(e, writeError('delete', e), priorCard);
     }
   };
 
@@ -6434,8 +6503,7 @@ export default function App() {
   // card_create carries no expected_version — a duplicate id is idempotent success —
   // so ANY failure means the create never landed → remove the ghost + surface.
   const createTaskMcp = async (colId, title, projectId) => {
-    const provider = spineProvider();
-    const model = spineModel;
+    const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
     if (!provider || !model) { surface('No live spine connection — card not created.'); return; }
     const id = globalThis.crypto.randomUUID();
     const inCol = model.cards.filter((c) => c.column_id === colId && !c.deleted_at).sort(compareCards);
@@ -6461,47 +6529,104 @@ export default function App() {
   // ── Public write handlers — the split-brain routing (Pass 2b STEP f) ─────
   // Each branches on mode: mcpWritable → provider write-through; mcpActive but
   // read-only → blocked (the mirror stays read-only); else local → the card store.
-  const saveTask = localWrite((task) => {
-    if (mcpWritable) { saveTaskMcp(task); return; }
-    if (mcpActive) { surface(READONLY_MSG); return; }
-    if (!task.title.trim()) return;
-    if (isNew) {
-      const { id, status, ...rest } = task; // drop the 'new' placeholder id + status alias
-      store.create({ ...rest, column_id: status });
-    } else {
-      withConflict(() => {
-        const cur = store.get(task.id);
-        if (!cur || cur.deleted_at) { surface('That card was deleted'); return; }
-        // Content via update (minimal patch); column change via move.
-        const patch = diffPatch(cur, task);
-        // depends_on: order-insensitive diff, not in EDITABLE_FIELDS (JSON.stringify is order-sensitive).
-        const taskDepsKey = JSON.stringify([...(task.depends_on || [])].sort());
-        const curDepsKey = JSON.stringify([...(cur.depends_on || [])].sort());
-        if (taskDepsKey !== curDepsKey) patch.depends_on = task.depends_on || [];
-        let version = cur.version;
-        if (Object.keys(patch).length) {
-          version = store.update(task.id, patch, { expected_version: version }).version;
-        }
-        if (task.status && task.status !== cur.column_id) {
-          const order = orderBetween(lastOrderOf(task.status, task.id), null);
-          store.move(task.id, { column_id: task.status, order }, { expected_version: version });
-        }
-      });
-    }
-    setEditing(null);
+  // Except the open card's: saveTask, deleteTask and createTag write to the card store
+  // whatever board is shown; cardAction and the card's props choose by the card's own board.
+  // `task` is the card's id and the fields to store; a field left out is not touched.
+  const saveTask = localWrite((task, say = surface) => {
+    if (task.title !== undefined && !task.title.trim()) return false;
+    return withConflict(() => {
+      const { id, status, ...rest } = task; // status is column_id's alias
+      const cur = store.get(id);
+      if (!cur && isNew) { store.create({ ...rest, id, column_id: status }); return true; }
+      if (!cur || cur.deleted_at) { say('That card was deleted', 'gone'); return false; }
+      // A store call that could not be persisted has still changed the card in memory, but
+      // not the snapshot. Compare with both, so saving again writes what was not persisted.
+      const shown = getSnapshot().cards.find((c) => c.id === id);
+      // Content via update (minimal patch); column change via move.
+      const patch = { ...diffPatch(cur, task), ...(shown ? diffPatch(shown, task) : rest) };
+      let version = cur.version;
+      if (Object.keys(patch).length) {
+        version = store.update(id, patch, { expected_version: version }).version;
+      }
+      if (status && (status !== cur.column_id || (shown && status !== shown.column_id))) {
+        const order = orderBetween(lastOrderOf(status, id), null);
+        store.move(id, { column_id: status, order }, { expected_version: version });
+      }
+      return true;
+    }, say);
   });
 
-  const deleteTask = localWrite((id) => {
-    if (mcpWritable) { deleteTaskMcp(id); return; }
-    if (mcpActive) { surface(READONLY_MSG); return; }
-    withConflict(() => {
-      const cur = store.get(id);
-      if (!cur) return;
-      if (cur.deleted_at) { surface('That card was deleted'); return; }
-      store.delete(id, { expected_version: cur.version });
+  const deleteTask = localWrite((id, say = surface) => withConflict(() => {
+    const cur = store.get(id);
+    if (!cur || cur.deleted_at) { say('That card was deleted', 'gone'); return false; }
+    store.delete(id, { expected_version: cur.version });
+    return true;
+  }, say));
+
+  // A button inside the open card: to the card's own board, or nowhere (KBT-TS2-S3, KBT-OC1).
+  // `args`: what a re-tier or a decision needs; `unsent`: see cardAnswer. Resolves with the
+  // answer for that card; only the card closes itself.
+  const cardAction = async (action, draft, { unsent, ...args } = {}) => {
+    const { key, board, server, opened, task: { id } } = editing;
+    const save = action === 'save';
+    const to = save && !draft.title.trim() ? 'untitled' : cardTarget(board, {
+      active: mcpActive, reconnecting: mcpReconnecting, server: spineModel?.server,
+      // The governed actions are gated by their own capability, not by canWrite.
+      canWrite: mcpCanWrite || !(save || action === 'delete'),
+    }, server);
+    let out = { result: to };
+    let changes = changesSince(board, opened, draft);
+    const unsaved = Object.keys(changes).length > 0;
+    if (to === LOCAL) {
+      const say = (_text, truth) => { out = { result: truth }; };
+      if (save) {
+        const shown = getSnapshot().cards.find((c) => c.id === id && !c.deleted_at);
+        const ids = (list) => list.map((x) => x.id);
+        const now = store.snapshot();
+        const plan = planSave(board, opened, draft, { current: shown && cardToTask(shown), columns: ids(now.columns), tags: ids(now.tags) });
+        changes = plan.changes;
+        if (plan.result) out = plan;
+        else if (saveTask({ id, ...changes }, say)) out = { result: 'done' };
+      } else if (deleteTask(id, say)) out = { result: 'done' };
+    } else if (to === LIVE) {
+      const cur = spineModel.cards.find((c) => c.id === id && !c.deleted_at);
+      const plan = save && cur ? planSave(board, opened, draft, { current: cur }) : {};
+      if (save && cur) changes = plan.changes;
+      if (plan.result) out = plan;
+      else {
+        // This always ends: the MCP SDK gives up on a request after 60 s, or when the
+        // connection closes.
+        waitingRef.current.add(cardKey(server, id));
+        try {
+          out = await {
+            save: () => saveTaskMcp(id, plan.patch),
+            delete: () => deleteTaskMcp(id),
+            archive: () => archiveTaskMcp(id),
+            unarchive: () => unarchiveTaskMcp(id),
+            retier: () => retierTaskMcp(id, args.tier, args.reason),
+            resolve: () => handleResolveEscalation(args.escalation, args.decision),
+          }[action]();
+        } finally {
+          waitingRef.current.delete(cardKey(server, id));
+        }
+      }
+    }
+    // What this card knows from now on, if it is still open.
+    const done = out.result === 'done';
+    if (action === 'retier' && done) changes = { tier: out.card.tier };
+    else if (!save) changes = {};
+    if (out.current) out.told = toldBy(changes, out.current);
+    setEditing((cur) => {
+      if (!cur || cur.key !== key) return cur;
+      const next = { ...cur };
+      if (save || (action === 'retier' && done)) next.opened = openedAfter(cur.opened, { ...out, changes });
+      if (save && done) next.isNew = false; // a new card is that saved card from now on
+      if (done && action === 'archive') next.task = { ...cur.task, archived_at: out.card.archived_at ?? new Date().toISOString() };
+      if (done && action === 'unarchive') next.task = { ...cur.task, archived_at: null };
+      return next;
     });
-    setEditing(null);
-  });
+    return { ...cardAnswer(action, board, out.result, { ...out, liveShown: mcpActive, unsent, unsaved }), tier: out.card?.tier };
+  };
 
   // The ONE permitted mutation in MCP mode: resolve an escalation (operator approve/
   // deny). Distinct from the board's card-writes — those are gated OFF on a read-only
@@ -6511,10 +6636,14 @@ export default function App() {
   // the badge; deny flips it to the red 'denied' receipt), then poll to reconcile from
   // card_list (the authoritative source).
   const handleResolveEscalation = async (escalationId, { resolution, resolution_rationale }) => {
-    const conn = spineConnRef.current;
-    const provider = conn && conn.getProvider && conn.getProvider();
-    if (!provider) throw new Error('no active spine connection');
-    await provider.escalationResolve(escalationId, { resolution, resolution_rationale });
+    const { provider, setSpineModel, reconcileSpine } = liveBoard();
+    if (!provider) return { result: 'offline' };
+    try {
+      await provider.escalationResolve(escalationId, { resolution, resolution_rationale });
+    } catch (e) {
+      const reason = e?.message || e?.code || 'error';
+      return { result: 'unknown', reason, notice: `The live board did not confirm this decision (${reason}).` };
+    }
     setSpineModel((m) => {
       if (!m) return m;
       return {
@@ -6528,7 +6657,8 @@ export default function App() {
     });
     // Reconcile from card_list (the source of truth); the optimistic state stands until
     // it lands. Fire-and-forget so the modal can close immediately.
-    if (conn && conn.pollNow) Promise.resolve(conn.pollNow()).catch(() => {});
+    reconcileSpine();
+    return { result: 'done' };
   };
 
   // Quick-add routing. MCP-writable → createTaskMcp (the once-deferred slice: human
@@ -6567,9 +6697,12 @@ export default function App() {
   // delete). The app no longer computes replacement columns/tags arrays itself;
   // it only mints ids and picks the next accent/hue (UI palette concerns) before
   // handing the change to the store.
+  // Only from an open Local card. A tag whose first attempt could not be persisted is still in
+  // memory; the card's own save persists it, so it is not made twice, only renamed if needed.
   const createTag = localWrite((tag) => {
-    if (mcpActive) { surface(READONLY_MSG); return; }
-    store.tagCreate(tag);
+    const made = store.snapshot().tags.find((t) => t.id === tag.id);
+    if (!made) store.tagCreate(tag);
+    else if (made.name !== tag.name) store.tagUpdate(tag.id, { name: tag.name });
   });
 
   const addColumn = localWrite((label) => {
@@ -6917,17 +7050,26 @@ export default function App() {
             onTaskClick={openEdit} onClassify={classifyTask} readOnly={mcpReadOnly}
             allTasks={baseTasks} />
         )}
-        {editing && (
-          <TaskModal task={editing} tags={activeTags} columns={activeColumns} isNew={isNew}
-            onSave={saveTask} onDelete={deleteTask}
-            onClose={() => setEditing(null)} onCreateTag={createTag} readOnly={mcpReadOnly}
-            mcpWritable={mcpWritable}
-            canRetier={mcpCanRetier} onRetier={retierTaskMcp}
-            canArchive={mcpCanArchive} canUnarchive={mcpCanUnarchive}
-            onArchive={archiveTaskMcp} onUnarchive={unarchiveTaskMcp}
-            canResolve={mcpCanResolve} onResolveEscalation={handleResolveEscalation}
-            allTasks={baseTasks} />
-        )}
+        {editing && (() => {
+          // The card keeps its own board's columns, tags and tasks (KBT-TS2-S3). With no live
+          // board to read, a live card keeps the ones it was opened with.
+          const live = editing.board === LIVE;
+          const here = mcpActive && spineModel.server === editing.server; // its own live board is shown
+          const own = !live ? { columns, tags, tasks }
+            : here ? { columns: activeColumns, tags: activeTags, tasks: baseTasks } : editing;
+          const writable = live && here && mcpWritable;
+          return (
+            <TaskModal key={editing.key} task={editing.task} tags={own.tags} columns={own.columns} isNew={isNew}
+              onAction={cardAction} onNotice={surface}
+              onClose={() => closeCard(editing.key)}
+              onCreateTag={live ? () => surface(READONLY_MSG) : createTag}
+              readOnlyNow={live && !writable} writableNow={writable}
+              tierLocked={tierLocked(editing.opened)}
+              canRetier={live && mcpCanRetier} canResolve={live && mcpCanResolve}
+              canArchive={live && mcpCanArchive} canUnarchive={live && mcpCanUnarchive}
+              allTasks={own.tasks} />
+          );
+        })()}
         {/* SettingsModal readOnly=mcpActive (NOT mcpReadOnly): board-config
             (columns/tags) is NOT part of the Pass 2b card write-through, so it stays
             read-only on ANY live spine. (Settings reads columns/tags from the local
