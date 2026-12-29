@@ -1506,6 +1506,9 @@ function BoardView({ server, tasks, tags, columns, onTaskClick, onMove, onNotice
   const [{ moveTask, moveFrom }, setMove] = useState({ moveTask: null });
   const setMoveTask = (task) => setMove({ moveTask: task, moveFrom: server });
   const moveElsewhere = !!moveTask && moveFrom !== server;
+  // The card as its board has it now, also while a filter hides it: a poll or a sync can move
+  // or remove it while the picker is open (KBT-RM1-S4).
+  const moveCard = moveTask && !moveElsewhere ? (allTasks || []).find((t) => t.id === moveTask.id) : null;
 
   // --- Mobile page-indicator pips (narrow only) ---
   // Track which column is centered in the narrow snap-scroll strip so the pip row
@@ -1792,13 +1795,13 @@ function BoardView({ server, tasks, tags, columns, onTaskClick, onMove, onNotice
             }}>“{moveTask.title}”</div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {moveElsewhere && (
+            {!moveCard && (
               <div role="alert" style={{ fontFamily: F.body, fontSize: 13, lineHeight: 1.5, color: C.text }}>
-                The app switched to another board while this was open. The card was not moved.
+                {moveElsewhere ? 'The app switched to another board while this was open.' : 'This card is no longer on the board.'} The card was not moved.
               </div>
             )}
-            {!moveElsewhere && columns.map((col) => {
-              const current = col.id === moveTask.status;
+            {moveCard && columns.map((col) => {
+              const current = col.id === moveCard.status;
               return (
                 <button key={col.id}
                   onClick={() => {

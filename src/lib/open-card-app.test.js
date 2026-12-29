@@ -2058,6 +2058,63 @@ test('KBT-OC3-S6: a normal move on the Local board still works, and the picker c
   assert.equal(picker(), null);
 });
 
+/* ================ KBT-RM1-S4: a move picker shows where the card is now ================ */
+
+/** The columns marked as the card's own: those with the check mark. */
+const marked = () => offered().filter((b) => all(b, (n) => n.nodeName === 'svg').length > 0).map(plain);
+/** The picker for "Live one", which is in the column Created. */
+async function livePicker() {
+  narrowScreen = true;
+  const { app, server } = await mountLive();
+  await openPicker('Live one');
+  assert.deepEqual([marked(), offered().map(plain)], [['Created'], ['Created', 'Delivered']]);
+  return { app, server };
+}
+
+test('KBT-RM1-S4: a card moved by a poll while the picker is open is marked in its new column, and can be moved back', async () => {
+  const { app, server } = await livePicker();
+  server.cards.set('L1', liveCard('L1', 'Live one', { column_id: 'delivered', version: 5 }));
+  await app.tick();
+  assert.deepEqual([marked(), offered().map(plain)], [['Delivered'], ['Created', 'Delivered']]);
+  await app.press('Created', picker());
+  assert.deepEqual(server.writes.map((w) => [w.op, w.id, w.patch.column_id, w.expected_version]), [['move', 'L1', 'created', 5]]);
+  assert.equal(picker(), null);
+});
+
+test('KBT-RM1-S4: pressing the column that a poll moved the card to sends nothing', async () => {
+  const { app, server } = await livePicker();
+  server.cards.set('L1', liveCard('L1', 'Live one', { column_id: 'delivered', version: 5 }));
+  await app.tick();
+  await app.press('Delivered', picker());
+  assert.deepEqual(server.writes, []);
+  assert.equal(picker(), null);
+});
+
+test('KBT-RM1-S4: when a poll no longer has the card, the picker offers no column and says so', async () => {
+  const { app, server } = await livePicker();
+  server.cards.delete('L1');
+  await app.tick();
+  assert.deepEqual(offered(), []);
+  assert.ok(picker().textContent.includes('This card is no longer on the board. The card was not moved.'));
+  await app.press('Done', picker());
+  assert.equal(picker(), null);
+  assert.deepEqual(server.writes, []);
+});
+
+test('KBT-RM1-S4: a Local card moved or deleted by Drive sync while the picker is open is followed too', async () => {
+  narrowScreen = true;
+  await mount();
+  await openPicker('Local one');
+  assert.deepEqual(marked(), ['To Do']);
+  await theirs({ column_id: 'done' });
+  await settle();
+  assert.deepEqual(marked(), ['Done']);
+  await React.act(async () => { store.delete(localCards()[0].id, { force: true }); });
+  await settle();
+  assert.deepEqual(offered(), []);
+  assert.ok(picker().textContent.includes('This card is no longer on the board.'));
+});
+
 /* ================ KBT-RM1-S2: a drag belongs to the board it started on ================ */
 
 const DROPPED_ELSEWHERE = 'The app switched to another board during the drag. The card was not changed.';
