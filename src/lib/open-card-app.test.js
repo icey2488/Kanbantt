@@ -64,6 +64,7 @@ document.activeElement = document.body;
 
 const data = new Map();
 let storageFull = false;
+let narrowScreen = false; // a phone: cards are moved with a long press
 const localStorage = {
   getItem: (k) => data.get(k) ?? null,
   setItem: (k, v) => { if (storageFull && k === 'kanbantt_data_v1') throw new Error('storage is full'); data.set(k, String(v)); },
@@ -73,7 +74,7 @@ document.defaultView = {
   document, localStorage, HTMLIFrameElement: class {}, event: undefined,
   location: { origin: 'http://board.test', protocol: 'http:', search: '', hash: '', pathname: '/' },
   history: { replaceState() {} },
-  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  matchMedia: (query) => ({ matches: narrowScreen && query.startsWith('(max-width'), addEventListener() {}, removeEventListener() {} }),
   addEventListener() {}, removeEventListener() {},
 };
 Object.assign(globalThis, {
@@ -155,6 +156,7 @@ function testServer({ canWrite = true, up = true, caps = {} } = {}) {
       cards: [...s.cards.values()].filter((c) => includeArchived || !c.archived_at).map((c) => ({ ...c })),
     })),
     cardUpdate: write(hooks, 'update', change),
+    cardMove: (id, column_id, more) => write(hooks, 'move', change)(id, { column_id, ...more }),
     cardDelete: write(hooks, 'delete', (cur) => { s.cards.delete(cur.id); return { ok: true }; }),
     cardArchive: async (id, expected_version) => {
       if (s.refuseArchive) throw failure('escalation_unresolved', 'unresolved escalation');
@@ -297,7 +299,7 @@ async function mount({ local = ['Local one'], server = null, other = null, confi
     },
   };
 }
-afterEach(async () => { await mounted?.(); mounted = null; });
+afterEach(async () => { await mounted?.(); mounted = null; narrowScreen = false; });
 
 const quietly = async (fn) => {
   const { error, warn } = console;
@@ -1805,4 +1807,227 @@ test('KBT-OC2-S4: a decision that fails while the card is open is told in the ca
   assert.equal(app.message(), `alert: ${NOT_DECIDED} Your text is still here.`);
   assert.equal(propsOf(app.field('Rationale')).value, 'Because of that');
   assert.ok(!app.notice().includes('did not confirm'));
+});
+
+/* ================ KBT-OC4-S1: Confirm re-tier goes only from the tier that was shown ================ */
+
+const tierNow = (tier) => `alert: The tier of this card changed to ${tier} on the live board while it was open. Nothing was saved. Your text is still here; confirm again if you still want to change the tier.`;
+/** The re-tier form, filled in to change tier-2 to tier-3. `theirs` changes the card on the server. */
+async function retierForm() {
+  const { app, server } = await mountTwo();
+  await app.open('Live one');
+  await fillRetier(app);
+  const theirs = (more) => server.cards.set('L1', governed('L1', 'Live one', more));
+  return { app, server, theirs, sent: () => server.writes.map((w) => [w.op, w.patch.tier, w.patch.reason, w.expected_version]) };
+}
+/** The form is open and shows `tier` as the card's tier, and the picked tier and the reason as they were typed. */
+function formKept(app, tier) {
+  assert.ok(app.button('Confirm re-tier'), 'the form is still open');
+  const label = all(app.modal(), (n) => n.nodeName === 'LABEL' && plain(n).startsWith('Tier'))[0];
+  assert.equal(plain(label.nextSibling.firstChild), tier, 'the tier the card shows');
+  assert.equal(propsOf(app.field('New tier')).value, 'tier-3');
+  assert.equal(propsOf(app.field('Reason (required)')).value, 'Because of this');
+}
+
+test('KBT-OC4-S1: a tier changed by a poll while the form is open stops Confirm, which says so; the next Confirm sends', async () => {
+  const { app, server, theirs, sent } = await retierForm();
+  for (const [tier, version] of [['tier-4', 5], ['tier-1', 6]]) { // a second change stops it again
+    theirs({ tier, version });
+    await app.tick();
+    await app.press('Confirm re-tier');
+    assert.deepEqual(sent(), [], 'nothing was sent');
+    assert.equal(app.message(), tierNow(tier));
+    formKept(app, tier);
+  }
+  await app.press('Confirm re-tier');
+  assert.deepEqual(sent(), [['retier', 'tier-3', 'Because of this', 6]]);
+  assert.equal(server.cards.get('L1').tier, 'tier-3');
+  assert.ok(!app.button('Confirm re-tier') && app.message() === null, 'the form is closed');
+});
+
+test('KBT-OC4-S1: other text typed in the card stays when a changed tier stops Confirm, and Save still sends it', async () => {
+  const { app, server, theirs, sent } = await retierForm();
+  await app.type('Title', 'Typed');
+  await app.type('Rationale', 'Because of that');
+  theirs({ tier: 'tier-4', version: 5 });
+  await app.tick();
+  await app.press('Confirm re-tier');
+  assert.deepEqual(sent(), []);
+  stillOpen(app, 'Typed');
+  formKept(app, 'tier-4');
+  assert.equal(propsOf(app.field('Rationale')).value, 'Because of that');
+  await app.press('Save');
+  assert.deepEqual(server.writes.map((w) => [w.op, w.patch, w.expected_version]), [['update', { title: 'Typed' }, 5]]);
+});
+
+test('KBT-OC4-S1: an unrelated change brought by a poll does not stop Confirm', async () => {
+  const { app, server, theirs, sent } = await retierForm();
+  theirs({ title: 'Theirs', description: 'theirs', version: 5 });
+  await app.tick();
+  await app.press('Confirm re-tier');
+  assert.deepEqual(sent(), [['retier', 'tier-3', 'Because of this', 5]]);
+  assert.deepEqual([server.cards.get('L1').tier, server.cards.get('L1').title], ['tier-3', 'Theirs']);
+  assert.ok(!app.button('Confirm re-tier') && app.message() === null, 'the form is closed');
+});
+
+test('KBT-OC4-S1: a changed tier that arrives with a conflict answer is told at once, and the next Confirm sends', async () => {
+  const { app, theirs, sent } = await retierForm();
+  theirs({ tier: 'tier-4', version: 5 });
+  await app.press('Confirm re-tier');
+  assert.equal(app.message(), tierNow('tier-4'));
+  formKept(app, 'tier-4');
+  await app.press('Confirm re-tier');
+  assert.deepEqual(sent().map(([, tier, , version]) => [tier, version]), [['tier-3', 1], ['tier-3', 5]]);
+  assert.ok(!app.button('Confirm re-tier'), 'the form is closed');
+});
+
+test('KBT-OC4-S1: an unrelated change that arrives with a conflict answer keeps the form, and the next Confirm sends', async () => {
+  const { app, theirs, sent } = await retierForm();
+  theirs({ title: 'Theirs', version: 5 });
+  await app.press('Confirm re-tier');
+  assert.equal(app.message(), 'alert: This card changed on the live board while it was open. Nothing was saved. Your text is still here; confirm again to re-tier the newer card.');
+  formKept(app, 'tier-2');
+  await app.press('Confirm re-tier');
+  assert.deepEqual(sent().map(([, tier, , version]) => [tier, version]), [['tier-3', 1], ['tier-3', 5]]);
+});
+
+test('KBT-OC4-S1: when the board already has the picked tier, nothing is sent and Confirm waits for another choice', async () => {
+  const { app, theirs, sent } = await retierForm();
+  theirs({ tier: 'tier-3', version: 5 });
+  await app.tick();
+  await app.press('Confirm re-tier');
+  assert.deepEqual(sent(), []);
+  assert.equal(app.message(), tierNow('tier-3'));
+  formKept(app, 'tier-3');
+  assert.ok(propsOf(app.button('Confirm re-tier')).disabled, 'nothing to change');
+});
+
+test('KBT-OC4-S1: a tier that was taken away stops Confirm, and the form with its reason stays', async () => {
+  const { app, theirs, sent } = await retierForm();
+  theirs({ tier: null, version: 5 });
+  await app.tick();
+  await app.press('Confirm re-tier');
+  assert.deepEqual(sent(), []);
+  assert.equal(app.message(), 'alert: This card no longer has a tier on the live board. Nothing was saved. Your text is still here.');
+  formKept(app, 'tier-2');
+});
+
+/* ================ KBT-OC3-S6: a move picker belongs to the board it was opened on ================ */
+
+const OTHER_BOARD = 'The app switched to another board while this was open. The card was not moved.';
+/** The open move picker, or null. */
+const picker = () => {
+  let el = anywhere((n) => n.nodeName === 'SPAN' && plain(n) === 'Move to…');
+  while (el && el.style.position !== 'fixed') el = el.parentNode;
+  return el || null;
+};
+/** The columns the open picker offers; its last button is Done. */
+const offered = () => all(picker(), (n) => n.nodeName === 'BUTTON').slice(0, -1);
+/** Long-press the card on the board; the time it takes is skipped. */
+async function openPicker(title) {
+  let el = all(document.body, (n) => n.nodeType === 1 && plain(n) === title).at(-1);
+  while (!propsOf(el).onPointerDown) el = el.parentNode;
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...rest) => real(fn, ms === 450 ? 0 : ms, ...rest);
+  try { propsOf(el).onPointerDown({ clientX: 0, clientY: 0 }); } finally { globalThis.setTimeout = real; }
+  await settle();
+  assert.ok(picker()?.textContent.includes(title), 'the picker is open for that card');
+}
+/** Local, still connecting, and a live card with the id of the Local one. */
+async function twinsOnLocal(options) {
+  narrowScreen = true;
+  const { app, server, goLive } = await mountThenSwitch(options);
+  const { id } = localCards()[0];
+  server.cards.set(id, liveCard(id, 'Live twin'));
+  return { app, servers: [server], title: 'Local one', go: goLive };
+}
+/** The live board, with a card that has the id of the Local one. */
+async function twinsOnLive(go) {
+  narrowScreen = true;
+  const { app, server } = await mountLive();
+  const { id } = localCards()[0];
+  server.cards.set(id, liveCard(id, 'Live twin'));
+  await app.tick();
+  return { app, servers: [server], title: 'Live twin', go: () => go(app) };
+}
+/** Two live boards that both have a card L1. */
+async function twinsOnTwoServers() {
+  narrowScreen = true;
+  const { app, server, other, moveAway } = await mountTwo();
+  return { app, server, other, servers: [server, other], title: 'Live one', go: moveAway };
+}
+const BOARD_CHANGES = {
+  'an automatic switch to the live board': () => twinsOnLocal(),
+  'an automatic switch to a read-only live board': () => twinsOnLocal({ canWrite: false }),
+  'a fallback to Local': () => twinsOnLive(fallBackToLocal),
+  'a switch to another server in Settings': twinsOnTwoServers,
+  'a disconnect in Settings': () => twinsOnLive(async (app) => {
+    await app.click(anywhere((n) => propsOf(n).title === 'Settings'));
+    await app.press('Connection', document.body);
+    await app.press('Disconnect', document.body);
+    assert.ok(app.shows('Local one'), 'the Local board is shown');
+  }),
+  'the Switch button': async () => {
+    narrowScreen = true;
+    const server = testServer({ up: false });
+    const app = await quietly(() => mount({ server }));
+    const { id } = localCards()[0];
+    server.cards.set(id, liveCard(id, 'Live twin'));
+    await React.act(async () => { app.conn().notifyLocalEdited(); }); // so it does not switch by itself
+    server.down = null;
+    await app.tick();
+    return { app, servers: [server], title: 'Local one', go: async () => {
+      await app.press('Switch', document.body);
+      assert.ok(app.shows('Live twin'), 'the live board is shown');
+    } };
+  },
+};
+for (const [change, prepare] of Object.entries(BOARD_CHANGES)) {
+  test(`KBT-OC3-S6: after ${change} an open move picker moves nothing, and says why`, async () => {
+    const { app, servers, title, go } = await prepare();
+    const columnsOf = () => localCards().map((c) => c.column_id);
+    const before = columnsOf();
+    await openPicker(title);
+    await go();
+    // The last column is not the one either card is in.
+    if (picker() && offered().length) await app.click(offered().at(-1));
+    assert.deepEqual(servers.flatMap((s) => s.writes), [], 'no live card was moved');
+    assert.deepEqual(columnsOf(), before, 'no Local card was moved');
+    assert.ok(picker()?.textContent.includes(title), 'the picker still names its card');
+    assert.ok(picker().textContent.includes(OTHER_BOARD), 'it says why');
+    assert.deepEqual(offered(), [], 'no column is offered');
+    await app.press('Done', picker());
+    assert.equal(picker(), null);
+  });
+}
+
+test('KBT-OC3-S6: after a board change a new picker moves the card of the board that is shown', async () => {
+  const { app, server, other, go } = await twinsOnTwoServers();
+  await openPicker('Live one');
+  await go();
+  await app.press('Done', picker());
+  await openPicker('Other one');
+  await app.press('Delivered', picker());
+  assert.deepEqual(server.writes, []);
+  assert.deepEqual(other.writes.map((w) => [w.op, w.id, w.patch.column_id]), [['move', 'L1', 'delivered']]);
+});
+
+test('KBT-OC3-S6: a new connection to the same server keeps the picker working', async () => {
+  const { app, server } = await twinsOnTwoServers();
+  await openPicker('Live one');
+  await app.connectTo(SERVER_URL, 'stand-in');
+  assert.equal(app.connections(), 2, 'a new connection');
+  await app.press('Delivered', picker());
+  assert.deepEqual(server.writes.map((w) => [w.op, w.id, w.patch.column_id]), [['move', 'L1', 'delivered']]);
+  assert.equal(picker(), null);
+});
+
+test('KBT-OC3-S6: a normal move on the Local board still works, and the picker closes', async () => {
+  narrowScreen = true;
+  const app = await mount();
+  await openPicker('Local one');
+  const target = store.snapshot().columns.at(-1);
+  await app.click(offered().at(-1));
+  assert.deepEqual(persisted().map((c) => c.column_id), [target.id]);
+  assert.equal(picker(), null);
 });
