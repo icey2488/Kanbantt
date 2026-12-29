@@ -1902,14 +1902,41 @@ test('KBT-OC4-S1: when the board already has the picked tier, nothing is sent an
   assert.ok(propsOf(app.button('Confirm re-tier')).disabled, 'nothing to change');
 });
 
-test('KBT-OC4-S1: a tier that was taken away stops Confirm, and the form with its reason stays', async () => {
+const TIER_GONE = 'alert: This card no longer has a tier on the live board. Nothing was saved. Your text is still here.';
+/** The form shows that the card has no tier, keeps what was typed, and cannot be confirmed. */
+async function noTierLeft(app, sent) {
+  const before = sent().length;
+  assert.equal(app.message(), TIER_GONE);
+  formKept(app, '— untiered');
+  assert.ok(!app.modal().textContent.includes('Tier · set'));
+  assert.ok(propsOf(app.button('Confirm re-tier')).disabled, 'there is no tier to change');
+  await app.type('New tier', 'tier-4');
+  assert.ok(propsOf(app.button('Confirm re-tier')).disabled, 'whichever tier is picked');
+  await app.force('Confirm re-tier');
+  assert.equal(sent().length, before, 'nothing more was sent');
+}
+
+test('KBT-OC4-S1, KBT-RM1-S3: a tier that was taken away stops Confirm; the form shows no tier and keeps its reason', async () => {
   const { app, theirs, sent } = await retierForm();
   theirs({ tier: null, version: 5 });
   await app.tick();
   await app.press('Confirm re-tier');
   assert.deepEqual(sent(), []);
-  assert.equal(app.message(), 'alert: This card no longer has a tier on the live board. Nothing was saved. Your text is still here.');
-  formKept(app, 'tier-2');
+  await noTierLeft(app, sent);
+  await app.press('Cancel', app.button('Confirm re-tier').parentNode);
+  assert.equal(app.button('Unlock to re-tier'), undefined, 'a re-tier is not offered again');
+});
+
+test('KBT-RM1-S3: a tier taken away that arrives with a conflict answer shows no tier; Save then sends only the edited field', async () => {
+  const { app, server, theirs, sent } = await retierForm();
+  theirs({ tier: null, version: 5 });
+  await app.press('Confirm re-tier');
+  assert.deepEqual(sent().map(([, tier, , version]) => [tier, version]), [['tier-3', 1]]);
+  await noTierLeft(app, sent);
+  await app.type('Title', 'Typed');
+  await app.press('Save');
+  assert.deepEqual(server.writes.at(-1), { op: 'update', id: 'L1', patch: { title: 'Typed' }, expected_version: 5 });
+  assert.equal(propsOf(app.field('Reason (required)')).value, 'Because of this', 'Save keeps the reason too');
 });
 
 /* ================ KBT-OC3-S6: a move picker belongs to the board it was opened on ================ */

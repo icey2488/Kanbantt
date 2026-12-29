@@ -2845,7 +2845,8 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
   const tierNum = (t) => { const m = /^tier-([1-9][0-9]*)$/.exec(t || ''); return m ? Number(m[1]) : null; };
   // Mirror the spine's invariants client-side (the spine still enforces them as the
   // backstop): a re-tier needs a DIFFERENT in-range tier and a non-empty reason.
-  const retierChanged = retierTier != null && retierTier !== draft.tier;
+  // A card that lost its tier meanwhile has none to change (KBT-RM1-S3).
+  const retierChanged = draft.tier != null && retierTier != null && retierTier !== draft.tier;
   const retierReasonOk = retierReason.trim().length > 0;
   const canConfirmRetier = retierChanged && retierReasonOk && !blocked;
   // reduces_control cue: a DOWNGRADE (new tier number < current) weakens oversight.
@@ -2857,11 +2858,11 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
   // Confirm → the governed write (see act below). On success we re-lock the field at the
   // fresh tier and clear the sub-flow, unless another reason was typed since; otherwise the
   // card says why, and the typed reason stays. A tier that changed meanwhile is shown, so the
-  // next Confirm is a decision about that one (KBT-OC4-S1).
+  // next Confirm is a decision about that one (KBT-OC4-S1); null: the card has none now.
   const confirmRetier = async () => {
     if (!canConfirmRetier) return;
     const got = await act('retier', { tier: retierTier, reason: retierReason.trim() });
-    if (got?.tier != null) setDraft((d) => ({ ...d, tier: got.tier }));
+    if (got?.tier !== undefined) setDraft((d) => ({ ...d, tier: got.tier }));
     if (!got?.done || got.kept) return;
     setRetierOpen(false);
     setRetierReason('');
@@ -3366,7 +3367,7 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
                 style={{ ...input, minHeight: 80, resize: 'vertical', fontFamily: F.body, fontSize: 13 }} />
             </div>
             <div>
-              <label style={fieldLabel}>Tier{tierLocked ? (canRetier ? ' · set' : ' · write-once (set)') : ''}</label>
+              <label style={fieldLabel}>Tier{tierLocked && draft.tier != null ? (canRetier ? ' · set' : ' · write-once (set)') : ''}</label>
               {tierLocked ? (
                 // Already tiered. The plain control stays LOCKED — card_update can't
                 // change a set tier (tier_write_once). When the spine advertises
@@ -3376,12 +3377,12 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                     <div style={{ ...input, flex: 1, color: C.textMuted, fontFamily: F.mono, display: 'flex', alignItems: 'center' }}>
-                      {draft.tier}
+                      {draft.tier ?? '— untiered'}
                     </div>
                     {/* GATE on canRetier: the unlock affordance appears ONLY when the
                         provider reports it. canRetier is false ⇒ no button, tier stays
                         locked — exactly as today. */}
-                    {canRetier && !retierOpen && (
+                    {canRetier && !retierOpen && draft.tier != null && (
                       <button type="button"
                         onClick={() => { setRetierTier(draft.tier); setRetierReason(''); setRetierOpen(true); }}
                         style={{
