@@ -2094,7 +2094,7 @@ test('KBT-RM1-S4: when a poll no longer has the card, the picker offers no colum
   const { app, server } = await livePicker();
   server.cards.delete('L1');
   await app.tick();
-  assert.deepEqual(offered(), []);
+  assert.deepEqual(offered().map(plain), []);
   assert.ok(picker().textContent.includes('This card is no longer on the board. The card was not moved.'));
   await app.press('Done', picker());
   assert.equal(picker(), null);
@@ -2111,7 +2111,7 @@ test('KBT-RM1-S4: a Local card moved or deleted by Drive sync while the picker i
   assert.deepEqual(marked(), ['Done']);
   await React.act(async () => { store.delete(localCards()[0].id, { force: true }); });
   await settle();
-  assert.deepEqual(offered(), []);
+  assert.deepEqual(offered().map(plain), []);
   assert.ok(picker().textContent.includes('This card is no longer on the board.'));
 });
 
@@ -2166,15 +2166,17 @@ for (const [name, view] of Object.entries(DRAG_VIEWS)) {
       await dragEvent('onDragOver', view.place());
       await go();
       const twin = cardOf(title === 'Local one' ? 'Live twin' : title === 'Live twin' ? 'Local one' : 'Other one');
-      assert.equal(propsOf(twin).style.opacity, 1, 'the card with the same id is not marked');
+      const { opacity } = propsOf(twin).style;
       const place = view.place();
       const unmarked = look(place);
       await dragEvent('onDragOver', place);
-      assert.equal(look(place), unmarked, 'no place to drop is marked');
+      const hovered = look(place);
       await dropOn(place, source);
       assert.deepEqual(servers.flatMap((s) => s.writes), [], 'no live card was changed');
       assert.equal(JSON.stringify(localCards()), before, 'no Local card was changed');
       assert.ok(app.notice().includes(DROPPED_ELSEWHERE), `it says why (the app's notice: "${app.notice()}")`);
+      assert.equal(opacity, 1, 'the card with the same id was not marked');
+      assert.equal(hovered, unmarked, 'no place to drop was marked');
       assert.equal(look(place), unmarked);
     });
   }
