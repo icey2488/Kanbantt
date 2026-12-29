@@ -1483,7 +1483,7 @@ function QuickAdd({ colId, onAdd, projects }) {
 /* ============================================================
    BOARD VIEW
    ============================================================ */
-function BoardView({ tasks, tags, columns, onTaskClick, onMove, onQuickAdd, readOnly, canCreate, quickAddColumnId, quickAddProjects, sweep, allTasks }) {
+function BoardView({ server, tasks, tags, columns, onTaskClick, onMove, onQuickAdd, readOnly, canCreate, quickAddColumnId, quickAddProjects, sweep, allTasks }) {
   const C = useTheme();
   const narrow = useNarrow();
   const [draggedId, setDraggedId] = useState(null);
@@ -1494,7 +1494,12 @@ function BoardView({ tasks, tags, columns, onTaskClick, onMove, onQuickAdd, read
   // store.move the edit-modal Status <select> triggers (append to end of target
   // column) — so we don't reinvent any move logic. Desktop never sets this (the
   // long-press handler is only wired on narrow), so its native drag is untouched.
-  const [moveTask, setMoveTask] = useState(null);
+  // `moveFrom` is the board it was opened on (`server`: the live board's, null for Local).
+  // While another board is shown the picker offers no column, because a card there can have
+  // the same id, and says why (KBT-OC3-S6).
+  const [{ moveTask, moveFrom }, setMove] = useState({ moveTask: null });
+  const setMoveTask = (task) => setMove({ moveTask: task, moveFrom: server });
+  const moveElsewhere = !!moveTask && moveFrom !== server;
 
   // --- Mobile page-indicator pips (narrow only) ---
   // Track which column is centered in the narrow snap-scroll strip so the pip row
@@ -1755,7 +1760,7 @@ function BoardView({ tasks, tags, columns, onTaskClick, onMove, onQuickAdd, read
         the month/tag picker shell (backdrop + centered sheet, modal-tier z-index,
         outside-tap + Done to dismiss). Tapping a different column calls onMove — the
         same store.move the edit-modal Status <select> uses. */}
-    {narrow && !readOnly && moveTask && (
+    {narrow && moveTask && (moveElsewhere || !readOnly) && (
       <>
         <div onClick={() => setMoveTask(null)} style={{
           position: 'fixed', inset: 0, background: C.modalBackdrop,
@@ -1778,7 +1783,12 @@ function BoardView({ tasks, tags, columns, onTaskClick, onMove, onQuickAdd, read
             }}>“{moveTask.title}”</div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {columns.map((col) => {
+            {moveElsewhere && (
+              <div role="alert" style={{ fontFamily: F.body, fontSize: 13, lineHeight: 1.5, color: C.text }}>
+                The app switched to another board while this was open. The card was not moved.
+              </div>
+            )}
+            {!moveElsewhere && columns.map((col) => {
               const current = col.id === moveTask.status;
               return (
                 <button key={col.id}
@@ -7021,7 +7031,8 @@ export default function App() {
           );
         })()}
         {view === 'board' && (
-          <BoardView tasks={filteredTasks} tags={activeTags} columns={activeColumns}
+          <BoardView server={mcpActive ? spineModel.server : null}
+            tasks={filteredTasks} tags={activeTags} columns={activeColumns}
             onTaskClick={openEdit} onMove={moveTask} onQuickAdd={quickAdd}
             readOnly={mcpReadOnly} canCreate={mcpActive ? mcpCanCreate : true}
             quickAddColumnId={mcpActive ? mcpIntakeColumnId : null}
