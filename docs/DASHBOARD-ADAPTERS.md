@@ -334,8 +334,10 @@ are ignored): `Date`, `Task ID`, `Packet`, `Artifact` (optional), `Commit`,
 Rows without a `Finding ID` or a readable `Date` are skipped. A log may reuse
 an ID, for example across two review rounds: the first row keeps it, and each
 later row gets the ID plus `#2`, `#3` and so on in log order, skipping any
-value that is itself a `Finding ID` in the same log. No row is dropped for a
-repeated ID, so each one counts as its own finding. With `opts.stats` the
+value that is itself a `Finding ID` in the same log. These generated IDs are
+local to one snapshot: a row added to the log later, even one that is skipped,
+can change them in the next snapshot, so do not store them as references. No
+row is dropped for a repeated ID, so each one counts as its own finding. With `opts.stats` the
 adapter sets `stats.repeated_ids` to the number of rows renamed, and the
 builder prints that number when it is not zero (a count only, never an ID).
 The validator is unchanged: a snapshot that itself holds duplicate finding IDs

@@ -1422,6 +1422,18 @@ test('findings log: a new ID never collides with a real ID in the same input, be
   assert.deepEqual(rows.map((f) => f.id), ['EX-1#2', 'EX-1', 'EX-1#5', 'EX-1#2#2', 'EX-1#3']);
 });
 
+test('findings log: new IDs are local to one snapshot; an appended row whose real ID equals one moves the renamed row, even if skipped', () => {
+  const log = ['EX-1,12/1/2026,w,seat-A,High,Pending,first', 'EX-1,12/2/2026,w,seat-A,High,Pending,second'];
+  const idsBySummary = (...rows) => {
+    const found = findingRowsFromLog(csvObjects(findingsCsv(...rows)), { includeText: true });
+    assert.equal(new Set(found.map((f) => f.id)).size, found.length, 'ids stay distinct');
+    return found.map((f) => [f.summary, f.id]);
+  };
+  assert.deepEqual(idsBySummary(...log), [['first', 'EX-1'], ['second', 'EX-1#2']]);
+  assert.deepEqual(idsBySummary(...log, 'EX-1#2,12/3/2026,w,seat-A,High,Pending,appended'), [['first', 'EX-1'], ['second', 'EX-1#3'], ['appended', 'EX-1#2']]);
+  assert.deepEqual(idsBySummary(...log, 'EX-1#2,,w,seat-A,High,Pending,appended undated'), [['first', 'EX-1'], ['second', 'EX-1#3']]);
+});
+
 test('findings log: a skipped row does not take the ID from the first kept row; unique IDs are unchanged and count zero', () => {
   const stats = {};
   const rows = findingRowsFromLog(csvObjects(findingsCsv(
