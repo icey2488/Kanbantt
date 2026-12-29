@@ -1935,7 +1935,6 @@ async function openPicker(title) {
 }
 /** Local, still connecting, and a live card with the id of the Local one. */
 async function twinsOnLocal(options) {
-  narrowScreen = true;
   const { app, server, goLive } = await mountThenSwitch(options);
   const { id } = localCards()[0];
   server.cards.set(id, liveCard(id, 'Live twin'));
@@ -1943,7 +1942,6 @@ async function twinsOnLocal(options) {
 }
 /** The live board, with a card that has the id of the Local one. */
 async function twinsOnLive(go) {
-  narrowScreen = true;
   const { app, server } = await mountLive();
   const { id } = localCards()[0];
   server.cards.set(id, liveCard(id, 'Live twin'));
@@ -1952,7 +1950,6 @@ async function twinsOnLive(go) {
 }
 /** Two live boards that both have a card L1. */
 async function twinsOnTwoServers() {
-  narrowScreen = true;
   const { app, server, other, moveAway } = await mountTwo();
   return { app, server, other, servers: [server, other], title: 'Live one', go: moveAway };
 }
@@ -1968,7 +1965,6 @@ const BOARD_CHANGES = {
     assert.ok(app.shows('Local one'), 'the Local board is shown');
   }),
   'the Switch button': async () => {
-    narrowScreen = true;
     const server = testServer({ up: false });
     const app = await quietly(() => mount({ server }));
     const { id } = localCards()[0];
@@ -1984,6 +1980,7 @@ const BOARD_CHANGES = {
 };
 for (const [change, prepare] of Object.entries(BOARD_CHANGES)) {
   test(`KBT-OC3-S6: after ${change} an open move picker moves nothing, and says why`, async () => {
+    narrowScreen = true;
     const { app, servers, title, go } = await prepare();
     const columnsOf = () => localCards().map((c) => c.column_id);
     const before = columnsOf();
@@ -2002,6 +1999,7 @@ for (const [change, prepare] of Object.entries(BOARD_CHANGES)) {
 }
 
 test('KBT-OC3-S6: after a board change a new picker moves the card of the board that is shown', async () => {
+  narrowScreen = true;
   const { app, server, other, go } = await twinsOnTwoServers();
   await openPicker('Live one');
   await go();
@@ -2013,6 +2011,7 @@ test('KBT-OC3-S6: after a board change a new picker moves the card of the board 
 });
 
 test('KBT-OC3-S6: a new connection to the same server keeps the picker working', async () => {
+  narrowScreen = true;
   const { app, server } = await twinsOnTwoServers();
   await openPicker('Live one');
   await app.connectTo(SERVER_URL, 'stand-in');
@@ -2030,4 +2029,126 @@ test('KBT-OC3-S6: a normal move on the Local board still works, and the picker c
   await app.click(offered().at(-1));
   assert.deepEqual(persisted().map((c) => c.column_id), [target.id]);
   assert.equal(picker(), null);
+});
+
+/* ================ KBT-RM1-S2: a drag belongs to the board it started on ================ */
+
+const DROPPED_ELSEWHERE = 'The app switched to another board during the drag. The card was not changed.';
+/** A drag event on `el`, which bubbles as in a browser. Returns whether it was accepted. */
+async function dragEvent(type, el) {
+  let [accepted, stopped] = [false, false];
+  const e = { dataTransfer: { setData() {} }, preventDefault() { accepted = true; }, stopPropagation() { stopped = true; } };
+  await React.act(async () => { for (let n = el; n && !stopped; n = n.parentNode) propsOf(n)[type]?.({ ...e, currentTarget: n }); });
+  await settle();
+  return accepted;
+}
+/** The element of a card that is dragged. */
+const cardOf = (title) => {
+  let el = all(document.body, (n) => n.nodeType === 1 && plain(n) === title).at(-1);
+  while (el && propsOf(el).draggable === undefined) el = el.parentNode;
+  assert.ok(el, `the board shows the card "${title}"`);
+  return el;
+};
+async function startDrag(title) {
+  const el = cardOf(title);
+  assert.equal(propsOf(el).draggable, true);
+  await dragEvent('onDragStart', el);
+  assert.equal(propsOf(el).style.opacity, 0.35, 'the dragged card is marked');
+  return el;
+}
+/** Let go over `el`: a browser drops only where the dragover was accepted, and tells the
+ *  dragged element afterwards if it is still there. */
+async function dropOn(el, source) {
+  if (await dragEvent('onDragOver', el)) await dragEvent('onDrop', el);
+  if (document.body.contains(source)) await dragEvent('onDragEnd', source);
+}
+const look = (el) => JSON.stringify(propsOf(el).style);
+/** For each view: how to get there, a place to drop a card that is not there yet, and what that changes. */
+const placeAt = (i) => all(document.body, (n) => propsOf(n).onDrop && propsOf(n).draggable === undefined).at(i);
+const DRAG_VIEWS = {
+  board: { go: () => {}, place: () => placeAt(-1), op: 'move', live: { column_id: 'delivered' }, local: { column_id: 'done' } },
+  matrix: { go: (app) => showView(app, 'Matrix'), place: () => placeAt(3), op: 'update', live: { effort: 'low', impact: 'high' }, local: { effort: 'low', impact: 'high' } },
+};
+/** What was written to a server, without the order that a move also sends. */
+const dragWrites = (server) => server.writes.map(({ op, id, patch: { order: _order, ...patch } }) => ({ op, id, patch }));
+
+for (const [name, view] of Object.entries(DRAG_VIEWS)) {
+  for (const [change, prepare] of Object.entries(BOARD_CHANGES)) {
+    test(`KBT-RM1-S2: in the ${name} view a card dropped after ${change} changes nothing, and the app says why`, async () => {
+      const { app, servers, title, go } = await prepare();
+      await view.go(app);
+      const before = JSON.stringify(localCards());
+      const source = await startDrag(title);
+      await dragEvent('onDragOver', view.place());
+      await go();
+      const twin = cardOf(title === 'Local one' ? 'Live twin' : title === 'Live twin' ? 'Local one' : 'Other one');
+      assert.equal(propsOf(twin).style.opacity, 1, 'the card with the same id is not marked');
+      const place = view.place();
+      const unmarked = look(place);
+      await dragEvent('onDragOver', place);
+      assert.equal(look(place), unmarked, 'no place to drop is marked');
+      await dropOn(place, source);
+      assert.deepEqual(servers.flatMap((s) => s.writes), [], 'no live card was changed');
+      assert.equal(JSON.stringify(localCards()), before, 'no Local card was changed');
+      assert.ok(app.notice().includes(DROPPED_ELSEWHERE), `it says why (the app's notice: "${app.notice()}")`);
+      assert.equal(look(place), unmarked);
+    });
+  }
+
+  test(`KBT-RM1-S2: in the ${name} view a normal drag still works on the Local board`, async () => {
+    const app = await mount();
+    await view.go(app);
+    const source = await startDrag('Local one');
+    const place = view.place();
+    const unmarked = look(place);
+    await dragEvent('onDragOver', place);
+    assert.notEqual(look(place), unmarked, 'the place to drop is marked');
+    await dropOn(place, source);
+    const [card] = persisted();
+    assert.deepEqual(Object.fromEntries(Object.keys(view.local).map((k) => [k, card[k]])), view.local);
+    assert.equal(propsOf(cardOf('Local one')).style.opacity, 1);
+    assert.equal(look(view.place()), unmarked);
+    assert.equal(app.notice(), '');
+  });
+
+  test(`KBT-RM1-S2: in the ${name} view a normal drag still works on a live board`, async () => {
+    const { app, server } = await mountLive();
+    await view.go(app);
+    await dropOn(view.place(), await startDrag('Live one'));
+    assert.deepEqual(dragWrites(server), [{ op: view.op, id: 'L1', patch: view.live }]);
+    assert.equal(app.notice(), '');
+  });
+
+  test(`KBT-RM1-S2: in the ${name} view a drag goes on after a new connection to the same server`, async () => {
+    const { app, server } = await twinsOnTwoServers();
+    await view.go(app);
+    const source = await startDrag('Live one');
+    await app.connectTo(SERVER_URL, 'stand-in');
+    assert.equal(app.connections(), 2, 'a new connection');
+    await dropOn(view.place(), source);
+    assert.deepEqual(dragWrites(server), [{ op: view.op, id: 'L1', patch: view.live }]);
+  });
+
+  test(`KBT-RM1-S2: in the ${name} view a drag that starts after a board change changes the card of the board that is shown`, async () => {
+    const { app, server, other, go } = await twinsOnTwoServers();
+    await view.go(app);
+    await startDrag('Live one'); // never dropped
+    await go();
+    await dropOn(view.place(), await startDrag('Other one'));
+    assert.deepEqual(server.writes, []);
+    assert.deepEqual(dragWrites(other), [{ op: view.op, id: 'L1', patch: view.live }]);
+  });
+}
+
+test('KBT-RM1-S2: a card dropped on another card moves there, but not after a board change', async () => {
+  const { app, server, other, go } = await twinsOnTwoServers();
+  for (const s of [server, other]) s.cards.set('L3', liveCard('L3', 'Live three', { column_id: 'delivered' }));
+  await app.tick();
+  await dropOn(cardOf('Live three'), await startDrag('Live one'));
+  assert.deepEqual(dragWrites(server), [{ op: 'move', id: 'L1', patch: { column_id: 'delivered' } }]);
+  const source = await startDrag('Live one');
+  await go();
+  await dropOn(cardOf('Live three'), source);
+  assert.deepEqual([server.writes.length, other.writes], [1, []]);
+  assert.ok(app.notice().includes(DROPPED_ELSEWHERE));
 });

@@ -1483,11 +1483,17 @@ function QuickAdd({ colId, onAdd, projects }) {
 /* ============================================================
    BOARD VIEW
    ============================================================ */
-function BoardView({ server, tasks, tags, columns, onTaskClick, onMove, onQuickAdd, readOnly, canCreate, quickAddColumnId, quickAddProjects, sweep, allTasks }) {
+const DROP_ELSEWHERE = 'The app switched to another board during the drag. The card was not changed.';
+
+function BoardView({ server, tasks, tags, columns, onTaskClick, onMove, onNotice, onQuickAdd, readOnly, canCreate, quickAddColumnId, quickAddProjects, sweep, allTasks }) {
   const C = useTheme();
   const narrow = useNarrow();
-  const [draggedId, setDraggedId] = useState(null);
-  const [dropTarget, setDropTarget] = useState(null);
+  // `dragFrom` is the board the drag started on (`server`, as `moveFrom` below). While another
+  // board is shown nothing is marked, and a drop only says why it does nothing (KBT-RM1-S2).
+  const [{ draggedId, dragFrom }, setDrag] = useState({ draggedId: null });
+  const dragElsewhere = !!draggedId && dragFrom !== server;
+  const [lastTarget, setDropTarget] = useState(null);
+  const dropTarget = dragElsewhere ? null : lastTarget;
 
   // Long-press → column-picker move (narrow only). `moveTask` holds the card whose
   // picker is open; selecting a column calls onMove({type:'col'}) — the SAME
@@ -1548,9 +1554,12 @@ function BoardView({ server, tasks, tags, columns, onTaskClick, onMove, onQuickA
   useEffect(() => () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); }, []);
 
   const handleDragStart = (e, taskId) => {
-    setDraggedId(taskId);
+    setDrag({ draggedId: taskId, dragFrom: server });
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', taskId);
+  };
+  const handleDragEnd = () => {
+    setDrag({ draggedId: null }); setDropTarget(null);
   };
   const handleDragOverCard = (e, taskId) => {
     e.preventDefault(); e.stopPropagation();
@@ -1558,22 +1567,22 @@ function BoardView({ server, tasks, tags, columns, onTaskClick, onMove, onQuickA
   };
   const handleDropOnCard = (e, taskId) => {
     e.preventDefault(); e.stopPropagation();
-    if (draggedId && draggedId !== taskId) onMove(draggedId, { type: 'card', id: taskId });
-    setDraggedId(null); setDropTarget(null);
+    if (dragElsewhere) onNotice(DROP_ELSEWHERE);
+    else if (draggedId && draggedId !== taskId) onMove(draggedId, { type: 'card', id: taskId });
+    handleDragEnd();
   };
+  // A read-only board takes a drop from another board too, only to say why nothing happens.
   const handleDragOverColumn = (e, colId) => {
-    if (readOnly) return;
+    if (readOnly && !dragElsewhere) return;
     e.preventDefault();
     setDropTarget({ type: 'col', id: colId });
   };
   const handleDropOnColumn = (e, colId) => {
-    if (readOnly) return;
+    if (readOnly && !dragElsewhere) return;
     e.preventDefault();
-    if (draggedId) onMove(draggedId, { type: 'col', id: colId });
-    setDraggedId(null); setDropTarget(null);
-  };
-  const handleDragEnd = () => {
-    setDraggedId(null); setDropTarget(null);
+    if (dragElsewhere) onNotice(DROP_ELSEWHERE);
+    else if (draggedId) onMove(draggedId, { type: 'col', id: colId });
+    handleDragEnd();
   };
 
   return (
@@ -1683,7 +1692,7 @@ function BoardView({ server, tasks, tags, columns, onTaskClick, onMove, onQuickA
                 <TaskCard key={t.id} task={t} tags={tags} onClick={onTaskClick}
                   onDragStart={handleDragStart} onDragOver={handleDragOverCard}
                   onDrop={handleDropOnCard} onDragEnd={handleDragEnd}
-                  isDragging={draggedId === t.id}
+                  isDragging={draggedId === t.id && !dragElsewhere}
                   dropIndicator={dropTarget?.type === 'card' && dropTarget.id === t.id}
                   onMoveRequest={(narrow && !readOnly) ? setMoveTask : undefined}
                   readOnly={readOnly}
@@ -3984,11 +3993,14 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
 /* ============================================================
    MATRIX VIEW (2x2 effort/impact prioritization)
    ============================================================ */
-function MatrixView({ tasks, tags, onTaskClick, onClassify, readOnly, allTasks }) {
+function MatrixView({ server, tasks, tags, onTaskClick, onClassify, onNotice, readOnly, allTasks }) {
   const C = useTheme();
   const narrow = useNarrow();
-  const [draggedId, setDraggedId] = useState(null);
-  const [dropTarget, setDropTarget] = useState(null);
+  // A drag belongs to the board it started on, as in BoardView (KBT-RM1-S2).
+  const [{ draggedId, dragFrom }, setDrag] = useState({ draggedId: null });
+  const dragElsewhere = !!draggedId && dragFrom !== server;
+  const [lastTarget, setDropTarget] = useState(null);
+  const dropTarget = dragElsewhere ? null : lastTarget;
 
   const groups = useMemo(() => {
     const g = { avoid: [], plan: [], deprioritize: [], do: [], unsorted: [] };
@@ -4004,33 +4016,34 @@ function MatrixView({ tasks, tags, onTaskClick, onClassify, readOnly, allTasks }
 
   const handleDragStart = (e, taskId) => {
     if (readOnly) return;
-    setDraggedId(taskId);
+    setDrag({ draggedId: taskId, dragFrom: server });
     e.dataTransfer.effectAllowed = 'move';
   };
 
+  const handleDragEnd = () => {
+    setDrag({ draggedId: null });
+    setDropTarget(null);
+  };
+
   const handleDragOver = (e, target) => {
-    if (readOnly) return;
+    if (readOnly && !dragElsewhere) return;
     e.preventDefault();
     if (dropTarget !== target) setDropTarget(target);
   };
 
   const handleDrop = (e, target) => {
-    if (readOnly) return;
+    if (readOnly && !dragElsewhere) return;
     e.preventDefault();
     if (!draggedId) return;
-    if (target === 'unsorted') {
+    if (dragElsewhere) {
+      onNotice(DROP_ELSEWHERE);
+    } else if (target === 'unsorted') {
       onClassify(draggedId, { effort: null, impact: null });
     } else {
       const def = QUADRANT_DEFS[target];
       onClassify(draggedId, { effort: def.effort, impact: def.impact });
     }
-    setDraggedId(null);
-    setDropTarget(null);
-  };
-
-  const handleDragEnd = () => {
-    setDraggedId(null);
-    setDropTarget(null);
+    handleDragEnd();
   };
 
   const renderCards = (cards) =>
@@ -4044,7 +4057,7 @@ function MatrixView({ tasks, tags, onTaskClick, onClassify, readOnly, allTasks }
         onDragOver={() => {}}
         onDrop={() => {}}
         onDragEnd={handleDragEnd}
-        isDragging={draggedId === t.id}
+        isDragging={draggedId === t.id && !dragElsewhere}
         dropIndicator={false}
         readOnly={readOnly}
         allTasks={allTasks}
@@ -7033,7 +7046,7 @@ export default function App() {
         {view === 'board' && (
           <BoardView server={mcpActive ? spineModel.server : null}
             tasks={filteredTasks} tags={activeTags} columns={activeColumns}
-            onTaskClick={openEdit} onMove={moveTask} onQuickAdd={quickAdd}
+            onTaskClick={openEdit} onMove={moveTask} onNotice={surface} onQuickAdd={quickAdd}
             readOnly={mcpReadOnly} canCreate={mcpActive ? mcpCanCreate : true}
             quickAddColumnId={mcpActive ? mcpIntakeColumnId : null}
             quickAddProjects={mcpActive && mcpCanTargetProjects ? (spineProjects || undefined) : undefined}
@@ -7062,8 +7075,9 @@ export default function App() {
           // readOnly=mcpReadOnly (Pass 2, matches BoardView): matrix drag = classify
           // (effort/impact) now rides the same plain card_update write-through as
           // every other board write — gated on write capability, not on connection.
-          <MatrixView tasks={filteredTasks} tags={activeTags}
-            onTaskClick={openEdit} onClassify={classifyTask} readOnly={mcpReadOnly}
+          <MatrixView server={mcpActive ? spineModel.server : null}
+            tasks={filteredTasks} tags={activeTags}
+            onTaskClick={openEdit} onClassify={classifyTask} onNotice={surface} readOnly={mcpReadOnly}
             allTasks={baseTasks} />
         )}
         {editing && (() => {
