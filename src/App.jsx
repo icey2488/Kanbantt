@@ -46,8 +46,8 @@ import { restoreView } from './lib/views.js';
 import { parseDashHash, clearDashHash } from './lib/dash-links.js';
 import { trackLocalEdits } from './lib/local-edit.js';
 import {
-  LOCAL, LIVE, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, toldBy,
-  cardAnswer, withTypedSince, onAnswer, answerText,
+  LOCAL, LIVE, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, planRetier,
+  toldBy, cardAnswer, withTypedSince, onAnswer, answerText,
 } from './lib/open-card.js';
 import { tagCatalogNotice, visibleBoardCardIds, isCardArchiveVisible, moreLabel } from './lib/spine-tag-read-status.js';
 
@@ -2837,13 +2837,13 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
 
   // Confirm → the governed write (see act below). On success we re-lock the field at the
   // fresh tier and clear the sub-flow, unless another reason was typed since; otherwise the
-  // card says why, and the typed reason stays.
+  // card says why, and the typed reason stays. A tier that changed meanwhile is shown, so the
+  // next Confirm is a decision about that one (KBT-OC4-S1).
   const confirmRetier = async () => {
     if (!canConfirmRetier) return;
     const got = await act('retier', { tier: retierTier, reason: retierReason.trim() });
-    if (!got?.done) return;
-    if (got.tier != null) setDraft((d) => ({ ...d, tier: got.tier }));
-    if (got.kept) return;
+    if (got?.tier != null) setDraft((d) => ({ ...d, tier: got.tier }));
+    if (!got?.done || got.kept) return;
     setRetierOpen(false);
     setRetierReason('');
   };
@@ -6249,7 +6249,8 @@ export default function App() {
   // fresh Card back so the modal re-locks at the new tier; a failure is told inside the
   // card, as for a save, and the typed reason stays.
   // expected_version is the live card's opaque version token (cur.version), sourced
-  // from spineModel exactly like every other write here — NOT the modal's snapshot.
+  // from spineModel exactly like every other write here — NOT the modal's snapshot. So
+  // cardAction checks first that this card still has the tier the modal shows (planRetier).
   const retierTaskMcp = async (taskId, newTier, reason) => {
     const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
     if (!provider || !model) return { result: 'offline' };
@@ -6590,7 +6591,9 @@ export default function App() {
       } else if (deleteTask(id, say)) out = { result: 'done' };
     } else if (to === LIVE) {
       const cur = spineModel.cards.find((c) => c.id === id && !c.deleted_at);
-      const plan = save && cur ? planSave(board, opened, draft, { current: cur }) : {};
+      let plan = {};
+      if (save && cur) plan = planSave(board, opened, draft, { current: cur });
+      if (action === 'retier' && cur) plan = planRetier(draft, cur);
       if (save && cur) changes = plan.changes;
       if (plan.result) out = plan;
       else {
@@ -6609,6 +6612,8 @@ export default function App() {
         } finally {
           waitingRef.current.delete(cardKey(server, id));
         }
+        // A conflict answer can bring a newer tier too.
+        if (action === 'retier' && out.current) out = { ...out, ...planRetier(draft, out.current) };
       }
     }
     // What this card knows from now on, if it is still open.
@@ -6625,7 +6630,7 @@ export default function App() {
       if (done && action === 'unarchive') next.task = { ...cur.task, archived_at: null };
       return next;
     });
-    return { ...cardAnswer(action, board, out.result, { ...out, liveShown: mcpActive, unsent, unsaved }), tier: out.card?.tier };
+    return { ...cardAnswer(action, board, out.result, { ...out, liveShown: mcpActive, unsent, unsaved }), tier: out.card?.tier ?? out.tier };
   };
 
   // The ONE permitted mutation in MCP mode: resolve an escalation (operator approve/

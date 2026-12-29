@@ -8,8 +8,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  LOCAL, LIVE, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, toldBy,
-  cardAnswer, onAnswer, answerText,
+  LOCAL, LIVE, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, planRetier,
+  toldBy, cardAnswer, onAnswer, answerText,
 } from './open-card.js';
 
 const CONNECTIONS = {
@@ -211,6 +211,16 @@ test('KBT-OC1-S7: a re-tier or a decision that is done neither closes the card n
     const answer = cardAnswer(action, LIVE, 'done');
     assert.deepEqual(onAnswer(answer, { open: true, changed: false }), { close: false, show: false, notice: null });
   }
+});
+
+test('KBT-OC4-S1: a re-tier goes only from the tier that was shown; any other newer change does not stop it', () => {
+  const shown = { id: 'c1', title: 'Typed', tier: 'tier-2', version: 1 };
+  assert.deepEqual(planRetier(shown, { ...shown, title: 'Theirs', description: 'theirs', version: 5 }), {});
+  assert.deepEqual(planRetier(shown, { ...shown, tier: 'tier-4' }), { result: 'tier', tier: 'tier-4' });
+  assert.deepEqual(planRetier(shown, { id: 'c1' }), { result: 'tier', tier: null });
+  const answer = cardAnswer('retier', LIVE, 'tier', { tier: 'tier-4' });
+  assert.deepEqual([answer.done, answer.close], [false, false]);
+  assert.equal(answer.text, 'The tier of this card changed to tier-4 on the live board while it was open. Nothing was saved. Your text is still here; confirm again if you still want to change the tier.');
 });
 
 test('KBT-OC1-S9: an unexpected error never claims that nothing happened', () => {

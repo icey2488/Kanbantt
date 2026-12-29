@@ -90,6 +90,11 @@ export function planSave(board, opened, draft, { current = null, columns = [], t
   return { changes, patch: pick(fields.filter((f) => unsure(f) || !same(f, changes, current)), changes) };
 }
 
+/** What Confirm re-tier does with `current`, the card on its board now: it goes only from the
+ *  tier the user was shown (`draft`), else result 'tier' with the newer one (KBT-OC4-S1). As
+ *  for Save, a newer change to anything else does not stop it. */
+export const planRetier = (draft, current) => (same('tier', draft, current) ? {} : { result: 'tier', tier: valueOf('tier', current) });
+
 /** `opened` after an action. `changes`: the fields it wrote or tried to write. */
 export function openedAfter(opened, { result, changes = {}, told = {}, version }) {
   if (result === 'done') {
@@ -116,14 +121,15 @@ const NAMES = { retier: 're-tier', resolve: 'decision' };
 
 /**
  * The answer to an action (save, delete, archive, unarchive, retier, resolve) on a card of
- * `board`. `result`: 'done', 'untitled', what cardTarget() or planSave() said, what a failed
+ * `board`. `result`: 'done', 'untitled', what cardTarget(), planSave() or planRetier() said, what a failed
  * write proves (failureTruth in spine-snapback.js): 'stale' | 'gone' | 'unknown', or 'unsure'
  * after an unexpected error.
  * `liveShown`: the app shows the live board. `reason`: the error's text. `notice`: what the
  * app's notice says about a failure if the user has closed the card by then. `unsent`: names
- * of typed texts that Save does not send. `unsaved`: the form has changes.
+ * of typed texts that Save does not send. `unsaved`: the form has changes. `tier`: the newer
+ * tier for result 'tier' (planRetier), or null if the card has none now.
  */
-export function cardAnswer(action, board, result, { liveShown = false, reason = 'error', notice = null, unsent = [], unsaved = false } = {}) {
+export function cardAnswer(action, board, result, { liveShown = false, reason = 'error', notice = null, unsent = [], unsaved = false, tier = null } = {}) {
   const save = action === 'save';
   if (result === 'done') {
     if (!DONE[action]) return { done: true, close: false, text: null, notice: null }; // the card shows it
@@ -159,6 +165,9 @@ export function cardAnswer(action, board, result, { liveShown = false, reason = 
     gone: `This card is no longer on the ${board} board. ${nothing}`,
     column: `That column no longer exists on the ${board} board. ${nothing.slice(0, -1)}; pick another column under Status and save again.`,
     stale: `This card changed on the ${board} board while it was open. ${nothing.slice(0, -1)}; ${AGAIN[action]}`,
+    tier: tier
+      ? `The tier of this card changed to ${tier} on the ${board} board while it was open. ${nothing.slice(0, -1)}; confirm again if you still want to change the tier.`
+      : `This card no longer has a tier on the ${board} board. ${nothing}`,
   }[result] || (board === LOCAL
     // A two-part save may have stored its first part, so this does not say "nothing".
     ? `The local board could not ${save ? 'save all of' : 'delete'} this card. ${kept}${save ? ' Try Save again.' : ''}`
