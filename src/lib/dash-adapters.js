@@ -624,9 +624,27 @@ export function reviewRowsFromLog(rows, opts = {}) {
   });
 }
 
+// A log may reuse a Finding ID, for example across two review rounds. The
+// first kept row keeps the ID; each later row gets "<ID>#2", "<ID>#3", ...,
+// skipping any value that is itself a Finding ID anywhere in the input
+// (skipped rows included). No row is dropped for a repeated ID.
+// opts.stats, when given, receives repeated_ids: how many rows were renamed.
 export function findingRowsFromLog(rows, opts = {}) {
   const componentFor = opts.componentFor || (() => null);
-  return rows.map((r) => ({
+  const taken = new Set(rows.map((r) => String(get(r, 'Finding ID'))));
+  const lastSuffix = new Map(); // ID -> last suffix used (1 = the ID itself)
+  let repeated = 0;
+  const distinctId = (id) => {
+    const key = String(id);
+    if (!lastSuffix.has(key)) { lastSuffix.set(key, 1); return id; }
+    let n = lastSuffix.get(key) + 1;
+    while (taken.has(`${key}#${n}`)) n += 1;
+    lastSuffix.set(key, n);
+    taken.add(`${key}#${n}`);
+    repeated += 1;
+    return `${key}#${n}`;
+  };
+  const findings = rows.map((r) => ({
     id: get(r, 'Finding ID'),
     at: toIso(get(r, 'Date')),
     component: componentFor(get(r, 'Packet'), get(r, 'Area')),
@@ -636,7 +654,9 @@ export function findingRowsFromLog(rows, opts = {}) {
     disposition: get(r, 'Disposition') || 'Pending',
     summary: opts.includeText ? get(r, 'Summary') : undefined,
     source: opts.source || 'review-log',
-  })).filter((f) => f.id && f.at);
+  })).filter((f) => f.id && f.at).map((f) => ({ ...f, id: distinctId(f.id) }));
+  if (opts.stats) opts.stats.repeated_ids = repeated;
+  return findings;
 }
 
 // Status-line log (append-only; newest row per line wins). A line whose newest
