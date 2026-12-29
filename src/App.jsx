@@ -46,8 +46,8 @@ import { restoreView } from './lib/views.js';
 import { parseDashHash, clearDashHash } from './lib/dash-links.js';
 import { trackLocalEdits } from './lib/local-edit.js';
 import {
-  LOCAL, LIVE, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, toldBy,
-  cardAnswer, withTypedSince, onAnswer, answerText,
+  LOCAL, LIVE, cardTarget, openedAs, openedAfter, tierLocked, changesSince, planSave, planRetier,
+  toldBy, cardAnswer, withTypedSince, onAnswer, answerText,
 } from './lib/open-card.js';
 import { tagCatalogNotice, visibleBoardCardIds, isCardArchiveVisible, moreLabel } from './lib/spine-tag-read-status.js';
 
@@ -1483,7 +1483,7 @@ function QuickAdd({ colId, onAdd, projects }) {
 /* ============================================================
    BOARD VIEW
    ============================================================ */
-function BoardView({ tasks, tags, columns, onTaskClick, onMove, onQuickAdd, readOnly, canCreate, quickAddColumnId, quickAddProjects, sweep, allTasks }) {
+function BoardView({ server, tasks, tags, columns, onTaskClick, onMove, onQuickAdd, readOnly, canCreate, quickAddColumnId, quickAddProjects, sweep, allTasks }) {
   const C = useTheme();
   const narrow = useNarrow();
   const [draggedId, setDraggedId] = useState(null);
@@ -1494,7 +1494,12 @@ function BoardView({ tasks, tags, columns, onTaskClick, onMove, onQuickAdd, read
   // store.move the edit-modal Status <select> triggers (append to end of target
   // column) — so we don't reinvent any move logic. Desktop never sets this (the
   // long-press handler is only wired on narrow), so its native drag is untouched.
-  const [moveTask, setMoveTask] = useState(null);
+  // `moveFrom` is the board it was opened on (`server`: the live board's, null for Local).
+  // While another board is shown the picker offers no column, because a card there can have
+  // the same id, and says why (KBT-OC3-S6).
+  const [{ moveTask, moveFrom }, setMove] = useState({ moveTask: null });
+  const setMoveTask = (task) => setMove({ moveTask: task, moveFrom: server });
+  const moveElsewhere = !!moveTask && moveFrom !== server;
 
   // --- Mobile page-indicator pips (narrow only) ---
   // Track which column is centered in the narrow snap-scroll strip so the pip row
@@ -1755,7 +1760,7 @@ function BoardView({ tasks, tags, columns, onTaskClick, onMove, onQuickAdd, read
         the month/tag picker shell (backdrop + centered sheet, modal-tier z-index,
         outside-tap + Done to dismiss). Tapping a different column calls onMove — the
         same store.move the edit-modal Status <select> uses. */}
-    {narrow && !readOnly && moveTask && (
+    {narrow && moveTask && (moveElsewhere || !readOnly) && (
       <>
         <div onClick={() => setMoveTask(null)} style={{
           position: 'fixed', inset: 0, background: C.modalBackdrop,
@@ -1778,7 +1783,12 @@ function BoardView({ tasks, tags, columns, onTaskClick, onMove, onQuickAdd, read
             }}>“{moveTask.title}”</div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {columns.map((col) => {
+            {moveElsewhere && (
+              <div role="alert" style={{ fontFamily: F.body, fontSize: 13, lineHeight: 1.5, color: C.text }}>
+                The app switched to another board while this was open. The card was not moved.
+              </div>
+            )}
+            {!moveElsewhere && columns.map((col) => {
               const current = col.id === moveTask.status;
               return (
                 <button key={col.id}
@@ -2837,13 +2847,13 @@ function TaskModal({ task, tags, columns, onAction, onNotice, onClose, isNew, on
 
   // Confirm → the governed write (see act below). On success we re-lock the field at the
   // fresh tier and clear the sub-flow, unless another reason was typed since; otherwise the
-  // card says why, and the typed reason stays.
+  // card says why, and the typed reason stays. A tier that changed meanwhile is shown, so the
+  // next Confirm is a decision about that one (KBT-OC4-S1).
   const confirmRetier = async () => {
     if (!canConfirmRetier) return;
     const got = await act('retier', { tier: retierTier, reason: retierReason.trim() });
-    if (!got?.done) return;
-    if (got.tier != null) setDraft((d) => ({ ...d, tier: got.tier }));
-    if (got.kept) return;
+    if (got?.tier != null) setDraft((d) => ({ ...d, tier: got.tier }));
+    if (!got?.done || got.kept) return;
     setRetierOpen(false);
     setRetierReason('');
   };
@@ -6249,7 +6259,8 @@ export default function App() {
   // fresh Card back so the modal re-locks at the new tier; a failure is told inside the
   // card, as for a save, and the typed reason stays.
   // expected_version is the live card's opaque version token (cur.version), sourced
-  // from spineModel exactly like every other write here — NOT the modal's snapshot.
+  // from spineModel exactly like every other write here — NOT the modal's snapshot. So
+  // cardAction checks first that this card still has the tier the modal shows (planRetier).
   const retierTaskMcp = async (taskId, newTier, reason) => {
     const { provider, model, setSpineModel, reconcileSpine } = liveBoard();
     if (!provider || !model) return { result: 'offline' };
@@ -6590,7 +6601,9 @@ export default function App() {
       } else if (deleteTask(id, say)) out = { result: 'done' };
     } else if (to === LIVE) {
       const cur = spineModel.cards.find((c) => c.id === id && !c.deleted_at);
-      const plan = save && cur ? planSave(board, opened, draft, { current: cur }) : {};
+      let plan = {};
+      if (save && cur) plan = planSave(board, opened, draft, { current: cur });
+      if (action === 'retier' && cur) plan = planRetier(draft, cur);
       if (save && cur) changes = plan.changes;
       if (plan.result) out = plan;
       else {
@@ -6609,6 +6622,8 @@ export default function App() {
         } finally {
           waitingRef.current.delete(cardKey(server, id));
         }
+        // A conflict answer can bring a newer tier too.
+        if (action === 'retier' && out.current) out = { ...out, ...planRetier(draft, out.current) };
       }
     }
     // What this card knows from now on, if it is still open.
@@ -6625,7 +6640,7 @@ export default function App() {
       if (done && action === 'unarchive') next.task = { ...cur.task, archived_at: null };
       return next;
     });
-    return { ...cardAnswer(action, board, out.result, { ...out, liveShown: mcpActive, unsent, unsaved }), tier: out.card?.tier };
+    return { ...cardAnswer(action, board, out.result, { ...out, liveShown: mcpActive, unsent, unsaved }), tier: out.card?.tier ?? out.tier };
   };
 
   // The ONE permitted mutation in MCP mode: resolve an escalation (operator approve/
@@ -7016,7 +7031,8 @@ export default function App() {
           );
         })()}
         {view === 'board' && (
-          <BoardView tasks={filteredTasks} tags={activeTags} columns={activeColumns}
+          <BoardView server={mcpActive ? spineModel.server : null}
+            tasks={filteredTasks} tags={activeTags} columns={activeColumns}
             onTaskClick={openEdit} onMove={moveTask} onQuickAdd={quickAdd}
             readOnly={mcpReadOnly} canCreate={mcpActive ? mcpCanCreate : true}
             quickAddColumnId={mcpActive ? mcpIntakeColumnId : null}
